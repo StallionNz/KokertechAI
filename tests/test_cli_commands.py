@@ -13,6 +13,16 @@ class TestCLICommandDispatch(unittest.TestCase):
     """Test dispatching mechanics, aliases, and error safety in cli.commands."""
 
     def setUp(self):
+        import io
+        from rich.console import Console
+        import cli.formatting
+        self._orig_fmt_console = cli.formatting.console
+        self._orig_cmd_console = commands.console
+        buf = io.StringIO()
+        fresh = Console(file=buf, highlight=False)
+        cli.formatting.console = fresh
+        commands.console = fresh
+
         self.context = {
             "chat_history": [],
             "running": True,
@@ -26,6 +36,9 @@ class TestCLICommandDispatch(unittest.TestCase):
         session._ensure_dirs()
 
     def tearDown(self):
+        import cli.formatting
+        cli.formatting.console = self._orig_fmt_console
+        commands.console = self._orig_cmd_console
         self.sessions_patcher.stop()
         if os.path.exists(self.temp_dir):
             shutil.rmtree(self.temp_dir, ignore_errors=True)
@@ -76,6 +89,16 @@ class TestCoreCLICommands(unittest.TestCase):
     """Test execution of core slash commands."""
 
     def setUp(self):
+        import io
+        from rich.console import Console
+        import cli.formatting
+        self._orig_fmt_console = cli.formatting.console
+        self._orig_cmd_console = commands.console
+        buf = io.StringIO()
+        fresh = Console(file=buf, highlight=False)
+        cli.formatting.console = fresh
+        commands.console = fresh
+
         self.context = {
             "chat_history": [
                 {"role": "user", "content": "hello"},
@@ -92,6 +115,9 @@ class TestCoreCLICommands(unittest.TestCase):
         session._ensure_dirs()
 
     def tearDown(self):
+        import cli.formatting
+        cli.formatting.console = self._orig_fmt_console
+        commands.console = self._orig_cmd_console
         self.sessions_patcher.stop()
         if os.path.exists(self.temp_dir):
             shutil.rmtree(self.temp_dir, ignore_errors=True)
