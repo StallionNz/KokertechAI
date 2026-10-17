@@ -942,7 +942,7 @@ def _update_tags_async(memory_id: int, content: str):
             messages=messages,
             model=CONFIG.get("model_name", ""),
             temperature=0.1,
-            timeout=15
+            max_tokens=48, timeout=15, cache_prompt=False
         )
         if result and result.get("error"):
             logger.warning(f"Tag extraction failed: {result['error']}")
@@ -1046,9 +1046,9 @@ def store_memory(content: str, node_type: str = "fact", importance: int = 5,
         except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as err:
             logger.debug(f"Failed to extract triples for memory {mem_id}: {err}")
 
-    # Async tag extraction (fire-and-forget)
-    t = threading.Thread(target=_update_tags_async, args=(mem_id, content), daemon=True)
-    t.start()
+    # Async tag extraction (fire-and-forget, opt-in via vault_llm_tag_extraction)
+    if CONFIG.get("vault_llm_tag_extraction", False):
+        threading.Thread(target=_update_tags_async, args=(mem_id, content), daemon=True).start()
     return mem_id
 
 

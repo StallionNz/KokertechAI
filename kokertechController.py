@@ -885,6 +885,8 @@ class KokertechController:
         broke that test, so routing appends here instead, exactly like the
         existing ``[DEEP RESEARCH RESULTS]`` RAG injection.
         """
+        if not CONFIG.get("intent_router_enabled", False):
+            return ""
         routed = self._route_intent(text, log)
         if not routed or routed == text:
             return ""
@@ -1099,7 +1101,8 @@ class KokertechController:
         except (OSError, ValueError, RuntimeError, TypeError, KeyError) as e:
             self.logger.debug(f"_model_input_budget failed (using 4096 fallback): {e}")
             budget_chars = 4096
-        max_contract = max(1000, budget_chars - len(system_prompt) - 4500)
+        contract_cap = int(CONFIG.get("agent_contract_max_chars", 2500) or 2500)
+        max_contract = min(contract_cap, max(1000, budget_chars - len(system_prompt) - 4500))
         system_prompt = self._inject_agent_contract(system_prompt, max_chars=max_contract)
 
         bias_feedback = self._get_recent_biases()
@@ -1283,7 +1286,8 @@ class KokertechController:
                     budgets.append(4096)
             if budgets:
                 min_budget = min(budgets)
-        max_contract = max(1000, min_budget - len(system_prompt) - 4500)
+        contract_cap = int(CONFIG.get("agent_contract_max_chars", 2500) or 2500)
+        max_contract = min(contract_cap, max(1000, min_budget - len(system_prompt) - 4500))
         system_prompt = self._inject_agent_contract(system_prompt, max_chars=max_contract)
 
         bias_feedback = self._get_recent_biases()

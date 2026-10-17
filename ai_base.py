@@ -771,7 +771,9 @@ class LocalLLMProvider(AIProvider):
 
     def __init__(self, models_dir: str = "models", model_file: str = "",
                  n_ctx: int = 0, n_gpu_layers: int = 0,
-                 n_threads: int = 4, default_model: str = ""):
+                 n_threads: int = 4, default_model: str = "",
+                 n_batch: int = 0, n_threads_batch: int = 0,
+                 flash_attn: Optional[bool] = None):
         super().__init__(default_model=default_model)
         self.models_dir = models_dir
         self.model_file = model_file
@@ -779,6 +781,9 @@ class LocalLLMProvider(AIProvider):
         self.active_n_ctx = 0
         self.n_gpu_layers = n_gpu_layers
         self.n_threads = n_threads
+        self.n_batch = n_batch or CONFIG.get("llm_n_batch", 512)
+        self.n_threads_batch = n_threads_batch or CONFIG.get("llm_n_threads_batch", 0)
+        self.flash_attn = flash_attn if flash_attn is not None else CONFIG.get("llm_flash_attn", True)
         self._model_instance = None
         self._model_path = None
         self._cache = None
@@ -901,13 +906,36 @@ class LocalLLMProvider(AIProvider):
             # stderr writes would raise inside the C log callback.
             import sys as _sys
             _stderr_ok = _sys.stderr is not None
-            self._model_instance = llama_cpp.Llama(
-                model_path=model_path,
-                n_ctx=n_ctx_val,
-                n_gpu_layers=self.n_gpu_layers,
-                n_threads=self.n_threads,
-                verbose=_stderr_ok,
+            n_batch_val = int(self.n_batch or CONFIG.get("llm_n_batch", 512) or 512)
+            n_threads_batch_val = int(
+                self.n_threads_batch
+                or CONFIG.get("llm_n_threads_batch", 0)
+                or max(int(self.n_threads or 4), os.cpu_count() or 4)
             )
+            flash_attn_val = bool(
+                self.flash_attn
+                if self.flash_attn is not None
+                else CONFIG.get("llm_flash_attn", True)
+            )
+            try:
+                self._model_instance = llama_cpp.Llama(
+                    model_path=model_path,
+                    n_ctx=n_ctx_val,
+                    n_gpu_layers=self.n_gpu_layers,
+                    n_threads=self.n_threads,
+                    n_batch=n_batch_val,
+                    n_threads_batch=n_threads_batch_val,
+                    flash_attn=flash_attn_val,
+                    verbose=_stderr_ok,
+                )
+            except TypeError:
+                self._model_instance = llama_cpp.Llama(
+                    model_path=model_path,
+                    n_ctx=n_ctx_val,
+                    n_gpu_layers=self.n_gpu_layers,
+                    n_threads=self.n_threads,
+                    verbose=_stderr_ok,
+                )
             if CONFIG.get("kv_cache_prefix_reuse", False):
                 self._setup_kv_cache()
             load_ms = int((time.time() - t0) * 1000)
@@ -1239,11 +1267,18 @@ class LocalLLMProvider(AIProvider):
                 if not self._load_model(model_path):
                     return {"error": f"Failed to load model: {model_path}", "content": "", "tool_calls": []}
 
-            # If cache_prompt is explicitly False, temporarily detach cache
-            if cache_prompt is False and self._model_instance and hasattr(self._model_instance, "cache"):
-                prev_cache = getattr(self._model_instance, "cache", None)
-                if hasattr(self._model_instance, "set_cache"):
-                    self._model_instance.set_cache(None)
+            # Detach KV RAM cache for explicit cache_prompt=False or auxiliary one-shot calls
+            _is_aux = cache_prompt is False or (
+                cache_prompt is None
+                and self._cache is not None
+                and not any(
+                    isinstance(m, dict) and "[AGENT INITIALIZATION]" in str(m.get("content", ""))
+                    for m in messages
+                )
+            )
+            if _is_aux and self._model_instance and hasattr(self._model_instance, "set_cache"):
+                prev_cache = getattr(self._model_instance, "cache", None) or self._cache
+                self._model_instance.set_cache(None)
 
             # Resolve parameters
             model_name = model or self._last_model_name

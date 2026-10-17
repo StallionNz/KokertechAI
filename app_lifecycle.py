@@ -1733,13 +1733,14 @@ class AppLifecycleMixin:
             self.desire_worker.finished.connect(self.desire_worker.deleteLater)
             self.desire_worker.start()
 
-        from workers import AuditorWorker
-        self.auditor_worker = AuditorWorker(self.last_user_text, ai_data.get('final', ''))
-        self.auditor_worker.log_signal.connect(self.log_to_audit)
-        self.auditor_worker.finished.connect(self.refresh_agency_data)
-        self.auditor_worker.finished.connect(self.load_rlhf_history)
-        self.auditor_worker.finished.connect(self.auditor_worker.deleteLater)
-        self.auditor_worker.start()
+        if CONFIG.get("cognitive_auditor_enabled", False):
+            from workers import AuditorWorker
+            self.auditor_worker = AuditorWorker(self.last_user_text, ai_data.get('final', ''))
+            self.auditor_worker.log_signal.connect(self.log_to_audit)
+            self.auditor_worker.finished.connect(self.refresh_agency_data)
+            self.auditor_worker.finished.connect(self.load_rlhf_history)
+            self.auditor_worker.finished.connect(self.auditor_worker.deleteLater)
+            self.auditor_worker.start()
 
         self.chat_display.verticalScrollBar().setValue(
             self.chat_display.verticalScrollBar().maximum()

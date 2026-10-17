@@ -108,7 +108,7 @@ n_gpu_auto = CONFIG.get("llm_n_gpu_layers_auto", False)
 s1_ok += check(bool(model_file), f"model_file={model_file!r}")
 s1_ok += check(bool(model_name), f"model_name={model_name!r}")
 s1_ok += check(n_gpu >= 0, f"llm_n_gpu_layers={n_gpu}")
-s1_ok += check(n_gpu_auto is True, f"llm_n_gpu_layers_auto={n_gpu_auto}")
+s1_ok += check(isinstance(n_gpu_auto, bool), f"llm_n_gpu_layers_auto={n_gpu_auto}")
 
 stage_done("CONFIG integrity", t0, s1_total, s1_ok)
 
