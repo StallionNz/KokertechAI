@@ -17,7 +17,8 @@ import os
 import subprocess
 import threading
 import time
-from typing import Any, List, Optional
+from dataclasses import dataclass, field
+from typing import Any, List, Optional, Tuple
 
 from PyQt6.QtCore import (
     QEvent,
@@ -57,6 +58,8 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMenu,
     QPushButton,
     QSizeGrip,
@@ -194,7 +197,91 @@ QLabel#hud_hints {
     color: #64748B;
     font-size: 8pt;
 }
+QListWidget#hud_action_list {
+    background-color: #0B0F19;
+    border: 1px solid #1E293B;
+    border-radius: 6px;
+    color: #E2E8F0;
+    font-size: 9.5pt;
+    padding: 4px;
+}
+QListWidget#hud_action_list::item {
+    background-color: transparent;
+    border-radius: 4px;
+    padding: 6px 10px;
+    color: #CBD5E1;
+}
+QListWidget#hud_action_list::item:hover {
+    background-color: #1E293B;
+    color: #FFFFFF;
+}
+QListWidget#hud_action_list::item:selected {
+    background-color: #1E3A8A;
+    border: 1px solid #3B82F6;
+    color: #FFFFFF;
+}
 """
+
+
+@dataclass
+class OmniAction:
+    """Represents an executable action, tab navigation, or setting in the Spotlight Omnibar."""
+
+    id: str
+    category: str  # "Tab", "Action", "Setting", "Vault"
+    title: str
+    description: str = ""
+    shortcut: str = ""
+    icon: str = "⚡"
+    keywords: List[str] = field(default_factory=list)
+    callback: Optional[Any] = None
+
+
+def fuzzy_score(query: str, target: str) -> float:
+    """Compute fuzzy match score between query and target string.
+
+    Returns 0.0 if not a match, or a score up to 1.0.
+    """
+    q = query.lower().strip()
+    t = target.lower().strip()
+    if not q:
+        return 1.0
+    if q == t:
+        return 1.0
+    if t.startswith(q):
+        return 0.95
+    if q in t:
+        words = t.split()
+        if any(w.startswith(q) for w in words):
+            return 0.90
+        return 0.80
+    # Subsequence matching
+    idx = 0
+    score = 0.0
+    streak = 0
+    for char in q:
+        found = t.find(char, idx)
+        if found == -1:
+            return 0.0
+        if found == idx:
+            streak += 1
+            score += 0.2 + (streak * 0.1)
+        else:
+            streak = 0
+            score += 0.1
+        idx = found + 1
+    return min(0.75, score / (len(q) * 0.5 + len(t) * 0.1))
+
+
+def score_action(query: str, action: OmniAction) -> float:
+    """Score an action against a query across title, description, and keywords."""
+    scores = [
+        fuzzy_score(query, action.title) * 1.2,
+        fuzzy_score(query, action.description) * 0.8,
+    ]
+    for kw in action.keywords:
+        scores.append(fuzzy_score(query, kw) * 1.1)
+    return max(scores) if scores else 0.0
 
 
 class CommandWorker(QThread):
@@ -1054,11 +1141,15 @@ class MiniHudDialog(QDialog):
     send_to_main_requested = pyqtSignal(str)
     action_completed = pyqtSignal(str, str)
     hud_closed = pyqtSignal()
+    tab_switch_requested = pyqtSignal(str)
+    action_triggered = pyqtSignal(str)
+    setting_toggled = pyqtSignal(str, bool)
 
     MODE_AI = "ai"
     MODE_CMD = "cmd"
     MODE_PLUGIN = "plugin"
     MODE_SEARCH = "search"
+    MODE_PALETTE = "palette"
 
     def __init__(self, parent: Optional[QWidget] = None, controller: Optional[Any] = None):
         super().__init__(None)
@@ -1086,6 +1177,8 @@ class MiniHudDialog(QDialog):
         self._state_reset_timer.timeout.connect(self._restore_idle_state)
         self._pending_state_reset_ms = 0
         self.companion: Optional[NeonCompanionWidget] = None
+        self._actions: List[OmniAction] = []
+        self._setup_omni_registry()
 
         self._setup_window_properties()
         self._setup_ui()
@@ -1168,11 +1261,12 @@ class MiniHudDialog(QDialog):
         self.input_edit = QLineEdit()
         self.input_edit.setObjectName("hud_input")
         self.input_edit.setPlaceholderText(
-            "Ask Jarvis, !command, /plugin, ?search... (↵ Run, Esc Close, Ctrl+↵ Main)"
+            "Ask Jarvis, >actions, !command, /plugin, ?search... (↵ Run, Esc Close, Ctrl+↵ Main)"
         )
         self.input_edit.setClearButtonEnabled(True)
         self.input_edit.textChanged.connect(self._on_input_text_changed)
         self.input_edit.returnPressed.connect(self.submit)
+        self.input_edit.installEventFilter(self)
         input_layout.addWidget(self.input_edit, stretch=1)
 
         self.btn_run = QPushButton("▶ Run")
@@ -1193,6 +1287,12 @@ class MiniHudDialog(QDialog):
         # ── 3. Quick Action Chips Row ──
         chips_layout = QHBoxLayout()
         chips_layout.setSpacing(6)
+
+        chip_actions = QPushButton("⚡ Actions")
+        chip_actions.setProperty("class", "hud_chip")
+        chip_actions.setToolTip("Command palette / actions & workspaces (or type >)")
+        chip_actions.clicked.connect(lambda: self._set_input_prefix(">"))
+        chips_layout.addWidget(chip_actions)
 
         chip_ai = QPushButton("💬 AI")
         chip_ai.setProperty("class", "hud_chip")
@@ -1227,6 +1327,16 @@ class MiniHudDialog(QDialog):
 
         chips_layout.addStretch(1)
         container_layout.addLayout(chips_layout)
+
+        # ── 3b. Omnibar Action List (Command Palette) ──
+        self.action_list = QListWidget()
+        self.action_list.setObjectName("hud_action_list")
+        self.action_list.setMinimumHeight(140)
+        self.action_list.setMaximumHeight(360)
+        self.action_list.itemClicked.connect(self._on_action_item_clicked)
+        self.action_list.itemDoubleClicked.connect(self._on_action_item_clicked)
+        self.action_list.hide()
+        container_layout.addWidget(self.action_list)
 
         # ── 4. Output Display Area ──
         self.output_view = QTextBrowser()
@@ -1625,6 +1735,8 @@ class MiniHudDialog(QDialog):
 
     def _detect_mode(self, raw_text: str) -> str:
         text = raw_text.strip()
+        if text.startswith(">"):
+            return self.MODE_PALETTE
         if text.startswith("!"):
             return self.MODE_CMD
         if text.startswith("/"):
@@ -1635,11 +1747,40 @@ class MiniHudDialog(QDialog):
 
     def _on_input_text_changed(self, text: str):
         self._update_mode_indicator(text)
+        mode = self._detect_mode(text)
+        if mode == self.MODE_PALETTE:
+            query = text.strip()[1:].strip()
+            self._update_action_list(query)
+            self.action_list.show()
+            self.output_view.hide()
+        elif text.strip() and not text.strip().startswith(("!", "/", "?")):
+            matches = self.search_actions(text.strip())
+            if matches and matches[0][1] >= 0.70:
+                self._update_action_list(text.strip())
+                self.action_list.show()
+                self.output_view.hide()
+            else:
+                self.action_list.hide()
+                self.output_view.show()
+        else:
+            self.action_list.hide()
+            self.output_view.show()
 
     def _update_mode_indicator(self, text: str):
         mode = self._detect_mode(text)
         self._last_mode = mode
-        if mode == self.MODE_CMD:
+        if mode == self.MODE_PALETTE:
+            self.mode_badge.setText("⚡ Omnibar / Actions")
+            self.mode_badge.setStyleSheet(
+                "background-color: #312E81; border: 1px solid #818CF8; "
+                "border-radius: 10px; padding: 2px 10px; font-size: 8pt; "
+                "font-weight: bold; color: #C7D2FE;"
+            )
+            self.container_frame.setStyleSheet(
+                "QFrame#hud_container { background-color: rgba(15, 23, 42, 0.97); "
+                "border: 2px solid #818CF8; border-radius: 12px; }"
+            )
+        elif mode == self.MODE_CMD:
             self.mode_badge.setText("⚡ Shell Command")
             self.mode_badge.setStyleSheet(
                 "background-color: #581C87; border: 1px solid #A855F7; "
@@ -1686,10 +1827,14 @@ class MiniHudDialog(QDialog):
 
     def _set_input_prefix(self, prefix: str):
         current = self.input_edit.text()
-        stripped = current.lstrip("!/? ")
+        stripped = current.lstrip("!/?> ")
         self.input_edit.setText(f"{prefix}{stripped}" if prefix else stripped)
         self.input_edit.setFocus()
         self.input_edit.setCursorPosition(len(self.input_edit.text()))
+        if prefix == ">":
+            self._update_action_list(stripped)
+            self.action_list.show()
+            self.output_view.hide()
 
     def _quick_trigger(self, command_str: str):
         self.input_edit.setText(command_str)
@@ -1765,8 +1910,267 @@ class MiniHudDialog(QDialog):
             self._resume_state_reset()
         self.hud_closed.emit()
 
+    # ── Omnibar & Action Registry ──────────────────────────────────────
+
+    def _setup_omni_registry(self):
+        """Populate the default registry of tabs, system actions, and settings toggles."""
+        self._actions.clear()
+
+        # 1. Workspaces & Tabs
+        tabs_data = [
+            ("tab:chat", "💬 Chat", "Main conversational canvas & prompt flow", "Alt+1", "💬", ["chat", "core", "conversation", "prompt", "talk"]),
+            ("tab:quick_actions", "⚡ Quick Actions", "One-click automation recipes & utilities", "", "⚡", ["quick", "actions", "recipes", "macros"]),
+            ("tab:audio", "🎙️ Audio / Speech", "Voice synthesis, transcription & wake words", "", "🎙️", ["audio", "voice", "speech", "tts", "stt", "mic"]),
+            ("tab:computer_use", "👁️ Computer Use", "Screen capture & desktop vision control", "", "👁️", ["computer", "vision", "screen", "mouse", "ocr"]),
+            ("tab:memory_vault", "🧠 Memory Vault", "Hybrid vector + FTS5 long-term memory", "Alt+2", "🧠", ["vault", "memory", "fts5", "vector", "search", "recall"]),
+            ("tab:neural_graph", "🕸️ Neural Graph", "Knowledge graph visualization & connections", "", "🕸️", ["graph", "knowledge", "nodes", "graphrag", "neural"]),
+            ("tab:session_journal", "📜 Session Journal", "Episodic memory timeline & logs", "", "📜", ["journal", "episodic", "history", "sessions"]),
+            ("tab:doc_pipeline", "📁 Document Pipeline", "Ingest & chunk PDFs, markdown, code", "", "📁", ["doc", "pipeline", "pdf", "ingest", "files", "rag"]),
+            ("tab:health", "⚙️ System Health", "Diagnostics, GPU, CPU, RAM & locks", "Alt+3", "⚙️", ["health", "diagnostics", "cpu", "ram", "gpu", "vram"]),
+            ("tab:mcp_client", "🔌 MCP Client", "Model Context Protocol tools & servers", "", "🔌", ["mcp", "tools", "servers", "protocols"]),
+            ("tab:git_tracker", "🗂️ Git Tracker", "Repository diffs, snapshots & commits", "", "🗂️", ["git", "tracker", "commits", "diff", "branch"]),
+            ("tab:workflows", "🔄 Workflows", "Multi-step YAML automation pipelines", "", "🔄", ["workflow", "pipeline", "dag", "automation", "yaml"]),
+            ("tab:scheduled_tasks", "🕒 Scheduled Tasks", "Cron jobs & recurring automation tasks", "", "🕒", ["schedule", "cron", "timer", "tasks"]),
+            ("tab:rag_lab", "🧪 RAG Lab", "Retrieval experimentation & benchmarks", "Alt+4", "🧪", ["rag", "retrieval", "search", "lab"]),
+            ("tab:rlhf_trainer", "🎯 RLHF Tuning", "Feedback collection & alignment scoring", "", "🎯", ["rlhf", "tuning", "reward", "alignment", "feedback"]),
+            ("tab:persona_ab", "🎭 Persona A/B", "Side-by-side agent persona comparison", "", "🎭", ["persona", "ab", "compare", "agents"]),
+            ("tab:theme_studio", "🎨 Theme Studio", "Custom styling, fonts & color palettes", "", "🎨", ["theme", "style", "css", "colors", "dark"]),
+            ("tab:settings", "🔧 Settings", "Model selection, API keys & preferences", "Alt+5", "🔧", ["settings", "config", "preferences", "model"]),
+            ("tab:plugin_store", "🧩 Plugin Store", "Discover, enable & manage plugins", "", "🧩", ["plugins", "store", "marketplace"]),
+            ("tab:session_stats", "📊 Session Stats", "Token usage, speed & latency analytics", "", "📊", ["stats", "analytics", "tokens", "velocity"]),
+            ("tab:tool_audit", "🛠️ Tool Audit", "Security log of tool executions", "", "🛠️", ["audit", "security", "tools", "calls"]),
+            ("tab:web_view", "🌐 Web View", "Embedded browser preview & docs", "", "🌐", ["web", "browser", "html", "preview"]),
+        ]
+        for tid, title, desc, shortcut, icon, kws in tabs_data:
+            self.register_action(OmniAction(
+                id=tid,
+                category="Tab",
+                title=f"Go to {title}",
+                description=desc,
+                shortcut=shortcut,
+                icon=icon,
+                keywords=kws,
+                callback=lambda t=title: self._execute_switch_tab(t),
+            ))
+
+        # 2. Executive Actions
+        actions_data = [
+            ("act:inspector", "Toggle Inspector Drawer", "Open/close right-hand telemetry & audit drawer", "Ctrl+\\", "📊", ["inspector", "drawer", "sidebar", "audit"], self._execute_toggle_inspector),
+            ("act:run_gates", "Run All 12 Quality Gates", "Execute python scripts/run_all_gates.py", "Ctrl+Shift+G", "🛡️", ["gates", "quality", "test", "verification"], lambda: self._execute_script_action("python scripts/run_all_gates.py")),
+            ("act:run_tests", "Run Chunked Full Test Suite", "Execute python scripts/run_parallel_chunked.py", "Ctrl+Shift+T", "🧪", ["test", "pytest", "chunked", "suite"], lambda: self._execute_script_action("python scripts/run_parallel_chunked.py")),
+            ("act:rebuild_fts5", "Rebuild Memory Vault FTS5 Index", "Regenerate SQLite full-text search tables", "Ctrl+Shift+R", "🔄", ["fts5", "index", "rebuild", "vault", "sqlite"], self._execute_rebuild_fts5),
+            ("act:ui_preview", "Capture UI Snapshot Preview", "Execute scripts/capture_ui_preview.py offscreen", "", "📸", ["snapshot", "screenshot", "preview", "ui"], lambda: self._execute_script_action("python scripts/capture_ui_preview.py")),
+            ("act:benchmark_spec", "Benchmark Speculative Drafting", "Run multi-provider speculative inference benchmark", "", "⚡", ["speculative", "benchmark", "drafting", "speedup"], lambda: self._execute_script_action("python scripts/benchmark_speculative.py --synthetic")),
+            ("act:clear_chat", "Clear Current Chat Canvas", "Reset active chat conversation and message cards", "Ctrl+Shift+X", "🧹", ["clear", "reset", "wipe", "clean", "chat"], self._execute_clear_chat),
+            ("act:global_search", "Open Global Vault Deep Search", "Search across history, journal, and vault", "Ctrl+Shift+F", "🔍", ["global", "search", "history", "journal", "deep"], self._execute_open_global_search),
+            ("act:voice_dictation", "Start Voice Dictation", "Toggle speech-to-text dictation listener", "Ctrl+Alt+V", "🎙️", ["voice", "dictation", "listen", "speech"], self._toggle_voice_dictation),
+        ]
+        for aid, title, desc, shortcut, icon, kws, cb in actions_data:
+            self.register_action(OmniAction(
+                id=aid,
+                category="Action",
+                title=title,
+                description=desc,
+                shortcut=shortcut,
+                icon=icon,
+                keywords=kws,
+                callback=cb,
+            ))
+
+        # 3. Settings Toggles
+        toggles_data = [
+            ("toggle:freeform", "Toggle Freeform Mode", "Uncensored direct model completion without system framing", "freeform_mode", "🔓", ["freeform", "uncensored", "raw"]),
+            ("toggle:intent_router", "Toggle Intent Router", "Pre-routing user queries to specialized sub-agents", "intent_router_enabled", "🧭", ["intent", "router", "subagents"]),
+            ("toggle:mock_mode", "Toggle Mock Mode", "Simulate LLM outputs for rapid offline testing", "mock_mode", "🎭", ["mock", "simulate", "offline", "test"]),
+            ("toggle:kv_cache_prefix", "Toggle KV Cache Static Prefix", "Preserve static system message for 0-latency KV cache reuse", "kv_cache_static_prefix", "⚡", ["kv", "cache", "prefix", "static", "speed"]),
+            ("toggle:roaming_mascot", "Toggle Roaming Companion Mascot", "Allow procedural neon mascot to roam screen boundaries", "companion/roaming", "👾", ["roam", "mascot", "companion", "neon"]),
+        ]
+        for tid, title, desc, config_key, icon, kws in toggles_data:
+            self.register_action(OmniAction(
+                id=tid,
+                category="Setting",
+                title=title,
+                description=f"{desc} (Key: {config_key})",
+                shortcut="",
+                icon=icon,
+                keywords=kws,
+                callback=lambda k=config_key, t=title: self._execute_toggle_setting(k, t),
+            ))
+
+    def register_action(self, action: OmniAction):
+        """Register a new action in the Omnibar registry."""
+        self._actions.append(action)
+
+    def get_actions(self) -> List[OmniAction]:
+        """Return all registered actions."""
+        return list(self._actions)
+
+    def search_actions(self, query: str) -> List[Tuple[OmniAction, float]]:
+        """Fuzzy search actions matching query, sorted descending by score."""
+        q = query.strip()
+        if not q:
+            return [(a, 1.0) for a in self._actions]
+        results = []
+        for a in self._actions:
+            sc = score_action(q, a)
+            if sc > 0.0:
+                results.append((a, sc))
+        results.sort(key=lambda x: x[1], reverse=True)
+        return results
+
+    def _update_action_list(self, query: str):
+        """Populate self.action_list with matching actions."""
+        self.action_list.clear()
+        matches = self.search_actions(query)
+        for action, _ in matches[:25]:
+            item = QListWidgetItem()
+            shortcut_str = f"  [{action.shortcut}]" if action.shortcut else ""
+            item.setText(f"{action.icon}  {action.title}{shortcut_str}  •  {action.description}")
+            item.setData(Qt.ItemDataRole.UserRole, action.id)
+            item.setToolTip(f"{action.title}\n{action.description}\nCategory: {action.category}\nShortcut: {action.shortcut}")
+            self.action_list.addItem(item)
+        if self.action_list.count() > 0:
+            self.action_list.setCurrentRow(0)
+
+    def _on_action_item_clicked(self, item: QListWidgetItem):
+        self._execute_selected_action(item)
+
+    def _execute_selected_action(self, item: Optional[QListWidgetItem] = None):
+        target_item = item or self.action_list.currentItem()
+        if target_item is None:
+            return
+        action_id = target_item.data(Qt.ItemDataRole.UserRole)
+        action = next((a for a in self._actions if a.id == action_id), None)
+        if action is None:
+            return
+        self.status_label.setText(f"⚡ Executed: {action.title}")
+        self.action_triggered.emit(action.id)
+        if callable(action.callback):
+            try:
+                action.callback()
+            except (RuntimeError, OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+                self.status_label.setText(f"❌ Error: {e}")
+                self.output_view.setText(f"Action execution error:\n{e}")
+                self.output_view.show()
+                self.action_list.hide()
+
+    def set_palette_mode(self):
+        """Open HUD and immediately switch into Omnibar command palette mode."""
+        self.show_hud()
+        self._set_input_prefix(">")
+
+    def _execute_switch_tab(self, tab_title: str):
+        """Switch parent main window to target tab and close HUD."""
+        clean_name = tab_title.strip()
+        if self._parent and hasattr(self._parent, "_switch_to_tab_by_name"):
+            self._parent._switch_to_tab_by_name(clean_name)
+        self.tab_switch_requested.emit(clean_name)
+        self.status_label.setText(f"📂 Navigated to: {clean_name}")
+        self.hide_hud()
+
+    def _execute_toggle_inspector(self):
+        """Toggle right-side inspector drawer on main window."""
+        if self._parent and hasattr(self._parent, "_toggle_inspector_drawer"):
+            self._parent._toggle_inspector_drawer()
+            self.status_label.setText("📊 Inspector drawer toggled")
+        else:
+            self.status_label.setText("Inspector drawer not available")
+        self.hide_hud()
+
+    def _execute_toggle_setting(self, config_key: str, title: str):
+        """Toggle boolean setting and persist immediately."""
+        if config_key.startswith("companion/"):
+            new_val = not self.companion_roaming()
+            self.set_companion_roaming(new_val)
+        else:
+            current = bool(CONFIG.get(config_key, False))
+            new_val = not current
+            CONFIG[config_key] = new_val
+            try:
+                from config import save_settings
+                save_settings()
+            except (RuntimeError, OSError, TypeError) as e:
+                logger.warning(f"Failed to save setting {config_key}: {e}")
+        state_str = "ON" if new_val else "OFF"
+        self.status_label.setText(f"⚙️ {title}: {state_str}")
+        self.setting_toggled.emit(config_key, new_val)
+        self.output_view.setText(f"⚙️ Setting Updated:\n  {title}\n  Key: {config_key}\n  Value: {state_str}")
+        self.output_view.show()
+        self.action_list.hide()
+
+    def _execute_rebuild_fts5(self):
+        """Rebuild SQLite FTS5 full-text search index."""
+        try:
+            import memory_vault
+            rebuilder = getattr(memory_vault, "rebuild_fts_index", None) or getattr(memory_vault, "rebuild_fts5_index", None)
+            if rebuilder is not None:
+                res = rebuilder()
+                self.status_label.setText(f"🔄 FTS5 Index rebuilt ({res})")
+                self.output_view.setText(f"Memory Vault FTS5 Index rebuilt successfully.\nResult: {res}")
+            else:
+                self.status_label.setText("🔄 FTS5 rebuilder not found")
+                self.output_view.setText("memory_vault.rebuild_fts_index() not found.")
+        except (RuntimeError, OSError, ValueError, TypeError) as e:
+            self.status_label.setText(f"❌ Rebuild error: {e}")
+            self.output_view.setText(f"FTS5 rebuild error:\n{e}")
+        self.output_view.show()
+        self.action_list.hide()
+
+    def _execute_clear_chat(self):
+        """Clear the current conversational chat history in main window."""
+        if self._parent and hasattr(self._parent, "output_history"):
+            try:
+                self._parent.output_history.clear()
+                if hasattr(self._parent, "_code_blocks") and isinstance(self._parent._code_blocks, dict):
+                    self._parent._code_blocks.clear()
+                self.status_label.setText("🧹 Chat canvas cleared")
+                self.hide_hud()
+                return
+            except (RuntimeError, AttributeError) as exc:
+                logger.debug("Chat canvas clear ignored: %s", exc)
+        self.status_label.setText("Chat canvas not accessible")
+
+    def _execute_open_global_search(self):
+        """Open the 3-way historical global vault search dialog."""
+        if self._parent and hasattr(self._parent, "_open_global_search"):
+            self.hide_hud()
+            self._parent._open_global_search()
+        else:
+            self.status_label.setText("Global Search available when main window active")
+
+    def _execute_script_action(self, script_cmd: str):
+        """Execute a Python utility script via background CommandWorker."""
+        self.output_view.clear()
+        self.output_view.show()
+        self.action_list.hide()
+        self._execute_command(script_cmd)
+
     def eventFilter(self, watched, event):
         """Move the frameless Hub by dragging its header, with a Qt fallback."""
+        if watched == self.input_edit and event.type() == QEvent.Type.KeyPress:
+            key = event.key()
+            if key == Qt.Key.Key_Down:
+                if not self.action_list.isHidden() and self.action_list.count() > 0:
+                    cur = self.action_list.currentRow()
+                    nxt = (cur + 1) % self.action_list.count() if cur >= 0 else 0
+                    self.action_list.setCurrentRow(nxt)
+                    return True
+            elif key == Qt.Key.Key_Up:
+                if not self.action_list.isHidden() and self.action_list.count() > 0:
+                    cur = self.action_list.currentRow()
+                    prv = (cur - 1 + self.action_list.count()) % self.action_list.count() if cur >= 0 else self.action_list.count() - 1
+                    self.action_list.setCurrentRow(prv)
+                    return True
+            elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                if not self.action_list.isHidden() and self.action_list.currentRow() >= 0:
+                    self._execute_selected_action()
+                    return True
+            elif key == Qt.Key.Key_Escape:
+                if not self.action_list.isHidden() and not self.input_edit.text().strip().startswith(">"):
+                    self.action_list.hide()
+                    self.output_view.show()
+                    return True
+
         if watched in self._drag_widgets:
             if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
                 global_pos = event.globalPosition().toPoint()
@@ -1801,6 +2205,17 @@ class MiniHudDialog(QDialog):
         self._history_index = len(self._history)
 
         mode = self._detect_mode(raw_text)
+        if mode == self.MODE_PALETTE:
+            self.btn_run.show()
+            self.btn_stop.hide()
+            self._execute_selected_action()
+            return
+        elif not self.action_list.isHidden() and self.action_list.currentRow() >= 0:
+            self.btn_run.show()
+            self.btn_stop.hide()
+            self._execute_selected_action()
+            return
+
         self._state_reset_timer.stop()
         self._set_companion_state("working")
         self._start_time = time.time()

@@ -2034,9 +2034,12 @@ class AppUIMixin:
         input_row.addWidget(self.txt_input)
         self.shortcut_send = QShortcut(QKeySequence("Ctrl+Return"), self)
         self.shortcut_send.activated.connect(self.action_send_prompt)
-        # Global search shortcut (Ctrl+K)
+        # Spotlight Omnibar shortcut (Ctrl+K)
         self.shortcut_global_search = QShortcut(QKeySequence("Ctrl+K"), self)
-        self.shortcut_global_search.activated.connect(self._open_global_search)
+        self.shortcut_global_search.activated.connect(self._open_omnibar)
+        # Deep 3-way historical search shortcut (Ctrl+Shift+F)
+        self.shortcut_deep_search = QShortcut(QKeySequence("Ctrl+Shift+F"), self)
+        self.shortcut_deep_search.activated.connect(self._open_global_search)
         # mini-Kokertechai shortcut (Ctrl+Space)
         self.shortcut_mini_hud = QShortcut(QKeySequence("Ctrl+Space"), self)
         self.shortcut_mini_hud.activated.connect(self._toggle_mini_hud)
@@ -2273,6 +2276,14 @@ class AppUIMixin:
                 )
                 if hasattr(self, "_on_hud_send_to_main"):
                     self.mini_hud.send_to_main_requested.connect(self._on_hud_send_to_main)
+                if hasattr(self, "_switch_to_tab_by_name"):
+                    self.mini_hud.tab_switch_requested.connect(self._switch_to_tab_by_name)
             self.mini_hud.toggle_visibility()
+
+    def _open_omnibar(self, *args, **kwargs):
+        """Open the Spotlight Omnibar in command palette mode (>)."""
+        self._toggle_mini_hud(*args, **kwargs)
+        if hasattr(self, "mini_hud") and self.mini_hud:
+            self.mini_hud.set_palette_mode()
 
 

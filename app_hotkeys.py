@@ -168,6 +168,8 @@ class AppHotkeysMixin:
                     controller=getattr(self, "controller", None),
                 )
                 self.mini_hud.send_to_main_requested.connect(self._on_hud_send_to_main)
+                if hasattr(self, "_switch_to_tab_by_name"):
+                    self.mini_hud.tab_switch_requested.connect(self._switch_to_tab_by_name)
             self.mini_hud.toggle_visibility()
             self._safe_log_to_audit("Hotkey: Toggle mini-Kokertechai")
         except (RuntimeError, OSError, ValueError, TypeError) as e:

@@ -4,6 +4,14 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 
 ---
 
+## [0.24.2] - 2026-10-18 — Sprint 7: Spotlight Omnibar & Universal Command Palette
+
+- **Spotlight Omnibar & Action Registry (`tabs/mini_hud.py`)**: Supercharged the floating Mini-HUD overlay into a full Raycast-grade Command Palette (`>`) with fuzzy matching across 22 tabs, executive system actions, and instant settings toggles.
+- **Fuzzy Search & Subsequence Matching (`tabs/mini_hud.py`)**: Zero-dependency deterministic fuzzy matching scoring across titles, descriptions, and keywords, ranking actions by prefix and word-boundary priority.
+- **Global Shortcut & Keyboard Navigation (`app_ui.py`, `app_hotkeys.py`)**: Rebound `Ctrl+K` to open the Spotlight Omnibar directly in command palette mode (`>`), `Ctrl+Shift+F` for deep 3-way historical search, and enabled arrow-key navigation (Up/Down) with instant Enter execution.
+- **Dedicated Omnibar Test Suite (`tests/test_omnibar.py`)**: Authored 15 unit tests covering fuzzy scoring, action registration, palette mode detection, tab routing, setting toggling, and keyboard event filter handling.
+- **Conductor Milestone Archival**: Completed, verified, and archived Sprint 7 track in `conductor/archive/`.
+
 ## [0.24.1] - 2026-10-18 — Sprint 6: Conversational Canvas, Interactive Code Blocks & Reasoning Accordions
 
 - **Interactive Code Blocks & 1-Click Sandbox Execution (`tabs/canvas_renderer.py`)**: Assistant code blocks are now styled with dark glass styling, language tags, line numbers, and custom clickable action pills (`kokertech-copy-code://` and `kokertech-run-code://`) to copy or dispatch directly to the code sandbox.
