@@ -530,3 +530,34 @@ def router(text: str, *, model: str = None) -> str:
     )
 
     return synthesis if synthesis else raw
+
+
+def format_mode2_canvas(mode2_result: dict, registry: Optional[dict] = None) -> str:
+    """Format Mode 2 sub-agent verification result for rich Conversational Canvas display."""
+    from tabs.canvas_renderer import CanvasBlockRenderer
+    reg = registry if registry is not None else {}
+    plan = mode2_result.get("plan", "")
+    code = mode2_result.get("code", "")
+    audit = mode2_result.get("audit", "")
+    retries = mode2_result.get("retries", 0)
+
+    html_parts = []
+    if plan:
+        html_parts.append(
+            "<div style='border: 1px solid rgba(59, 130, 246, 0.3); border-radius: 6px; padding: 6px; margin: 4px 0; background: rgba(59, 130, 246, 0.05);'>"
+            "<b style='color: #60A5FA;'>📋 Execution Plan</b><br>"
+            f"<div style='font-size: 9.5pt; color: #CBD5E1; margin-top: 4px;'>{CanvasBlockRenderer.render_assistant_content(plan, reg)}</div>"
+            "</div>"
+        )
+    if code:
+        html_parts.append(CanvasBlockRenderer.render_assistant_content(code, reg))
+    status = mode2_result.get("status", "approved")
+    color = "#10B981" if status == "approved" else "#EF4444"
+    icon = "✅" if status == "approved" else "❌"
+    html_parts.append(
+        f"<div style='border-left: 3px solid {color}; padding: 4px 8px; margin: 6px 0; background: rgba(16, 185, 129, 0.05);'>"
+        f"<b style='color: {color};'>{icon} Auditor Verdict: {status.upper()}</b> (retries: {retries})<br>"
+        f"<div style='font-size: 9pt; color: #94A3B8; margin-top: 2px;'>{CanvasBlockRenderer.render_assistant_content(audit, reg)}</div>"
+        "</div>"
+    )
+    return "".join(html_parts)

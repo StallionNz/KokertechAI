@@ -920,20 +920,6 @@ class LocalLLMProvider(AIProvider):
             use_mmap_val = bool(CONFIG.get("llm_use_mmap", True))
             use_mlock_val = bool(CONFIG.get("llm_use_mlock", True))
             kv_quant = bool(CONFIG.get("llm_kv_cache_quant", True)) and flash_attn_val
-            draft_model = None
-            if CONFIG.get("llm_prompt_lookup_decoding", True) or CONFIG.get("speculative_drafting_enabled", False):
-                try:
-                    from llama_cpp.llama_speculative import LlamaPromptLookupDecoding
-                    num_pred = int(CONFIG.get("llm_prompt_lookup_num_tokens", 3) or 3)
-                    draft_model = LlamaPromptLookupDecoding(num_pred_tokens=num_pred)
-                except (ImportError, TypeError, ValueError, AttributeError):
-                    draft_cls = getattr(llama_cpp, "LlamaPromptLookupDecoding", None)
-                    if callable(draft_cls):
-                        try:
-                            num_pred = int(CONFIG.get("llm_prompt_lookup_num_tokens", 3) or 3)
-                            draft_model = draft_cls(num_pred_tokens=num_pred)
-                        except (TypeError, ValueError, RuntimeError):
-                            draft_model = None
             extra_kwargs = {
                 "use_mmap": use_mmap_val,
                 "use_mlock": use_mlock_val,
@@ -942,8 +928,6 @@ class LocalLLMProvider(AIProvider):
                 # GGML_TYPE_Q8_0 == 8: halves KV cache footprint in 2 GB VRAM / RAM
                 extra_kwargs["type_k"] = 8
                 extra_kwargs["type_v"] = 8
-            if draft_model is not None:
-                extra_kwargs["draft_model"] = draft_model
             try:
                 self._model_instance = llama_cpp.Llama(
                     model_path=model_path,

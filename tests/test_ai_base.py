@@ -1249,6 +1249,62 @@ class TestNormalizeChatMessages(unittest.TestCase):
         self.assertEqual(sent_messages[0]["content"], "msg 1\n\nmsg 2")
 
 
+class Test2GBVramStabilityAndKVCacheDefense(unittest.TestCase):
+    """REGRESSION GUARD: Prevent llama_cpp broadcast crash and KV-cache thrashing on 2GB VRAM PCs.
+    Root causes guarded:
+    1. Attaching draft_model (LlamaPromptLookupDecoding) sets self._logits_all=True in
+       llama_cpp while self.scores is sized (n_batch, n_vocab), raising
+       ValueError: could not broadcast input array from shape (67108864,) into shape (66584576,)
+       whenever n_past > 0 and n_tokens == 512.
+    2. Background DesireWorker / generate_daily_summary calls overwrite the single local
+       LLM's in-VRAM KV cache (self._input_ids).
+    3. Cold SentenceTransformer import during prewarm must not block Turn 1 retrieval.
+    """
+
+    def test_load_model_omits_draft_model_and_enables_q8_kv_cache(self):
+        import ai_base
+        from ai_base import LocalLLMProvider
+        provider = LocalLLMProvider(default_model="test.gguf", n_ctx=4096)
+        mock_llama_cls = MagicMock()
+        with patch.dict("sys.modules", {"llama_cpp": MagicMock(Llama=mock_llama_cls)}), \
+             patch.object(ai_base, "_LLAMA_CPP_AVAILABLE", True), \
+             patch.dict(ai_base.CONFIG, {
+                 "llm_flash_attn": True,
+                 "llm_kv_cache_quant": True,
+                 "llm_use_mmap": True,
+                 "llm_use_mlock": True,
+                 "kv_cache_prefix_reuse": False,
+             }, clear=False):
+            ok = provider._load_model("/fake/Ministral-3-3B.gguf")
+        self.assertTrue(ok)
+        called_kwargs = mock_llama_cls.call_args[1]
+        self.assertNotIn("draft_model", called_kwargs)
+        self.assertEqual(called_kwargs.get("type_k"), 8)
+        self.assertEqual(called_kwargs.get("type_v"), 8)
+        self.assertTrue(called_kwargs.get("use_mmap"))
+        self.assertTrue(called_kwargs.get("use_mlock"))
+
+    def test_daily_summary_skips_llm_when_disabled_by_default(self):
+        import memory_vault
+        with patch.dict(memory_vault.CONFIG, {"daily_summary_llm_enabled": False}, clear=False):
+            self.assertEqual(memory_vault.generate_daily_summary(), 0)
+
+    def test_get_embedding_non_blocking_while_prewarming(self):
+        import memory_vault
+        old_prewarm = memory_vault._model_state.get("prewarming")
+        old_attempted = memory_vault._model_state.get("load_attempted")
+        try:
+            memory_vault._model_state["prewarming"] = True
+            memory_vault._model_state["load_attempted"] = False
+            memory_vault._embedding_cache.pop("cold_turn_1_query", None)
+            self.assertIsNone(memory_vault._get_embedding("cold_turn_1_query"))
+        finally:
+            if old_prewarm is None:
+                memory_vault._model_state.pop("prewarming", None)
+            else:
+                memory_vault._model_state["prewarming"] = old_prewarm
+            memory_vault._model_state["load_attempted"] = old_attempted
+
+
 if __name__ == "__main__":
     unittest.main()
-

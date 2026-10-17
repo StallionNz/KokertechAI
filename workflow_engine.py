@@ -511,3 +511,34 @@ class WorkflowEngine:
         except (ValueError, OSError, RuntimeError, TypeError, KeyError) as e:
             logger.error("WorkflowEngine execution error: %s", e)
             return {"ok": False, "error": str(e)}
+
+
+def format_workflow_canvas(workflow_result, registry: Optional[dict] = None) -> str:
+    """Format WorkflowResult into rich conversational canvas cards with code run actions."""
+    from tabs.canvas_renderer import CanvasBlockRenderer
+    reg = registry if registry is not None else {}
+    status_icon = "🟢" if workflow_result.overall == "success" else "🔴" if workflow_result.overall == "failed" else "⚪"
+    header = (
+        f"<div style='border: 1px solid rgba(16, 185, 129, 0.3); border-radius: 6px; padding: 8px; margin: 6px 0; background: rgba(16, 185, 129, 0.05);'>"
+        f"<b style='font-size: 11pt; color: #34D399;'>{status_icon} Workflow Pipeline: {workflow_result.overall.upper()}</b>"
+        f" <span style='font-size: 8pt; color: #64748B;'>({len(workflow_result.steps)} steps)</span><br>"
+    )
+    step_rows = []
+    for step in workflow_result.steps:
+        s_icon = "✓" if step.status == "success" else "✗" if step.status == "failed" else "○"
+        s_color = "#10B981" if step.status == "success" else "#EF4444" if step.status == "failed" else "#94A3B8"
+        err = getattr(step, "error", None)
+        row = (
+            f"<div style='margin-top: 6px; padding: 4px 6px; border-left: 2px solid {s_color}; background: rgba(255, 255, 255, 0.02);'>"
+            f"<b style='color: {s_color}; font-size: 9.5pt;'>{s_icon} Step: {step.step_name}</b>"
+            f" <span style='font-size: 8pt; color: #64748B;'>[{step.status}]</span>"
+        )
+        if step.output:
+            rendered_out = CanvasBlockRenderer.render_assistant_content(str(step.output), reg)
+            row += f"<div style='margin-top: 3px; font-size: 9pt;'>{rendered_out}</div>"
+        if err:
+            row += f"<div style='color: #EF4444; font-size: 8.5pt; margin-top: 2px;'>⚠️ {err}</div>"
+        row += "</div>"
+        step_rows.append(row)
+    footer = "</div>"
+    return header + "".join(step_rows) + footer

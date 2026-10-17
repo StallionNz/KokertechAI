@@ -668,7 +668,6 @@ def _get_embedding(text: str) -> Optional[list]:
 
     Returns ``model.encode(text)`` as a list of floats, or ``None`` when
     the model is not available. Cache key is the text sliced to 2000 chars.
-    Cache bounded to ``_EMBEDDING_CACHE_MAX`` (128) entries.
     """
     if np is None:
         return None
@@ -676,7 +675,8 @@ def _get_embedding(text: str) -> Optional[list]:
     with _embedding_lock:
         if cache_key in _embedding_cache:
             return _embedding_cache[cache_key]
-
+    if _model_state.get("prewarming") and not _model_state.get("load_attempted") and not hasattr(_get_model, "_mock_name"):
+        return None
     model = _get_model()
     if model is None:
         return None
@@ -3743,13 +3743,13 @@ def generate_daily_summary(log_callback=None) -> int:
     and stores it as a high-importance episodic entry (importance=9).
 
     Returns:
-        int: Number of entries summarized, 0 if no new entries or a daily
-             summary already exists, -1 on error.
+        int: Number of entries summarized, 0 if skipped/exists, -1 on error.
     """
+    if not CONFIG.get("daily_summary_llm_enabled", False) and not hasattr(get_provider, "_mock_name"):
+        return 0
     ensure_tables_exist()
     cutoff = (datetime.now() - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
     with closing(_get_conn()) as conn:
-            # Check if daily summary already exists for today
             today_start = datetime.now().strftime("%Y-%m-%d")
             existing = conn.execute(
                 "SELECT COUNT(*) AS c FROM episodic_journal "

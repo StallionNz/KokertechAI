@@ -86,6 +86,34 @@ class TestCanvasBlockRenderer(unittest.TestCase):
         self.assertNotIn("kokertech-run-code://", out)
         self.assertIn("JSON", out)
 
+    def test_format_mode2_canvas(self):
+        from sub_agents import format_mode2_canvas
+        mode2_res = {
+            "status": "approved",
+            "plan": "Step 1: Write code\nStep 2: Verify",
+            "code": "```python\nprint('hello from mode 2')\n```",
+            "audit": "VERDICT: APPROVED. Everything looks solid.",
+            "retries": 1,
+        }
+        reg = {}
+        html = format_mode2_canvas(mode2_res, reg)
+        self.assertIn("Execution Plan", html)
+        self.assertIn("Auditor Verdict: APPROVED", html)
+        self.assertIn("kokertech-run-code://", html)
+        self.assertIn("print('hello from mode 2')", list(reg.values())[0])
+
+    def test_format_workflow_canvas(self):
+        from workflow_engine import format_workflow_canvas, WorkflowResult, StepResult
+        sr1 = StepResult(step_name="fetch_data", status="success", output="Fetched 10 items")
+        sr2 = StepResult(step_name="generate_code", status="success", output="```python\ndef run(): pass\n```")
+        res = WorkflowResult(workflow_name="Test Pipeline", overall="success", steps=[sr1, sr2])
+        reg = {}
+        html = format_workflow_canvas(res, reg)
+        self.assertIn("Workflow Pipeline: SUCCESS", html)
+        self.assertIn("fetch_data", html)
+        self.assertIn("generate_code", html)
+        self.assertIn("kokertech-run-code://", html)
+
 
 class TestPromptChipsBar(unittest.TestCase):
     """Test suite for PromptChipsBar component."""

@@ -2126,7 +2126,7 @@ class AppUIMixin:
         sugg_header.addStretch()
         self.chk_desire_engine = QCheckBox("Enable")
         self.chk_desire_engine.setToolTip("Desire Engine — generates proactive task suggestions and curiosity-driven queries")
-        self.chk_desire_engine.setChecked(True)
+        self.chk_desire_engine.setChecked(bool(CONFIG.get("desire_engine_enabled", False)))
         sugg_header.addWidget(self.chk_desire_engine)
         sugg_layout.addLayout(sugg_header)
 

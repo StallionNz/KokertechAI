@@ -1738,7 +1738,8 @@ class AppLifecycleMixin:
                 res = kokertech_bridge.handle_ai_intent(cmd)
                 self.chat_display.append(f"<b>Result:</b><br>{res}<br><hr>")
 
-        if self.chk_desire_engine.isChecked():
+        has_error = bool(ai_data.get("error"))
+        if not has_error and self.chk_desire_engine.isChecked():
             for i in reversed(range(self.suggestions_content_layout.count() - 1)):
                 widget = self.suggestions_content_layout.itemAt(i).widget()
                 if widget:
@@ -1749,7 +1750,7 @@ class AppLifecycleMixin:
             self.desire_worker.finished.connect(self.desire_worker.deleteLater)
             self.desire_worker.start()
 
-        if CONFIG.get("cognitive_auditor_enabled", False):
+        if not has_error and CONFIG.get("cognitive_auditor_enabled", False):
             from workers import AuditorWorker
             self.auditor_worker = AuditorWorker(self.last_user_text, ai_data.get('final', ''))
             self.auditor_worker.log_signal.connect(self.log_to_audit)

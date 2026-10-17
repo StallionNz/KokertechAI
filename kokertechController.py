@@ -157,6 +157,18 @@ class KokertechController:
         try:
             memory_vault.ensure_tables_exist()
             memory_vault.get_current_session_id()
+            if (
+                "pytest" not in sys.modules
+                and not os.environ.get("KOKERTECH_SKIP_EMBEDDINGS")
+                and not memory_vault._model_state.get("load_attempted")
+                and not memory_vault._model_state.get("prewarming")
+            ):
+                memory_vault._model_state["prewarming"] = True
+                threading.Thread(
+                    target=memory_vault._get_model,
+                    name="EmbeddingPrewarm",
+                    daemon=True,
+                ).start()
             self.logger.debug("Memory vault initialized")
         except Exception as e:
             self.logger.warning(f"Memory vault init failed (non-fatal): {e}")
