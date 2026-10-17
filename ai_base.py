@@ -917,6 +917,33 @@ class LocalLLMProvider(AIProvider):
                 if self.flash_attn is not None
                 else CONFIG.get("llm_flash_attn", True)
             )
+            use_mmap_val = bool(CONFIG.get("llm_use_mmap", True))
+            use_mlock_val = bool(CONFIG.get("llm_use_mlock", True))
+            kv_quant = bool(CONFIG.get("llm_kv_cache_quant", True)) and flash_attn_val
+            draft_model = None
+            if CONFIG.get("llm_prompt_lookup_decoding", True) or CONFIG.get("speculative_drafting_enabled", False):
+                try:
+                    from llama_cpp.llama_speculative import LlamaPromptLookupDecoding
+                    num_pred = int(CONFIG.get("llm_prompt_lookup_num_tokens", 3) or 3)
+                    draft_model = LlamaPromptLookupDecoding(num_pred_tokens=num_pred)
+                except (ImportError, TypeError, ValueError, AttributeError):
+                    draft_cls = getattr(llama_cpp, "LlamaPromptLookupDecoding", None)
+                    if callable(draft_cls):
+                        try:
+                            num_pred = int(CONFIG.get("llm_prompt_lookup_num_tokens", 3) or 3)
+                            draft_model = draft_cls(num_pred_tokens=num_pred)
+                        except (TypeError, ValueError, RuntimeError):
+                            draft_model = None
+            extra_kwargs = {
+                "use_mmap": use_mmap_val,
+                "use_mlock": use_mlock_val,
+            }
+            if kv_quant:
+                # GGML_TYPE_Q8_0 == 8: halves KV cache footprint in 2 GB VRAM / RAM
+                extra_kwargs["type_k"] = 8
+                extra_kwargs["type_v"] = 8
+            if draft_model is not None:
+                extra_kwargs["draft_model"] = draft_model
             try:
                 self._model_instance = llama_cpp.Llama(
                     model_path=model_path,
@@ -927,15 +954,28 @@ class LocalLLMProvider(AIProvider):
                     n_threads_batch=n_threads_batch_val,
                     flash_attn=flash_attn_val,
                     verbose=_stderr_ok,
+                    **extra_kwargs,
                 )
-            except TypeError:
-                self._model_instance = llama_cpp.Llama(
-                    model_path=model_path,
-                    n_ctx=n_ctx_val,
-                    n_gpu_layers=self.n_gpu_layers,
-                    n_threads=self.n_threads,
-                    verbose=_stderr_ok,
-                )
+            except TypeError:  # graceful fallback
+                try:
+                    self._model_instance = llama_cpp.Llama(
+                        model_path=model_path,
+                        n_ctx=n_ctx_val,
+                        n_gpu_layers=self.n_gpu_layers,
+                        n_threads=self.n_threads,
+                        n_batch=n_batch_val,
+                        n_threads_batch=n_threads_batch_val,
+                        flash_attn=flash_attn_val,
+                        verbose=_stderr_ok,
+                    )
+                except TypeError:
+                    self._model_instance = llama_cpp.Llama(
+                        model_path=model_path,
+                        n_ctx=n_ctx_val,
+                        n_gpu_layers=self.n_gpu_layers,
+                        n_threads=self.n_threads,
+                        verbose=_stderr_ok,
+                    )
             if CONFIG.get("kv_cache_prefix_reuse", False):
                 self._setup_kv_cache()
             load_ms = int((time.time() - t0) * 1000)
@@ -1426,11 +1466,19 @@ class LocalLLMProvider(AIProvider):
                     yield {"error": f"Failed to load model: {model_path}"}
                     return
 
-            # If cache_prompt is explicitly False, temporarily detach cache
-            if cache_prompt is False and self._model_instance and hasattr(self._model_instance, "cache"):
-                prev_cache = getattr(self._model_instance, "cache", None)
-                if hasattr(self._model_instance, "set_cache"):
-                    self._model_instance.set_cache(None)
+            # Protect the primary conversation KV cache from being overwritten by
+            # auxiliary / background LLM calls (or explicit cache_prompt=False).
+            _is_aux = (cache_prompt is False) or (
+                cache_prompt is None
+                and isinstance(messages, list)
+                and not any(
+                    isinstance(m, dict) and "[AGENT INITIALIZATION]" in str(m.get("content", ""))
+                    for m in messages
+                )
+            )
+            if _is_aux and self._model_instance and hasattr(self._model_instance, "set_cache"):
+                prev_cache = getattr(self._model_instance, "cache", None) or self._cache
+                self._model_instance.set_cache(None)
 
             model_name = model or self._last_model_name
             n_ctx_val = self._get_active_n_ctx(model_name)

@@ -22,6 +22,7 @@ import plugin_registry
 from app_hotkeys import _WAKE_WORD_AVAILABLE
 from tabs.activity_rail import ActivityRailWidget
 from tabs.inspector_drawer import InspectorDrawerWidget
+from tabs.canvas_renderer import CanvasBlockRenderer, PromptChipsBar
 
 
 class AppUIMixin:
@@ -133,7 +134,11 @@ class AppUIMixin:
         """
         if ts is None:
             ts = datetime.now().strftime("%H:%M:%S")
-        safe = self._render_message_html(text)
+        registry = getattr(self, "_code_blocks", None)
+        if registry is None:
+            registry = {}
+            self._code_blocks = registry
+        safe = CanvasBlockRenderer.render_assistant_content(text, registry)
         if stopped:
             border_color = "#6B7280"
             bg_color = "rgba(107, 114, 128, 0.08)"
@@ -766,6 +771,27 @@ class AppUIMixin:
             except (OSError, RuntimeError, AttributeError) as e:
                 self.log_to_audit(f"⚠️ Could not open models folder: {e}")
             return
+        if url_str.startswith("kokertech-copy-code://"):
+            block_id = url_str.split("://", 1)[-1]
+            code = getattr(self, "_code_blocks", {}).get(block_id, "")
+            if code:
+                QApplication.clipboard().setText(code)
+                self.log_to_audit("📋 Copied code block to clipboard")
+                if hasattr(self, "statusBar") and callable(getattr(self, "statusBar", None)):
+                    sb = self.statusBar()
+                    if sb and hasattr(sb, "showMessage"):
+                        sb.showMessage("📋 Code copied to clipboard!", 3000)
+            return
+        if url_str.startswith("kokertech-run-code://"):
+            block_id = url_str.split("://", 1)[-1]
+            code = getattr(self, "_code_blocks", {}).get(block_id, "")
+            if code:
+                self._last_code_block = code
+                if hasattr(self, "_action_run_code_block"):
+                    self._action_run_code_block()
+                else:
+                    self.log_to_audit("⚠️ Code sandbox execution handler not available")
+            return
         # Re-open external URLs (preserves pre-Stop-button behavior).
         if url_str and url_str not in ("", "#"):
             try:
@@ -1202,6 +1228,21 @@ class AppUIMixin:
         """Toggle right-side telemetry and audit inspector drawer."""
         if hasattr(self, 'inspector_drawer') and self.inspector_drawer:
             self.inspector_drawer.toggle_collapse()
+
+    def _on_prompt_chip_clicked(self, text: str):
+        """Handle proactive suggestion chip click."""
+        if hasattr(self, "txt_input") and self.txt_input:
+            self.txt_input.setPlainText(text)
+            self.txt_input.setFocus()
+            cursor = self.txt_input.textCursor()
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            self.txt_input.setTextCursor(cursor)
+        self.log_to_audit(f"⚡ Proactive suggestion chip selected: {text}")
+
+    def set_prompt_chips(self, chips: list):
+        """Set active prompt suggestion chips."""
+        if hasattr(self, "prompt_chips_bar") and self.prompt_chips_bar:
+            self.prompt_chips_bar.set_chips(chips)
 
     # ── Model progress helpers ──────────────────────────────────────
 
@@ -2045,6 +2086,10 @@ class AppUIMixin:
         # ── Progressive Streaming UI: Progress Panel ──
         self._create_progress_panel()
         chat_area_layout.addWidget(self._progress_panel)
+        # ── Proactive Suggestion Chips Bar ──
+        self.prompt_chips_bar = PromptChipsBar(self)
+        self.prompt_chips_bar.chip_clicked.connect(self._on_prompt_chip_clicked)
+        chat_area_layout.addWidget(self.prompt_chips_bar)
         chat_area_layout.addLayout(input_row)
         self.main_chat_splitter.addWidget(chat_area_widget)
 
@@ -2179,6 +2224,13 @@ class AppUIMixin:
         self.tabs.currentChanged.connect(lambda _idx: self.refresh_model_status_ui())
         if hasattr(self, 'activity_rail') and self.activity_rail:
             self._on_workspace_selected(0)
+        if hasattr(self, 'set_prompt_chips'):
+            self.set_prompt_chips([
+                "⚡ Run full test suite",
+                "🔍 Review recent git changes",
+                "🧠 Rebuild memory vault index",
+                "📊 Check system health",
+            ])
         self.refresh_model_status_ui()
         self.log_to_audit("UI Initialized.")
 

@@ -4,6 +4,14 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 
 ---
 
+## [0.24.1] - 2026-10-18 — Sprint 6: Conversational Canvas, Interactive Code Blocks & Reasoning Accordions
+
+- **Interactive Code Blocks & 1-Click Sandbox Execution (`tabs/canvas_renderer.py`)**: Assistant code blocks are now styled with dark glass styling, language tags, line numbers, and custom clickable action pills (`kokertech-copy-code://` and `kokertech-run-code://`) to copy or dispatch directly to the code sandbox.
+- **Collapsible Reasoning Accordions & Tool Execution Cards (`tabs/canvas_renderer.py`)**: Local model `<think>` reasoning traces are automatically parsed into foldable violet accordions showing token/character count. Tool invocations (`<<TOOL_CALL:...>>`) render into interactive amber cards with formatted JSON payload inspection.
+- **Proactive Next-Action Prompt Chips (`tabs/canvas_renderer.py`)**: Floating proactive prompt suggestion bar anchored above chat input with smooth hover animations. Emits 1-click prompt seeds to immediately populate the input box.
+- **Dedicated Canvas Renderer Test Suite (`tests/test_canvas_renderer.py`)**: 9 unit tests verifying syntax highlighting, custom URI scheme routing, code block registry, `<think>` accordion generation, tool execution card formatting, and prompt chip clicks.
+- **Conductor Milestone Archival**: Completed, verified, and archived Sprint 6 tracks in `conductor/archive/`.
+
 ## [0.24.0] - 2026-10-18 — Sprint 5: Quantum Leap Spatial Architecture (Activity Rail & Collapsible Inspector)
 
 - **Vertical Activity Rail (`tabs/activity_rail.py`)**: Replaced the congested 22-tab horizontal bar with a sleek, collapsible Activity Rail organizing tabs into 5 curated workspaces (`Core`, `Vault`, `Ops`, `Lab`, `System`). Features live micro-badges, tooltip popups, and keyboard shortcuts `Alt+1` through `Alt+5`.

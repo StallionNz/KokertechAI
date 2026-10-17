@@ -246,11 +246,11 @@ def _get_model():
         return None
     try:
         from sentence_transformers import SentenceTransformer
-        model_name = CONFIG.get("embedding_model", "all-MiniLM-L6-v2")
+        model_name, dev = CONFIG.get("embedding_model", "all-MiniLM-L6-v2"), CONFIG.get("embedding_device", "cpu")
         try:
-            _model_state["model"] = SentenceTransformer(model_name, local_files_only=True)
+            _model_state["model"] = SentenceTransformer(model_name, local_files_only=True, device=dev)
         except Exception:
-            _model_state["model"] = SentenceTransformer(model_name)
+            _model_state["model"] = SentenceTransformer(model_name, device=dev)
         logger.info(f"Loaded embedding model: {model_name}")
     except Exception as e:
         logger.warning(f"Failed to load embedding model: {e}")
@@ -3161,7 +3161,7 @@ def _cross_encoder_rerank(query: str, results: list, max_candidates: int = 20) -
         logger.debug("CrossEncoder import failed (non-fatal)")
         return results
     try:
-        model = CrossEncoder(model_name)
+        model = CrossEncoder(model_name, device=CONFIG.get("embedding_device", "cpu"))
         candidates = results[:max_candidates]
         pairs = [(query, r[2] if len(r) > 2 else str(r)) for r in candidates]
         scores = model.predict(pairs)

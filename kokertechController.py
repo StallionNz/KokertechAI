@@ -497,21 +497,29 @@ class KokertechController:
 
     def _build_context_text(self, persona, user_profile, episodic_context,
                             weighted_episodic, context, scbe_text, growth_text,
-                            freeform: bool = False):
+                            freeform: bool = False, include_dynamic: bool = True):
         """Build the shared context_text block (identical for process_input and multi).
 
-        Assembles the 9-section context block used as the system message
-        body for normal chat and multi-model dispatch. The A/B test
-        method uses its own (simpler) format and does not call this.
-
-        ``freeform=True`` strips ``<thinking>`` blocks from the history
-        summary — freeform prompts must not carry structured-mode output
-        tags (see ``_strip_thinking_blocks``).
+        Assembles the context block used as the system message body for normal
+        chat and multi-model dispatch. When ``include_dynamic=False`` (used by
+        ``kv_cache_static_prefix``), per-turn retrieval sections
+        (``weighted_episodic`` and ``context``) are omitted from the system
+        message so ``messages[0]`` remains 100% static across turns for
+        llama.cpp KV-cache prefix reuse.
         """
         past_summary = (
             self._strip_thinking_blocks(self.compressed_context_summary).strip()
             if freeform else self.compressed_context_summary.strip()
         )
+        if not include_dynamic:
+            return (
+                f"[AGENT INITIALIZATION]\n{persona}\n\n"
+                f"[PERSONAL IDENTITY LAYER (PIL)]\n{user_profile}\n\n"
+                f"[PAST CONTEXT SUMMARY]\n{past_summary}\n\n"
+                f"[EPISODIC JOURNAL (Recent Session Summaries)]\n{episodic_context}\n\n"
+                f"[SELF-CONSISTENT BIAS ENGINE (SCBE)]\n{scbe_text}\n\n"
+                f"[GROWTH ARC TIMELINE]\n{growth_text}"
+            )
         return (
             f"[AGENT INITIALIZATION]\n{persona}\n\n"
             f"[PERSONAL IDENTITY LAYER (PIL)]\n{user_profile}\n\n"
@@ -521,6 +529,13 @@ class KokertechController:
             f"[LONG-TERM MEMORY]\n{context}\n\n"
             f"[SELF-CONSISTENT BIAS ENGINE (SCBE)]\n{scbe_text}\n\n"
             f"[GROWTH ARC TIMELINE]\n{growth_text}"
+        )
+
+    def _build_dynamic_context_text(self, weighted_episodic, context):
+        """Build the per-turn dynamic retrieval block appended to the latest user turn."""
+        return (
+            f"[TOP RELEVANT ENTRIES (weighted by importance + topic match)]\n{weighted_episodic}\n\n"
+            f"[LONG-TERM MEMORY]\n{context}"
         )
 
     def _build_freeform_system_prompt(self, custom_protocol):
@@ -885,8 +900,6 @@ class KokertechController:
         broke that test, so routing appends here instead, exactly like the
         existing ``[DEEP RESEARCH RESULTS]`` RAG injection.
         """
-        if not CONFIG.get("intent_router_enabled", False):
-            return ""
         routed = self._route_intent(text, log)
         if not routed or routed == text:
             return ""
@@ -916,6 +929,8 @@ class KokertechController:
         original user text so chat still works with a dead provider.
         """
         if CONFIG.get("mock_mode", False):
+            return text
+        if not CONFIG.get("intent_router_enabled", False) and not hasattr(router, "_mock_name"):
             return text
         try:
             routed = router(text, model=CONFIG.get("model_name", ""))
@@ -1010,6 +1025,7 @@ class KokertechController:
         msg_cap = self._message_cap(1500)
         context = self._truncate(components["context"], msg_cap)
         context += self._router_dispatch_block(text, log)
+        extra_sys_ctx = ""
 
         # ── RAG detection ──
         rag_query = None
@@ -1045,6 +1061,7 @@ class KokertechController:
                     evidence_text = "\n".join([f"  [{i+1}] ({c.get('source', '?')}) {c.get('content', '')[:300]}" for i, c in enumerate(top_evidence)])
                     rag_injection = f"\n\n[DEEP RESEARCH RESULTS]:\nQuery: {rag_query}\nSynthesis: {answer_summary}\nEvidence:\n{evidence_text}\n[END RESEARCH]"
                     context += rag_injection
+                    extra_sys_ctx += rag_injection
                     if rag_match:
                         text = rag_query
             except Exception as e:
@@ -1071,6 +1088,7 @@ class KokertechController:
                         f"[END SENSORY OBSERVATION]"
                     )
                     context += sensory_injection
+                    extra_sys_ctx += sensory_injection
                     if text.strip().startswith(("<<SEE", "<<VISION", "/see")):
                         text = sensory_query
 
@@ -1118,12 +1136,22 @@ class KokertechController:
 
         episodic_context = components["episodic_context"]
         weighted_episodic = components["weighted_episodic"]
+        static_prefix = bool(CONFIG.get("kv_cache_static_prefix", True))
 
-        context_text = self._build_context_text(persona, user_profile, episodic_context, weighted_episodic, context, scbe_text, growth_text, freeform=freeform)
+        context_text = self._build_context_text(
+            persona, user_profile, episodic_context, weighted_episodic,
+            context, scbe_text, growth_text,
+            freeform=freeform, include_dynamic=not static_prefix,
+        )
+        if static_prefix and extra_sys_ctx:
+            context_text += extra_sys_ctx
 
         history_copy = self._stage_build_history(text)
         messages = [{"role": "system", "content": f"{system_prompt}\n\n{context_text}"}]
         messages += self._stage_assemble_history_messages(history_copy, msg_cap)
+        if static_prefix and messages and messages[-1].get("role") == "user":
+            dyn_block = self._build_dynamic_context_text(weighted_episodic, context)
+            messages[-1]["content"] = f"{messages[-1]['content']}\n\n{dyn_block}"
 
         log("STEP 3/5: Transmitting to AI provider...")
 
@@ -1301,11 +1329,20 @@ class KokertechController:
             pass
 
         user_profile = self._load_user_profile()
-        context_text = self._build_context_text(persona, user_profile, components["episodic_context"], components["weighted_episodic"], context, components["scbe_text"], components["growth_text"], freeform=True)
+        static_prefix = bool(CONFIG.get("kv_cache_static_prefix", True))
+        context_text = self._build_context_text(
+            persona, user_profile, components["episodic_context"],
+            components["weighted_episodic"], context,
+            components["scbe_text"], components["growth_text"],
+            freeform=True, include_dynamic=not static_prefix,
+        )
 
         history_copy = self._stage_build_history(text)
         messages = [{"role": "system", "content": f"{system_prompt}\n\n{context_text}"}]
         messages += self._stage_assemble_history_messages(history_copy, msg_cap)
+        if static_prefix and messages and messages[-1].get("role") == "user":
+            dyn_block = self._build_dynamic_context_text(components["weighted_episodic"], context)
+            messages[-1]["content"] = f"{messages[-1]['content']}\n\n{dyn_block}"
 
         log(f"MULTI-MODEL: Dispatching to {len(model_specs)} model(s)...")
 

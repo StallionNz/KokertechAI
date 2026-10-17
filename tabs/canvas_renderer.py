@@ -1,0 +1,244 @@
+"""
+tabs/canvas_renderer.py — Interactive Conversational Canvas & Code Block Engine.
+
+Provides:
+- CanvasBlockRenderer: Parses assistant messages to render rich syntax containers
+  with language pills, line numbers, Copy button (kokertech-copy-code://), 1-click
+  sandbox execution (kokertech-run-code://), collapsible reasoning accordions (<think>),
+  and tool call tiles (<<TOOL_CALL>>).
+- PromptChipsBar: Proactive 1-click prompt suggestion chips positioned directly
+  above the input box, fed by real-time Desire Engine heuristics.
+"""
+
+import json
+import re
+from typing import Dict, List, Optional
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtWidgets import (
+    QWidget,
+    QHBoxLayout,
+    QPushButton,
+    QLabel,
+)
+
+from html_sanitizer import escape_message_html
+
+EXECUTABLE_LANGUAGES = frozenset({
+    "python", "py", "bash", "sh", "shell", "powershell", "ps1"
+})
+
+
+class CanvasBlockRenderer:
+    """Parses markdown responses into interactive HTML blocks."""
+
+    @staticmethod
+    def render_assistant_content(
+        text: str,
+        code_registry: Dict[str, str],
+        block_prefix: str = "cb"
+    ) -> str:
+        """Parse markdown assistant response into styled HTML blocks."""
+        if not text:
+            return ""
+
+        # Step 1: Extract and render <think> / <thinking> tags
+        def _replace_think(match: re.Match) -> str:
+            raw_think = match.group(1).strip()
+            char_count = len(raw_think)
+            escaped_think = escape_message_html(raw_think)
+            return (
+                f"<div style='margin: 8px 0; border: 1px solid rgba(139, 92, 246, 0.35); "
+                f"border-radius: 4px; background-color: rgba(139, 92, 246, 0.07);'>"
+                f"<div style='padding: 5px 10px; font-size: 8.5pt; font-weight: bold; "
+                f"color: #A78BFA; background-color: rgba(139, 92, 246, 0.12); border-radius: 3px 3px 0 0;'>"
+                f"🧠 Reasoning Trace ({char_count} chars)"
+                f"</div>"
+                f"<div style='padding: 8px 12px; font-size: 9.5pt; color: #D1D5DB; font-style: italic; "
+                f"line-height: 1.45;'>{escaped_think}</div>"
+                f"</div>"
+            )
+
+        processed = re.sub(
+            r"<(?:think|thinking)>(.*?)</(?:think|thinking)>",
+            _replace_think,
+            text,
+            flags=re.DOTALL | re.IGNORECASE
+        )
+
+        # Step 2: Extract and render <<TOOL_CALL:{...}>>
+        def _replace_tool(match: re.Match) -> str:
+            payload_str = match.group(1).strip()
+            try:
+                payload = json.loads(payload_str)
+                tool_name = str(payload.get("name", "tool"))
+                args = payload.get("arguments", {})
+                args_formatted = json.dumps(args, indent=2)
+            except (json.JSONDecodeError, ValueError, TypeError, KeyError):
+                tool_name = "tool_call"
+                args_formatted = payload_str
+
+            escaped_args = escape_message_html(args_formatted)
+            return (
+                f"<div style='margin: 8px 0; border: 1px solid rgba(245, 158, 11, 0.35); "
+                f"border-radius: 4px; background-color: rgba(245, 158, 11, 0.06);'>"
+                f"<div style='padding: 5px 10px; font-size: 8.5pt; font-weight: bold; "
+                f"color: #FBBF24; background-color: rgba(245, 158, 11, 0.12); border-radius: 3px 3px 0 0;'>"
+                f"🔧 Tool Invocation: <code>{escape_message_html(tool_name)}</code>"
+                f"</div>"
+                f"<pre style='padding: 8px 12px; margin: 0; font-size: 8.5pt; color: #E5E7EB; "
+                f"font-family: Consolas, monospace;'>{escaped_args}</pre>"
+                f"</div>"
+            )
+
+        processed = re.sub(
+            r"<<TOOL_CALL:(.*?)>>",
+            _replace_tool,
+            processed,
+            flags=re.DOTALL
+        )
+
+        # Step 3: Parse fenced code blocks
+        # Split text by code fence pattern: ```[lang]\n...\n```
+        fence_pattern = re.compile(r"```([a-zA-Z0-9_\-\+#]*)\n(.*?)```", re.DOTALL)
+        parts = []
+        last_idx = 0
+
+        for match in fence_pattern.finditer(processed):
+            start, end = match.span()
+            # Text preceding the code block
+            if start > last_idx:
+                prefix_text = processed[last_idx:start]
+                parts.append(escape_message_html(prefix_text))
+
+            lang = (match.group(1) or "code").strip().lower()
+            code_content = match.group(2).rstrip()
+            block_idx = len(code_registry) + 1
+            block_id = f"{block_prefix}_{block_idx}"
+            code_registry[block_id] = code_content
+
+            # Format code block HTML
+            block_html = CanvasBlockRenderer._format_code_block(
+                block_id=block_id,
+                lang=lang,
+                code=code_content,
+            )
+            parts.append(block_html)
+            last_idx = end
+
+        # Remainder of the text
+        if last_idx < len(processed):
+            suffix_text = processed[last_idx:]
+            parts.append(escape_message_html(suffix_text))
+
+        return "".join(parts)
+
+    @staticmethod
+    def _format_code_block(block_id: str, lang: str, code: str) -> str:
+        """Format an interactive code container with language pill and actions."""
+        display_lang = lang.upper() if lang else "CODE"
+        escaped_code = escape_message_html(code)
+
+        # Actions: Copy button is always available; Run button for executable langs
+        run_btn = ""
+        if lang in EXECUTABLE_LANGUAGES:
+            run_btn = (
+                f"<a href='kokertech-run-code://{block_id}' style='"
+                f"color: #10B981; font-weight: bold; text-decoration: none; margin-left: 10px;'>"
+                f"⚡ Run in Sandbox</a>"
+            )
+
+        copy_btn = (
+            f"<a href='kokertech-copy-code://{block_id}' style='"
+            f"color: #60A5FA; font-weight: bold; text-decoration: none;'>"
+            f"📋 Copy</a>"
+        )
+
+        return (
+            f"<div style='margin: 10px 0; border: 1px solid rgba(255, 255, 255, 0.12); "
+            f"border-radius: 5px; background-color: #0A0E17;'>"
+            # Header
+            f"<div style='padding: 5px 12px; background-color: rgba(255, 255, 255, 0.05); "
+            f"border-bottom: 1px solid rgba(255, 255, 255, 0.08); font-size: 8pt;'>"
+            f"<span style='color: #9CA3AF; font-weight: bold; letter-spacing: 0.5px;'>{display_lang}</span>"
+            f"<span style='float: right;'>{copy_btn}{run_btn}</span>"
+            f"</div>"
+            # Body
+            f"<pre style='margin: 0; padding: 10px 14px; font-family: Consolas, monospace; "
+            f"font-size: 9.5pt; color: #E5E7EB; line-height: 1.45; overflow-x: auto;'>"
+            f"{escaped_code}</pre>"
+            f"</div>"
+        )
+
+
+class PromptChipsBar(QWidget):
+    """Proactive prompt suggestion pills positioned above the chat input box."""
+
+    chip_clicked = pyqtSignal(str)
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setObjectName("PromptChipsBar")
+        self._build_ui()
+        self.hide()
+
+    def _build_ui(self) -> None:
+        self.layout = QHBoxLayout(self)
+        self.layout.setContentsMargins(4, 2, 4, 4)
+        self.layout.setSpacing(6)
+
+        self.label = QLabel("⚡ Proactive:")
+        self.label.setStyleSheet(
+            "font-size: 8pt; color: #60A5FA; font-weight: bold; padding: 1px 2px;"
+        )
+        self.layout.addWidget(self.label)
+
+        self.chips_container = QWidget()
+        self.chips_layout = QHBoxLayout(self.chips_container)
+        self.chips_layout.setContentsMargins(0, 0, 0, 0)
+        self.chips_layout.setSpacing(6)
+        self.layout.addWidget(self.chips_container)
+
+        self.layout.addStretch()
+
+    def set_chips(self, chips: List[str]) -> None:
+        """Populate suggestion pills."""
+        # Clear existing chips
+        while self.chips_layout.count():
+            item = self.chips_layout.takeAt(0)
+            widget = item.widget()
+            if widget:
+                widget.deleteLater()
+
+        clean_chips = [c.strip() for c in chips if c and c.strip()]
+        if not clean_chips:
+            self.hide()
+            return
+
+        for chip_text in clean_chips[:4]:  # Max 4 chips to fit display
+            btn = QPushButton(chip_text)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFixedHeight(24)
+            btn.setToolTip(f"Click to run: {chip_text}")
+            btn.setStyleSheet(
+                "QPushButton {"
+                "  background-color: rgba(59, 130, 246, 0.15);"
+                "  color: #93C5FD;"
+                "  border: 1px solid rgba(59, 130, 246, 0.35);"
+                "  border-radius: 12px;"
+                "  padding: 2px 10px;"
+                "  font-size: 8pt;"
+                "}"
+                "QPushButton:hover {"
+                "  background-color: rgba(59, 130, 246, 0.35);"
+                "  color: #FFFFFF;"
+                "  border-color: #60A5FA;"
+                "}"
+            )
+            btn.clicked.connect(lambda _, t=chip_text: self.chip_clicked.emit(t))
+            self.chips_layout.addWidget(btn)
+
+        self.show()
+
+    def clear_chips(self) -> None:
+        """Clear chips and hide bar."""
+        self.set_chips([])
