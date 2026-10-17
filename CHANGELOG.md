@@ -4,6 +4,15 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 
 ---
 
+## [0.23.1] - 2026-10-18 — Sprint 4: Modular Services Dedicated Test Coverage & Speculative Benchmarking
+
+- **PromptService Test Suite**: Authored `tests/test_prompt_service.py` with 19 comprehensive unit tests covering PromptBuilder delegations, progressive tool disclosure (`<<LOAD_TOOLS:...>>`), TTL decay/eviction, structured XML/regex response parsing, and tool call extraction.
+- **HistoryService Test Suite**: Authored `tests/test_history_service.py` with 12 unit tests verifying thread-safe history mutation, model-aware dynamic cap scaling (4x multiplier for large-context tags), message truncation, summary disk persistence, and the fail-fast `model_lookup` callable guard.
+- **SkillService Test Suite**: Authored `tests/test_skill_service.py` with 8 unit tests covering `.blackbox/skills/` policy injection into system prompts, whitespace-only/missing file fallbacks, delimiter safety, and the lazy singleton reset pattern (`_reset_skill_service_for_tests`).
+- **ProviderService Test Suite**: Authored `tests/test_provider_service.py` with 9 unit tests verifying token budgeting tag hierarchy (Decision 8 Layer B), post-flight sentinel response detection (Layer C), mtime-keyed TTL JSON caching, and provider fallback execution.
+- **Speculative Drafting Benchmark Harness**: Implemented `scripts/benchmark_speculative.py` supporting synthetic mock and live local inference benchmarks. Evaluates baseline vs decoupled speculative latencies, token throughput, draft acceptance percentage, and safety RAM guard thresholds (>90% RAM bypass).
+- **Quality Gates Compliance**: 48 new unit tests passing with zero regressions across all 12 pre-flight verification quality gates.
+
 ## [0.23.0] - 2026-10-17 — Tri-Scale Audit Sprints 1–3 Complete: Multi-Provider Speculative Drafting, SVG Hardening, UI Sweep & Quality Gates
 
 - **Multi-Provider Speculative Drafting**: Decoupled `draft_provider` and `verifier_provider` in `services/speculative_service.py` to allow pair-inference across distinct local models or engines. Added dynamic RAM memory guard (>90% memory bypasses drafting to preserve host stability). Unit tests verified across single, dual, cancellation, and error fallback execution paths (`tests/test_speculative_service.py`).
