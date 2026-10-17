@@ -20,6 +20,8 @@ import plugin_registry
 
 # Wake word availability — defined in app_hotkeys.py
 from app_hotkeys import _WAKE_WORD_AVAILABLE
+from tabs.activity_rail import ActivityRailWidget
+from tabs.inspector_drawer import InspectorDrawerWidget
 
 
 class AppUIMixin:
@@ -1166,12 +1168,40 @@ class AppUIMixin:
         if not hasattr(self, 'tabs') or not self.tabs:
             return
         try:
+            if hasattr(self, 'activity_rail') and self.activity_rail:
+                self.activity_rail.select_workspace_for_tab(name)
             for i in range(self.tabs.count()):
                 if self.tabs.tabText(i) == name:
+                    self.tabs.setTabVisible(i, True)
                     self.tabs.setCurrentIndex(i)
                     return
         except RuntimeError:
             pass
+
+    def _on_workspace_selected(self, ws_idx: int):
+        """Filter tab visibility in self.tabs based on selected workspace domain."""
+        if not hasattr(self, 'tabs') or not self.tabs:
+            return
+        if not hasattr(self, 'activity_rail') or not self.activity_rail:
+            return
+        visible_tabs = self.activity_rail.get_workspace_tabs(ws_idx)
+        first_vis_idx = None
+        for i in range(self.tabs.count()):
+            text = self.tabs.tabText(i)
+            is_vis = text in visible_tabs
+            self.tabs.setTabVisible(i, is_vis)
+            if is_vis and first_vis_idx is None:
+                first_vis_idx = i
+
+        current_idx = self.tabs.currentIndex()
+        current_text = self.tabs.tabText(current_idx)
+        if current_text not in visible_tabs and first_vis_idx is not None:
+            self.tabs.setCurrentIndex(first_vis_idx)
+
+    def _toggle_inspector_drawer(self):
+        """Toggle right-side telemetry and audit inspector drawer."""
+        if hasattr(self, 'inspector_drawer') and self.inspector_drawer:
+            self.inspector_drawer.toggle_collapse()
 
     # ── Model progress helpers ──────────────────────────────────────
 
@@ -1529,8 +1559,23 @@ class AppUIMixin:
     def init_ui(self):
         self.setWindowTitle("KokertechAI Executive Core — Hardware Optimized")
         self._apply_default_window_geometry()
+        central_container = QWidget()
+        central_layout = QHBoxLayout(central_container)
+        central_layout.setContentsMargins(0, 0, 0, 0)
+        central_layout.setSpacing(0)
+
+        self.activity_rail = ActivityRailWidget(self)
+        self.activity_rail.workspace_selected.connect(self._on_workspace_selected)
+        central_layout.addWidget(self.activity_rail)
+
         self.tabs = QTabWidget()
-        self.setCentralWidget(self.tabs)
+        central_layout.addWidget(self.tabs, stretch=1)
+        self.setCentralWidget(central_container)
+
+        # Workspace quick-switch shortcuts (Alt+1 through Alt+5)
+        for ws_i in range(5):
+            shortcut = QShortcut(QKeySequence(f"Alt+{ws_i + 1}"), self)
+            shortcut.activated.connect(lambda _, i=ws_i: self.activity_rail.select_workspace(i))
 
         # Mini-HUD quick access button pinned to tab bar corner (visible across all tabs)
         self.btn_corner_hud = QPushButton("⚡ Mini-HUD")
@@ -1738,6 +1783,10 @@ class AppUIMixin:
         btn_clear = QPushButton("Clear")
         btn_clear.clicked.connect(lambda: self.chat_display.clear())
         upper_header.addWidget(btn_clear)
+        self.btn_toggle_inspector = QPushButton("📊 Inspector")
+        self.btn_toggle_inspector.setToolTip("Toggle Right Inspector Drawer (Ctrl+\\)")
+        self.btn_toggle_inspector.clicked.connect(self._toggle_inspector_drawer)
+        upper_header.addWidget(self.btn_toggle_inspector)
         self.upper_layout.addLayout(upper_header)
         self.chat_display = QTextBrowser()
 
@@ -2002,17 +2051,22 @@ class AppUIMixin:
         self.suggestions_panel = QWidget()
         self.suggestions_panel.setMinimumWidth(180)
         sugg_layout = QVBoxLayout(self.suggestions_panel)
-        sugg_layout.addWidget(QLabel("Desire Engine"))
+        sugg_layout.setContentsMargins(0, 0, 0, 0)
+        sugg_header = QHBoxLayout()
+        sugg_header.addWidget(QLabel("Desire Engine"))
         self.desire_model_lbl = QLabel("")
         self.desire_model_lbl.setObjectName("DesireModelLabel")
         self.desire_model_lbl.setStyleSheet("font-size: 8pt; color: #9CA3AF; padding: 1px 2px;")
         self.desire_model_lbl.setToolTip("Model used by Desire Engine for proactive suggestions — click to open Settings")
         self.desire_model_lbl.mousePressEvent = lambda e: self._switch_to_tab_by_name("Settings")
-        sugg_layout.addWidget(self.desire_model_lbl)
+        sugg_header.addWidget(self.desire_model_lbl)
+        sugg_header.addStretch()
         self.chk_desire_engine = QCheckBox("Enable")
         self.chk_desire_engine.setToolTip("Desire Engine — generates proactive task suggestions and curiosity-driven queries")
         self.chk_desire_engine.setChecked(True)
-        sugg_layout.addWidget(self.chk_desire_engine)
+        sugg_header.addWidget(self.chk_desire_engine)
+        sugg_layout.addLayout(sugg_header)
+
         self.suggestions_scroll = QScrollArea()
         self.suggestions_scroll.setWidgetResizable(True)
         self.suggestions_content = QWidget()
@@ -2020,28 +2074,26 @@ class AppUIMixin:
         self.suggestions_content_layout.addStretch()
         self.suggestions_scroll.setWidget(self.suggestions_content)
         sugg_layout.addWidget(self.suggestions_scroll)
-        self.main_chat_splitter.addWidget(self.suggestions_panel)
-        self.main_chat_splitter.setSizes([750, 250])
-        main_layout.addWidget(center_widget, stretch=3)
 
-        v_sep2 = QFrame(); v_sep2.setFrameShape(QFrame.Shape.VLine); v_sep2.setObjectName("Separator")
-        main_layout.addWidget(v_sep2)
+        # Inspector drawer hosting Desire suggestions, audit logs, and hardware telemetry
+        self.inspector_drawer = InspectorDrawerWidget(self)
+        self.inspector_drawer.desire_layout.addWidget(self.suggestions_panel)
 
-        audit_panel = QWidget()
-        audit_panel.setFixedWidth(280)
-        audit_layout = QVBoxLayout(audit_panel)
-        audit_layout.addWidget(QLabel("Executive Audit Logs"))
         self.auditor_model_lbl = QLabel("")
         self.auditor_model_lbl.setObjectName("AuditorModelLabel")
         self.auditor_model_lbl.setStyleSheet("font-size: 8pt; color: #9CA3AF; padding: 1px 2px;")
         self.auditor_model_lbl.setToolTip("Model used by Cognitive Auditor for interaction auditing — click to open Settings")
         self.auditor_model_lbl.mousePressEvent = lambda e: self._switch_to_tab_by_name("Settings")
-        audit_layout.addWidget(self.auditor_model_lbl)
-        self.audit_log_display = QTextEdit()
-        self.audit_log_display.setReadOnly(True)
-        self.audit_log_display.setObjectName("AuditLog")
-        audit_layout.addWidget(self.audit_log_display)
-        main_layout.addWidget(audit_panel)
+        self.inspector_drawer.panel_audit.layout().insertWidget(0, self.auditor_model_lbl)
+
+        self.audit_log_display = self.inspector_drawer.audit_display
+
+        # Inspector toggle shortcut (Ctrl+\)
+        self.shortcut_inspector = QShortcut(QKeySequence("Ctrl+\\"), self)
+        self.shortcut_inspector.activated.connect(self._toggle_inspector_drawer)
+
+        main_layout.addWidget(center_widget, stretch=3)
+        main_layout.addWidget(self.inspector_drawer)
 
         self.vram_label = QLabel("VRAM: Checking...")
         self.vram_label.setObjectName("VramLabel")
@@ -2125,6 +2177,8 @@ class AppUIMixin:
         self._add_scrollable_tab(self.create_session_log_tab(), "Session Log")
         self._add_scrollable_tab(self.create_persona_ab_testing_tab(), "A/B Test")
         self.tabs.currentChanged.connect(lambda _idx: self.refresh_model_status_ui())
+        if hasattr(self, 'activity_rail') and self.activity_rail:
+            self._on_workspace_selected(0)
         self.refresh_model_status_ui()
         self.log_to_audit("UI Initialized.")
 

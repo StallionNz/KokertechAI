@@ -4,6 +4,13 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 
 ---
 
+## [0.24.0] - 2026-10-18 — Sprint 5: Quantum Leap Spatial Architecture (Activity Rail & Collapsible Inspector)
+
+- **Vertical Activity Rail (`tabs/activity_rail.py`)**: Replaced the congested 22-tab horizontal bar with a sleek, collapsible Activity Rail organizing tabs into 5 curated workspaces (`Core`, `Vault`, `Ops`, `Lab`, `System`). Features live micro-badges, tooltip popups, and keyboard shortcuts `Alt+1` through `Alt+5`.
+- **Collapsible Inspector Drawer (`tabs/inspector_drawer.py`)**: Consolidated the Desire Engine suggestions and Executive Audit logs into a unified, collapsible right-side drawer toggleable via `Ctrl+\\` or header button. Reclaims over 500px of horizontal space for the central conversational reading canvas.
+- **Dedicated Spatial UI Test Suite (`tests/test_spatial_ui.py`)**: Authored 9 unit and UI tests verifying rail workspace selection, collapse/expand width transitions (54px vs 160px), badge manipulation, tab lookup routing, and drawer audit logging.
+- **Conductor Milestone Scaffolding & Archival**: Scaffolded Quantum Leap tracks for Sprints 5 through 8 in `conductor/tracks/`. Implemented, verified, and archived Sprint 5 tracks in `conductor/archive/`.
+
 ## [0.23.1] - 2026-10-18 — Sprint 4: Modular Services Dedicated Test Coverage & Speculative Benchmarking
 
 - **PromptService Test Suite**: Authored `tests/test_prompt_service.py` with 19 comprehensive unit tests covering PromptBuilder delegations, progressive tool disclosure (`<<LOAD_TOOLS:...>>`), TTL decay/eviction, structured XML/regex response parsing, and tool call extraction.
