@@ -1,5 +1,7 @@
 import os
 
+from config import WORKSPACE_DIR, is_within_workspace
+
 PLUGIN_METADATA = {
     "name": "Write File",
     "description": "Writes content to a file within the workspace (with path traversal protection)",
@@ -16,7 +18,6 @@ SCHEMA = {
     "path": "<relative or absolute path>",
     "content": "<exact text or code to write>"
 }
-WORKSPACE_DIR = r"C:\KokertechAI"
 
 def execute(intent_json):
     raw_path = intent_json.get("path") or intent_json.get("filename")
@@ -30,8 +31,9 @@ def execute(intent_json):
     # Strip leading slashes to prevent absolute path override hacks
     full_path = os.path.abspath(os.path.join(WORKSPACE_DIR, raw_path.lstrip("\\/")))
     
-    # Critical Security Gate: Prevent path traversal overwrites
-    if not full_path.startswith(WORKSPACE_DIR): 
+    # Critical Security Gate: containment, not a string prefix. A sibling
+    # directory whose name merely starts with the workspace name used to pass.
+    if not is_within_workspace(full_path, WORKSPACE_DIR): 
         return "❌ Security Exception: Target path is outside the strictly enforced workspace."
         
     try:

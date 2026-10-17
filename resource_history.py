@@ -6,7 +6,6 @@ import json
 import os
 import time
 import threading
-from datetime import datetime, timedelta
 
 
 
@@ -48,7 +47,6 @@ class ResourceHistoryRingBuffer:
             self._data.append(entry)
             if len(self._data) > self.max_entries:
                 self._data = self._data[-self.max_entries:]
-            dirty = True
 
     def get_series(self, metric: str) -> list[float]:
         """Return the time series for a named metric (e.g. 'cpu', 'ram')."""

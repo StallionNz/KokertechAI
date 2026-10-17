@@ -199,9 +199,16 @@ def create_app() -> FastAPI:
         redoc_url="/redoc",
     )
 
+    local_port = int(CONFIG.get("web_server_port", 5050))
+    allowed_origins = [
+        f"http://localhost:{local_port}",
+        f"http://127.0.0.1:{local_port}",
+        "http://localhost:5050",
+        "http://127.0.0.1:5050",
+    ]
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=allowed_origins,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],

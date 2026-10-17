@@ -56,7 +56,10 @@ def _detect_structured_format(text: str) -> str:
     "xml" for thinking-heavy queries (default).
     """
     text_lower = text.lower()
-    score = sum(1 for kw in _DATA_EXTRACTION_KEYWORDS if kw in text_lower)
+    score = sum(
+        1 for kw in _DATA_EXTRACTION_KEYWORDS
+        if re.search(r"\b" + re.escape(kw) + r"\b", text_lower)
+    )
     return "json" if score >= 2 else "xml"
 
 
@@ -540,7 +543,7 @@ class KokertechController:
         "Buffy": "Buffy.agent.md",
     }
 
-    def _inject_agent_contract(self, system_prompt):
+    def _inject_agent_contract(self, system_prompt, max_chars: Optional[int] = None):
         """Append an agent behavior contract to the system prompt.
 
         Reads the agent definition file (``agent/<AgentName>.agent.md``),
@@ -553,24 +556,9 @@ class KokertechController:
         (must be ``True``). Returns ``system_prompt`` unchanged when the
         gate is off, the file is missing, or any I/O error occurs.
 
-        SWALLOWED vs SURFACED audit (Sprint 5.2 regression guard):
-        The outer `except Exception` is intentionally broad because this is a
-        best-effort prompt decoration path — a missing/ unreadable/ unparseable
-        contract must never abort chat. The method surfaces EVERY failure as a
-        ``debug`` log line (`Agent contract injection skipped: {e}`) and then
-        returns `system_prompt` unchanged (the decoration is skipped, never
-        partial). The compiled prompt shape under error is byte-identical to the
-        gate-off shape: the caller receives the prompt it would have gotten with
-        ``god_reviewer_contract=False``. Nothing is swallowed silently.
-
-        Failure classes handled inside the try block (all surfaced as debug logs,
-        all degrade to "prompt unchanged"):
-          * gate off (early return before any I/O)
-          * active_agent not in _AGENT_FILES -> falls back to Kokertech.agent.md (no error)
-          * contract_path missing (exists() check) -> debug log + unchanged prompt
-          * open()/read() OSError / UnicodeDecodeError / PermissionError -> debug log + unchanged
-          * frontmatter / blockquote stripping producing empty body -> early return (no log, by design: an empty doc is not a failure worth spamming)
-          * ANY other Exception during stripping/assembly -> debug log + unchanged prompt
+        If ``max_chars`` is specified and the body exceeds it, the contract
+        is adaptively trimmed at the last newline before ``max_chars`` to
+        fit the target model's input budget.
         """
         if not CONFIG.get("god_reviewer_contract", True):
             return system_prompt
@@ -607,6 +595,12 @@ class KokertechController:
             body = "\n".join(body_lines).strip()
             if not body:
                 return system_prompt
+            if max_chars is not None and len(body) > max_chars:
+                trimmed = body[:max_chars]
+                last_nl = trimmed.rfind("\n")
+                if last_nl > max_chars // 2:
+                    trimmed = trimmed[:last_nl]
+                body = trimmed + "\n... [TRUNCATED FOR CONTEXT BUDGET]"
             self.logger.info(f"Agent contract injected: {agent_name}")
             return (
                 system_prompt
@@ -614,7 +608,7 @@ class KokertechController:
                 + body
                 + "\n[END AGENT CONTRACT]"
             )
-        except Exception as e:
+        except (OSError, ValueError, UnicodeDecodeError, KeyError) as e:
             self.logger.debug(f"Agent contract injection skipped: {e}")
             return system_prompt
 
@@ -1099,6 +1093,14 @@ class KokertechController:
             log("Using custom system protocol")
 
         system_prompt = self._inject_skill_policy(system_prompt)
+        target_model = self._load_target_model()
+        try:
+            budget_chars = self._model_input_budget(target_model)
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError) as e:
+            self.logger.debug(f"_model_input_budget failed (using 4096 fallback): {e}")
+            budget_chars = 4096
+        max_contract = max(1000, budget_chars - len(system_prompt) - 4500)
+        system_prompt = self._inject_agent_contract(system_prompt, max_chars=max_contract)
 
         bias_feedback = self._get_recent_biases()
         if bias_feedback:
@@ -1131,13 +1133,6 @@ class KokertechController:
                 self.history.append({"role": "assistant", "content": ai_text})
             return self.parse_ai(ai_text, freeform=True)
 
-        target_model = self._load_target_model()
-
-        try:
-            budget_chars = self._model_input_budget(target_model)
-        except Exception as e:
-            self.logger.debug(f"_model_input_budget failed (using 4096 fallback): {e}")
-            budget_chars = 4096
         total_input_chars = sum(len(m.get("content", "")) for m in messages)
         if total_input_chars > budget_chars:
             err = f"Context overflow: {total_input_chars} chars exceeds safe budget {budget_chars} chars for model {target_model}."
@@ -1277,7 +1272,19 @@ class KokertechController:
         custom_protocol = CONFIG.get("protocol_prompt", "").strip()
         system_prompt = self._build_freeform_system_prompt(custom_protocol)
         system_prompt = self._inject_skill_policy(system_prompt)
-        system_prompt = self._inject_agent_contract(system_prompt)
+        min_budget = 4096
+        if model_specs:
+            budgets = []
+            for spec in model_specs:
+                m = spec.get("model", "")
+                try:
+                    budgets.append(self._model_input_budget(m))
+                except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+                    budgets.append(4096)
+            if budgets:
+                min_budget = min(budgets)
+        max_contract = max(1000, min_budget - len(system_prompt) - 4500)
+        system_prompt = self._inject_agent_contract(system_prompt, max_chars=max_contract)
 
         bias_feedback = self._get_recent_biases()
         if bias_feedback:

@@ -1,5 +1,7 @@
 import os
 
+from config import WORKSPACE_DIR, is_within_workspace
+
 PLUGIN_METADATA = {
     "name": "Generate DOCX",
     "description": "Creates a Word document (.docx) with title and formatted content",
@@ -17,7 +19,6 @@ SCHEMA = {
     "title": "<document title>",
     "content": "<markdown or plain text content>"
 }
-WORKSPACE_DIR = r"C:\KokertechAI"
 
 def execute(intent_json):
     filename = intent_json.get("filename", "report.docx")
@@ -30,7 +31,7 @@ def execute(intent_json):
     full_path = os.path.abspath(os.path.join(WORKSPACE_DIR, filename.lstrip("\\/")))
 
     # Security Gate: Prevent path traversal
-    if not full_path.startswith(WORKSPACE_DIR):
+    if not is_within_workspace(full_path, WORKSPACE_DIR):
         return "❌ Security Exception: Target path is outside the workspace."
 
     try:

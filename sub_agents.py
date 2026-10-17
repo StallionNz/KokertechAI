@@ -116,7 +116,7 @@ class SubAgent:
         """Return the system prompt for this agent's persona."""
         return _PERSONA_PROMPTS.get(self.persona, "You are a helpful AI assistant.")
 
-    def execute(self, task: str, temperature: Optional[float] = None) -> str:
+    def execute(self, task: str, temperature: Optional[float] = None, timeout: Optional[int] = None) -> str:
         """Execute a task and return the result.
 
         Calls the AI provider with the persona's system prompt and the
@@ -139,7 +139,7 @@ class SubAgent:
                 model=self._model,
                 temperature=self.temperature if temperature is None else temperature,
                 max_tokens=self.max_tokens,
-                timeout=60,
+                timeout=timeout if timeout is not None else 60,
             )
             if result.get("error"):
                 return f"Error: {result['error']}"
@@ -288,6 +288,8 @@ class OrchestratorAgent(SubAgent):
             if not audit_text or not isinstance(audit_text, str):
                 return True
             upper = audit_text.upper().strip()
+            if upper.startswith(("ERROR:", "ERROR ", "FAILED:", "FAIL:", "EXCEPTION:")):
+                return True
             if upper.startswith(("APPROVED", "VERDICT: APPROVED", "STATUS: APPROVED", "LGTM")):
                 if "OVERALL: REJECT" not in upper and "VERDICT: REJECT" not in upper:
                     return False
@@ -314,7 +316,7 @@ class OrchestratorAgent(SubAgent):
             ]:
                 if indicator in sanitized:
                     return True
-            if re.search(r"\b(FAIL|FAILED|FAILURE|FAILURES)\b", sanitized):
+            if re.search(r"\b(FAIL|FAILED|FAILURE|FAILURES|ERROR|ERRORS)\b", sanitized):
                 return True
             return False
 
@@ -448,30 +450,40 @@ def _detect_intent(text: str) -> str:
     production classifier and should be swapped for a trained/semantic
     classifier before any shipping code relies on it.
     """
-    upper = text.lower().strip()
+    lower = text.lower().strip()
 
     # Code / editing tasks -> Coder
-    code_markers = ["write", "code", "implement", "fix", "bug", "refactor",
-                    "edit", "patch", "program", "script", "compile", "test"]
-    if any(m in upper for m in code_markers):
+    code_markers = [
+        r"\bwrite\b", r"\bcode\b", r"\bimplement\b", r"\bfix\b", r"\bbug\b",
+        r"\brefactor\b", r"\bedit\b", r"\bpatch\b", r"\bprogram\b",
+        r"\bscript\b", r"\bcompile\b",
+    ]
+    if any(re.search(p, lower) for p in code_markers):
         return "code"
 
     # Research / search tasks -> Researcher
-    research_markers = ["research", "search", "look up", "find out", "what is",
-                        "why is", "who is", "explain", "summarize", "summarise"]
-    if any(m in upper for m in research_markers):
+    research_markers = [
+        r"\bresearch\b", r"\bsearch\b", r"\blook\s+up\b", r"\bfind\s+out\b",
+        r"\bwhat\s+is\b", r"\bwhy\s+is\b", r"\bwho\s+is\b", r"\bexplain\b",
+        r"\bsummarize\b", r"\bsummarise\b",
+    ]
+    if any(re.search(p, lower) for p in research_markers):
         return "research"
 
     # Verification / review tasks -> Auditor
-    audit_markers = ["review", "check", "audit", "verify", "test", "review",
-                     "critique", "quality", "security"]
-    if any(m in upper for m in audit_markers):
+    audit_markers = [
+        r"\breview\b", r"\bcheck\b", r"\baudit\b", r"\bverify\b",
+        r"\btest\b", r"\bcritique\b", r"\bquality\b", r"\bsecurity\b",
+    ]
+    if any(re.search(p, lower) for p in audit_markers):
         return "audit"
 
     # Planning / architecture tasks -> Planner
-    plan_markers = ["plan", "design", "architecture", "plan out",
-                    "structural", "roadmap", "strategy"]
-    if any(m in upper for m in plan_markers):
+    plan_markers = [
+        r"\bplan\b", r"\bdesign\b", r"\barchitecture\b", r"\bplan\s+out\b",
+        r"\bstructural\b", r"\broadmap\b", r"\bstrategy\b",
+    ]
+    if any(re.search(p, lower) for p in plan_markers):
         return "plan"
 
     # Fallthrough: synthesize a direct answer

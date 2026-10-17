@@ -28,6 +28,20 @@ _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\n?(.*?)\n?```", re.DOTALL)
 WORKSPACE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(WORKSPACE_DIR, "kokertech_vault.db")
 
+
+def get_db_path() -> str:
+    """Return the active vault DB path, honoring memory_vault or config patches."""
+    import sys
+    mv = sys.modules.get("memory_vault")
+    if mv is not None and hasattr(mv, "DB_PATH"):
+        return mv.DB_PATH
+    try:
+        import config
+        return getattr(config, "DB_PATH", DB_PATH)
+    except (ImportError, AttributeError):
+        return DB_PATH
+
+
 # agent_id attribution for rows this auditor writes (canonical schema —
 # bias_ledger/growth_arcs.agent_id is NOT NULL, owned by memory_vault).
 AUDITOR_AGENT_ID = "cognitive_auditor"
@@ -79,7 +93,7 @@ def ensure_agency_tables():
     "table bias_ledger has no column named created_at" (live-reported).
     """
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=15.0)
+        conn = sqlite3.connect(get_db_path(), timeout=15.0)
         try:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS bias_ledger (
@@ -206,7 +220,7 @@ def _process_audit_result(content: str, log_callback) -> None:
         return
 
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=15.0)
+        conn = sqlite3.connect(get_db_path(), timeout=15.0)
         try:
             _insert_biases(conn, biases)
             _insert_growths(conn, growths)

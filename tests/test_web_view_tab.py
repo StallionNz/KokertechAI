@@ -133,5 +133,26 @@ class TestWebViewTabMixin(unittest.TestCase):
         self.assertFalse(obj.btn_web_stop.isEnabled(),
             msg="REGRESSION: stop button should be disabled initially")
 
+    def test_load_progress_does_not_show_running_when_server_stopped(self):
+        """ANTI-FRAGILITY: Page load completion (e.g. about:blank on stop)
+        must not flip status badge to 'Running' when server process is None."""
+        from tabs.web_view_tab import WebViewTabMixin
+        obj = WebViewTabMixin()
+        self._mk(obj)
+        obj._web_server_proc = None
+        obj.web_status_lbl.setText("⏹ Stopped")
+        obj._on_load_progress(100)
+        self.assertEqual(obj.web_status_lbl.text(), "⏹ Stopped")
+        self.assertEqual(obj.web_page_status.text(), "Server stopped")
+
+    def test_web_tab_port_spin_exists_and_matches_web_port_spin(self):
+        """ANTI-FRAGILITY: web_tab_port_spin must be populated and alias web_port_spin
+        when isolated to prevent attribute collision with settings tab."""
+        from tabs.web_view_tab import WebViewTabMixin
+        obj = WebViewTabMixin()
+        self._mk(obj)
+        self.assertTrue(hasattr(obj, "web_tab_port_spin"))
+        self.assertIs(obj.web_tab_port_spin, obj.web_port_spin)
+
 if __name__ == "__main__":
     unittest.main()

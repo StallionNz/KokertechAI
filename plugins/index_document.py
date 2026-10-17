@@ -1,6 +1,8 @@
 import os
 import memory_vault
 
+from config import WORKSPACE_DIR, is_within_workspace
+
 PLUGIN_METADATA = {
     "name": "Index Document",
     "description": "Chunks and indexes text documents into the vector memory vault for semantic search",
@@ -17,7 +19,6 @@ SCHEMA = {
     "path": "<relative or absolute path to text document>",
     "chunk_size": "<integer character limit per chunk>"
 }
-WORKSPACE_DIR = r"C:\KokertechAI"
 
 def execute(intent_json):
     raw_path = intent_json.get("path")
@@ -28,7 +29,7 @@ def execute(intent_json):
 
     full_path = os.path.abspath(os.path.join(WORKSPACE_DIR, raw_path.lstrip("\\/")))
 
-    if not full_path.startswith(WORKSPACE_DIR):
+    if not is_within_workspace(full_path, WORKSPACE_DIR):
         return "❌ Security Exception: Target path is outside the workspace."
 
     if not os.path.exists(full_path):

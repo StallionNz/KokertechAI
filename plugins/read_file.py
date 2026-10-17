@@ -1,5 +1,7 @@
 import os
 
+from config import WORKSPACE_DIR, is_within_workspace
+
 PLUGIN_METADATA = {
     "name": "Read File",
     "description": "Reads the contents of a text file within the workspace (with VRAM protection truncation)",
@@ -15,7 +17,6 @@ SCHEMA = {
     "action": "READ_FILE",
     "path": "<relative or absolute path>"
 }
-WORKSPACE_DIR = r"C:\KokertechAI"
 CHAR_LIMIT = 3000
 
 def execute(intent_json):
@@ -27,7 +28,7 @@ def execute(intent_json):
     full_path = os.path.abspath(os.path.join(WORKSPACE_DIR, raw_path.lstrip("\\/")))
     
     # Critical Security Gate: Prevent path traversal (e.g., ../../../Windows/System32)
-    if not full_path.startswith(WORKSPACE_DIR): 
+    if not is_within_workspace(full_path, WORKSPACE_DIR): 
         return "❌ Security Exception: Target path is outside the strictly enforced workspace."
         
     if not os.path.exists(full_path): 

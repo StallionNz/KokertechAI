@@ -233,6 +233,12 @@ class TestMCPClientManager(unittest.TestCase):
             mgr.sync_to_registry()
         self.assertIn("MCP_TEST_MY_TOOL", mock_reg.plugins)
         self.assertEqual(len(mgr._synced_commands), 1)
+        handler = mock_reg.plugins["MCP_TEST_MY_TOOL"]
+        self.assertTrue(callable(handler))
+        with patch.object(mgr.servers["Test"], "call_tool", return_value={"content": [{"type": "text", "text": "result"}]}) as mock_call:
+            res = handler({"action": "MCP_TEST_MY_TOOL", "q": "search"})
+            self.assertEqual(res, "result")
+            mock_call.assert_called_once_with("my_tool", {"q": "search"})
 
     def test_sync_clears_old(self):
         mock_reg = MagicMock()

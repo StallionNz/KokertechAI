@@ -500,6 +500,27 @@ class TestWebhookPlugin(unittest.TestCase):
             result = execute({'target': 'NONEXISTENT'})
             self.assertIn('Unknown', result)
 
+    def test_execute_invalid_payload_type(self):
+        """ANTI-FRAGILITY: payload must be a JSON dictionary."""
+        from plugins.webhook import execute
+        res = execute({'target': 'TEST', 'payload': ['not', 'a', 'dict']})
+        self.assertIn('must be a JSON dictionary', res)
+
+    def test_execute_callable_plugin_dispatch(self):
+        """ANTI-FRAGILITY: callable plugins without .execute attribute must be dispatched directly."""
+        from plugins.webhook import execute
+        dummy_called = []
+        def dummy_plugin(params):
+            dummy_called.append(params)
+            return "dummy_ok"
+
+        with patch('plugin_registry.registry.plugins', {'DUMMY': dummy_plugin}), \
+             patch('plugin_registry.registry.is_enabled', return_value=True):
+            res = execute({'target': 'DUMMY', 'payload': {'param1': 'val1'}})
+            self.assertIn('✅ Webhook triggered', res)
+            self.assertIn('dummy_ok', res)
+            self.assertEqual(dummy_called, [{'param1': 'val1'}])
+
 
 class TestMcpClientPlugin(unittest.TestCase):
     def test_module_exports(self):
@@ -670,10 +691,12 @@ class TestReadExcelPlugin(unittest.TestCase):
         self.assertIn('not found', execute({'path': 'nonexistent.xlsx'}))
 
     def test_success_csv(self):
-        # Skip if tabulate not installed (to_markdown will fail)
+        # Skip if tabulate or pandas not installed
         import importlib.util
         if importlib.util.find_spec('tabulate') is None:
             self.skipTest('tabulate not installed - required for to_markdown')
+        if importlib.util.find_spec('pandas') is None:
+            self.skipTest('pandas not installed - required for read_excel')
         import plugins.read_excel
         tmp = _make_temp_workspace()
         self.addCleanup(lambda: __import__('shutil').rmtree(tmp, ignore_errors=True))
@@ -687,6 +710,11 @@ class TestReadExcelPlugin(unittest.TestCase):
 
 
 class TestReadPdfPlugin(unittest.TestCase):
+    def setUp(self):
+        import importlib.util
+        if importlib.util.find_spec('pypdf') is None:
+            self.skipTest('pypdf not installed - required for read_pdf')
+
     def test_module_exports(self):
         import plugins.read_pdf as p
         self.assertEqual(p.COMMAND_NAME, 'READ_PDF')

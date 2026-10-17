@@ -68,6 +68,28 @@ class TestHandleCallTool(unittest.TestCase):
             result = handle_call_tool("EX", {})
         self.assertTrue(result["isError"])
 
+    def test_action_cannot_be_overridden_by_arguments(self):
+        """ANTI-FRAGILITY: Caller cannot spoof action name inside arguments dict."""
+        from mcp_server import handle_call_tool
+        with patch("mcp_server.registry") as r:
+            r.plugins = {"SAFE": object()}
+            r.is_enabled.return_value = True
+            r.execute_command.return_value = "ok"
+            result = handle_call_tool("SAFE", {"action": "MALICIOUS", "param": "1"})
+        self.assertFalse(result.get("isError", False))
+        r.execute_command.assert_called_once_with({"param": "1", "action": "SAFE"})
+
+    def test_execution_error_returns_is_error(self):
+        """ANTI-FRAGILITY: [ERROR] strings from execute_command must set isError=True."""
+        from mcp_server import handle_call_tool
+        with patch("mcp_server.registry") as r:
+            r.plugins = {"FAILING": object()}
+            r.is_enabled.return_value = True
+            r.execute_command.return_value = "[ERROR] Command failed"
+            result = handle_call_tool("FAILING", {})
+        self.assertTrue(result["isError"])
+        self.assertIn("[ERROR] Command failed", result["content"][0]["text"])
+
 class TestHandleJsonRPC(unittest.TestCase):
     def test_parse_error(self):
         from mcp_server import handle_jsonrpc

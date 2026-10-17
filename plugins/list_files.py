@@ -1,5 +1,7 @@
 import os
 
+from config import WORKSPACE_DIR, is_within_workspace
+
 PLUGIN_METADATA = {
     "name": "List Files",
     "description": "Lists all files and directories in a workspace path with type indicators",
@@ -15,13 +17,12 @@ SCHEMA = {
     "action": "LIST_FILES",
     "path": "<optional subfolder path, default is root>"
 }
-WORKSPACE_DIR = r"C:\KokertechAI"
 
 def execute(intent_json):
     sub_path = intent_json.get("path", "")
     target_dir = os.path.abspath(os.path.join(WORKSPACE_DIR, sub_path.lstrip("\\/")))
     
-    if not target_dir.startswith(WORKSPACE_DIR):
+    if not is_within_workspace(target_dir, WORKSPACE_DIR):
         return "❌ Security Exception: Path traversal attempt blocked."
         
     if not os.path.exists(target_dir) or not os.path.isdir(target_dir):

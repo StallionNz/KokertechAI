@@ -469,6 +469,35 @@ steps:
         self.assertEqual(res.steps[1].status, "skipped")
         self.assertEqual(res.steps[2].status, "success")
 
+    def test_execute_step_plugin_action_flattens_params(self):
+        """ANTI-FRAGILITY: Workflow engine must flatten step params with action
+        and fail if plugin returns an [ERROR] prefix."""
+        from workflow_engine import execute_step, WorkflowStep
+        s = WorkflowStep(name="s1", action="LIST_FILES", params={"path": "/workspace", "filter": "*.py"})
+        captured_intent = {}
+        def fake_exec(intent):
+            nonlocal captured_intent
+            captured_intent = dict(intent)
+            return "[ERROR] Action failed"
+
+        with patch("plugin_registry.registry.execute_command", side_effect=fake_exec):
+            r = execute_step(s)
+        self.assertEqual(r.status, "failed")
+        self.assertEqual(captured_intent.get("action"), "LIST_FILES")
+        self.assertEqual(captured_intent.get("path"), "/workspace")
+        self.assertEqual(captured_intent.get("filter"), "*.py")
+
+    def test_execute_step_subagent_error_marks_failed(self):
+        """ANTI-FRAGILITY: Workflow engine must mark status=failed when SubAgent.execute returns Error/Failed."""
+        from workflow_engine import execute_step, WorkflowStep
+        s = WorkflowStep(name="s_agent", action="sub_agent", params={"persona": "Coder", "task": "do task"})
+        with patch("sub_agents.SubAgent") as MockSubAgent:
+            ma = MagicMock()
+            ma.execute.return_value = "Error: Provider timeout"
+            MockSubAgent.return_value = ma
+            r = execute_step(s)
+        self.assertEqual(r.status, "failed")
+        self.assertIn("Provider timeout", r.error)
 
 if __name__ == "__main__":
     unittest.main()

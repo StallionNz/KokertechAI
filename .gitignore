@@ -144,3 +144,8 @@ tools/
 /CONTEXT.md
 /KNOWN_FAILURES.md
 /TOOL_USAGE_RULES.md
+
+# --- Local scan artifacts (Project X-Ray) ---
+/_xray_scan/
+/SCAN_REPORT_*.md
+

@@ -264,3 +264,37 @@ class TestRegisterWebhook(unittest.TestCase):
         with patch("plugins.webhook.register_all",
                    side_effect=ImportError("No webhook plugin")):
             register_webhook_endpoints(mock_app)  # Should not raise
+
+    def test_webhook_route_disabled_plugin_rejected(self):
+        """ANTI-FRAGILITY: Webhook endpoint returns 403 when plugin is disabled in registry."""
+        from flask import Flask
+        from plugins.webhook import _register_route
+        test_app = Flask("test_webhook_app")
+        test_app.config["TESTING"] = True
+        dummy_fn = MagicMock(return_value="executed")
+        _register_route(test_app, "TEST_CMD", dummy_fn)
+
+        with patch("plugin_registry.registry.is_enabled", return_value=False), \
+             test_app.test_client() as client:
+            resp = client.post("/webhook/TEST_CMD", json={"key": "val"})
+            self.assertEqual(resp.status_code, 403)
+            data = resp.get_json()
+            self.assertFalse(data["ok"])
+            self.assertIn("disabled", data["error"])
+
+    def test_webhook_route_non_dict_rejected(self):
+        """ANTI-FRAGILITY: Webhook endpoint returns 400 when payload is not a JSON dictionary."""
+        from flask import Flask
+        from plugins.webhook import _register_route
+        test_app = Flask("test_webhook_app2")
+        test_app.config["TESTING"] = True
+        dummy_fn = MagicMock(return_value="executed")
+        _register_route(test_app, "TEST_CMD2", dummy_fn)
+
+        with patch("plugin_registry.registry.is_enabled", return_value=True), \
+             test_app.test_client() as client:
+            resp = client.post("/webhook/TEST_CMD2", json=["list", "payload"])
+            self.assertEqual(resp.status_code, 400)
+            data = resp.get_json()
+            self.assertFalse(data["ok"])
+            self.assertIn("must be a dictionary", data["error"])

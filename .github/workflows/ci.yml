@@ -28,4 +28,4 @@ jobs:
 
       - name: Run Quality Gates
         run: |
-          python scripts/run_all_gates.py --fast
+          python scripts/run_all_gates.py

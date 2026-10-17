@@ -93,6 +93,15 @@ class TestKokerNotificationManager(unittest.TestCase):
         self.mgr._process_queue()
         self.assertEqual(self.mgr._message_queue.qsize(), 0)
         self.assertEqual(self.mgr._tray.showMessage.call_count, 2)
+    def test_process_queue_stops_when_capacity_reached(self):
+        self.mgr.initialize()
+        self.mgr._tray.supportsMessages.return_value = True
+        self.mgr._active_toasts = 3
+        self.mgr._message_queue.put(("T1", "M1", "info"))
+        self.mgr._message_queue.put(("T2", "M2", "success"))
+        self.mgr._process_queue()
+        self.assertEqual(self.mgr._tray.showMessage.call_count, 0)
+        self.assertEqual(self.mgr._message_queue.qsize(), 2)
     def test_shutdown_stops_timer_and_hides_tray(self):
         self.mgr.initialize()
         self.mgr.shutdown()

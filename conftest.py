@@ -637,21 +637,45 @@ def _default_deny_vault_isolation(request):
         yield
         return
     import sqlite3
+    import sys
     import memory_vault as mv
+    import config
 
     fd, path = tempfile.mkstemp(prefix="kokertech_test_vault_", suffix=".db")
     os.close(fd)
+    
+    orig_config_db_path = getattr(config, "DB_PATH", None)
+    config.DB_PATH = path
+
     mv.DB_PATH = path
     mv._db_initialized = False
+
+    if "vault.db" in sys.modules:
+        sys.modules["vault.db"].DB_PATH = path
+        sys.modules["vault.db"]._db_initialized = False
+
+    if "cognitive_auditor" in sys.modules:
+        sys.modules["cognitive_auditor"].DB_PATH = path
+
+    if "tabs.scheduled_actions_tab" in sys.modules:
+        sys.modules["tabs.scheduled_actions_tab"].DB_PATH = path
+
     try:
         mv.ensure_tables_exist()
     except sqlite3.Error:
         pass  # tests that need schema set it up themselves
-    yield
+    yield path
+    if "vault.db" in sys.modules:
+        try:
+            sys.modules["vault.db"]._clear_connection_pool()
+        except (OSError, sqlite3.Error):
+            pass
     try:
         mv._clear_connection_pool()
     except (OSError, sqlite3.Error):
         pass
+    if orig_config_db_path is not None:
+        config.DB_PATH = orig_config_db_path
     for suffix in ("", "-wal", "-shm"):
         try:
             os.remove(path + suffix)

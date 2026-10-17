@@ -246,6 +246,8 @@ def _run_single_step(step: WorkflowStep) -> StepResult:
             task = step.params.get("task", "")
             agent = SubAgent(persona)
             result = agent.execute(task, timeout=step.timeout)
+            if isinstance(result, str) and (result.startswith("Error:") or result.startswith("Failed:")):
+                return StepResult(step_name=step.name, status="failed", error=result, output=result)
             return StepResult(step_name=step.name, status="success", output=result)
 
         elif step.action == "code_review":
@@ -266,8 +268,13 @@ def _run_single_step(step: WorkflowStep) -> StepResult:
 
         else:
             from plugin_registry import registry
-            result = registry.execute_command({"command": step.action, "params": step.params})
-            return StepResult(step_name=step.name, status="success", output=str(result))
+            intent = dict(step.params) if isinstance(step.params, dict) else {}
+            intent["action"] = step.action
+            result = registry.execute_command(intent)
+            res_str = str(result)
+            if res_str.startswith("[ERROR]") or res_str.startswith("[EXECUTION FATAL ERROR]"):
+                return StepResult(step_name=step.name, status="failed", error=res_str, output=res_str)
+            return StepResult(step_name=step.name, status="success", output=res_str)
 
     except Exception as e:  # noqa: BLE001
         return StepResult(step_name=step.name, status="failed", error=str(e))

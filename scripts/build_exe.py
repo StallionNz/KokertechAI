@@ -49,6 +49,12 @@ def main():
         f"--add-data={icon_path};.",
         f"--add-data={os.path.join(WORKSPACE_DIR, 'kokertech_icon.png')};.",
         f"--add-data={os.path.join(WORKSPACE_DIR, 'plugins')};plugins",
+        f"--add-data={os.path.join(WORKSPACE_DIR, 'vault')};vault",
+        f"--add-data={os.path.join(WORKSPACE_DIR, 'services')};services",
+        f"--add-data={os.path.join(WORKSPACE_DIR, 'tabs')};tabs",
+        f"--add-data={os.path.join(WORKSPACE_DIR, '.agents')};.agents",
+        f"--add-data={os.path.join(WORKSPACE_DIR, 'conductor')};conductor",
+        f"--add-data={os.path.join(WORKSPACE_DIR, 'cli')};cli",
         "--hidden-import=PyQt6",
         "--hidden-import=PyQt6.QtCore",
         "--hidden-import=PyQt6.QtGui",
@@ -58,6 +64,12 @@ def main():
         "--hidden-import=ai_base",
         "--hidden-import=memory_vault",
         "--hidden-import=kokertechController",
+        "--hidden-import=vault",
+        "--hidden-import=services",
+        "--hidden-import=tabs",
+        "--hidden-import=cli",
+        "--hidden-import=cli.commands",
+        "--hidden-import=cli.session",
     ]
 
     if args.__dict__.get("onefile"):

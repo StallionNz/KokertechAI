@@ -63,6 +63,30 @@ _DANGEROUS_URL_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+_DANGEROUS_SCHEMES = re.compile(
+    r"^\s*(?:javascript|vbscript|file|mk|unknown)\s*:",
+    re.IGNORECASE,
+)
+
+_SAFE_DATA_IMAGE_PREFIX = re.compile(
+    r"^\s*data:image/(?:png|jpeg|jpg|webp|gif);base64,",
+    re.IGNORECASE,
+)
+
+
+def _is_dangerous_url(url: str) -> bool:
+    """Return True if URL is dangerous (executable script, local file, or unsafe data URI)."""
+    if not url:
+        return False
+    if _DANGEROUS_SCHEMES.match(url):
+        return True
+    if re.match(r"^\s*data:\s*", url, re.IGNORECASE):
+        # Allow safe raster image data URIs only; block SVG, HTML, XML, or unknown data URIs
+        if not _SAFE_DATA_IMAGE_PREFIX.match(url):
+            return True
+    return False
+
+
 _EVENT_HANDLER_PATTERN = re.compile(
     r"\s*on\w+\s*=",
     re.IGNORECASE,
@@ -199,28 +223,16 @@ def _strip_event_handlers(html):
     Returns:
         String with event handlers removed.
     """
-    # Remove on*="..." attributes (double-quoted values)
+    # Remove on*="..." (double-quoted), on*='...' (single-quoted),
+    # on*=&quot;...&quot; (entity-quoted), or on*=value (unquoted, stopped by space or >)
     html = re.sub(
-        r'\s+on\w+\s*=\s*"[^"]*"',
-        "",
-        html,
-        flags=re.IGNORECASE,
-    )
-    # Remove on*='...' attributes (single-quoted values)
-    html = re.sub(
-        r"\s+on\w+\s*=\s*'[^']*'",
-        "",
-        html,
-        flags=re.IGNORECASE,
-    )
-    # Remove on*=... unquoted values
-    html = re.sub(
-        r'\s+on\w+\s*=\s*\S+',
+        r'\s+on\w+\s*=\s*(?:"[^"]*"|\'[^\']*\'|&quot;.*?&quot;|[^\s>]+)',
         "",
         html,
         flags=re.IGNORECASE,
     )
     return html
+
 
 
 # ---------------------------------------------------------------------------
@@ -231,8 +243,8 @@ def _strip_event_handlers(html):
 def _strip_dangerous_urls(html):
     """Neutralize dangerous ``href``, ``src``, ``action``, ``formaction`` URLs.
 
-    Replaces ``href="javascript:alert(1)"`` with ``href="#blocked"`` so the UI
-    remains well-formed but the link is harmless.
+    Replaces dangerous URLs with ``#blocked`` so the UI remains well-formed
+    but the link is harmless. Handles double quotes, single quotes, and entity quotes.
 
     Args:
         html: Encoded HTML string.
@@ -241,14 +253,24 @@ def _strip_dangerous_urls(html):
         String with dangerous URL attributes replaced by ``#blocked``.
     """
     for attr in ("href", "src", "action", "formaction", "xlink:href"):
-        html = re.sub(
-            rf'({attr}\s*=\s*")(?:[^"]*)(?=")',
-            lambda m: m.group(1) + "#blocked"
-            if _DANGEROUS_URL_PATTERN.match(m.group(0).split("=", 1)[1].strip().strip('"'))
-            else m.group(0),
-            html,
-            flags=re.IGNORECASE,
+        pattern = re.compile(
+            rf'({attr}\s*=\s*(?:"|\'|&quot;|&#39;))(.*?)(?="|\'|&quot;|&#39;)',
+            re.IGNORECASE,
         )
+
+        def _replace_url(match):
+            prefix = match.group(1)
+            url_val = match.group(2).strip()
+            decoded_val = (
+                url_val.replace("&amp;", "&")
+                .replace("&quot;", '"')
+                .replace("&#39;", "'")
+            )
+            if _is_dangerous_url(decoded_val):
+                return prefix + "#blocked"
+            return match.group(0)
+
+        html = pattern.sub(_replace_url, html)
     return html
 
 
@@ -325,14 +347,14 @@ def _restore_safe_tags(html, allowed_tags=None):
 
 def _restore_safe_attrs(html):
     """Restore ``class``, ``style``, ``id`` and other safe attributes
-    from their entity-encoded form.
+    from their entity-encoded form within restored tags.
 
     After ``_escape_entities`` turns ``class="foo"`` into
-    ``class=&quot;foo&quot;&#39;``, this converts only the safe attribute
+    ``class=&quot;foo&quot;``, this converts only the safe attribute
     markers back so the HTML renders correctly.
 
-    Only attributes in ``SAFE_ATTRS`` are restored. All other entity
-    references inside tag bodies stay encoded (defense-in-depth).
+    Only attributes in ``SAFE_ATTRS`` inside tag definitions are restored.
+    Entity references in body text stay encoded (defense-in-depth).
 
     Args:
         html: HTML string with entity-encoded attributes.
@@ -340,23 +362,20 @@ def _restore_safe_attrs(html):
     Returns:
         String with safe attribute names restored to raw form.
     """
-    # Restore attribute names: &quot; → " for value delimiters
-    # when the attribute name is in SAFE_ATTRS
-    for attr in SAFE_ATTRS:
-        # Pattern: attr=&quot;value&quot;
-        html = re.sub(
-            rf"({re.escape(attr)})\s*=\s*&quot;",
-            r'\1="',
-            html,
-        )
-    # Restore remaining content entities inside tag bodies
-    # &quot; → " (inside tag bodies where they serve as attribute delimiters)
-    html = re.sub(
-        r'&quot;',
-        '"',
-        html,
-    )
-    return html
+    def _fix_tag_attrs(match):
+        tag_str = match.group(0)
+        for attr in SAFE_ATTRS:
+            tag_str = re.sub(
+                rf'(\b{re.escape(attr)}\s*=\s*)&quot;((?:(?!&quot;).)*)&quot;',
+                r'\1"\2"',
+                tag_str,
+                flags=re.IGNORECASE,
+            )
+        return tag_str
+
+    # Process all opening or self-closing tags with attributes
+    return re.sub(r'<[a-zA-Z0-9]+(?:\s+[^>]*)?>', _fix_tag_attrs, html)
+
 
 
 # ---------------------------------------------------------------------------
@@ -364,7 +383,7 @@ def _restore_safe_attrs(html):
 # ---------------------------------------------------------------------------
 
 
-def sanitize_html(text, allow_tags):
+def sanitize_html(text, allow_tags=None):
     """Sanitize HTML text, allowing only a specified set of tags.
 
     Pipeline:

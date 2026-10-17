@@ -190,10 +190,18 @@ class ScheduledActionsTabMixin:
 
     # ── Database ───────────────────────────────────────────────────
 
+    def _sa_get_db_path(self) -> str:
+        """Return the active vault DB path, honoring memory_vault and config patches."""
+        import sys
+        mv = sys.modules.get("memory_vault")
+        if mv is not None and hasattr(mv, "DB_PATH"):
+            return mv.DB_PATH
+        import config
+        return getattr(config, "DB_PATH", DB_PATH)
+
     def _sa_ensure_table(self):
         """Create the scheduled_tasks table if it doesn't exist."""
-        import memory_vault
-        db_path = getattr(memory_vault, "DB_PATH", DB_PATH)
+        db_path = self._sa_get_db_path()
         try:
             conn = sqlite3.connect(db_path, timeout=15.0)
             try:
@@ -212,7 +220,7 @@ class ScheduledActionsTabMixin:
         """
         tasks = []
         try:
-            conn = sqlite3.connect(DB_PATH, timeout=15.0)
+            conn = sqlite3.connect(self._sa_get_db_path(), timeout=15.0)
             try:
                 conn.row_factory = sqlite3.Row
                 cursor = conn.execute(
@@ -295,8 +303,7 @@ class ScheduledActionsTabMixin:
         now = datetime.now(timezone.utc)
         next_run = now + timedelta(seconds=interval)
 
-        import memory_vault
-        db_path = getattr(memory_vault, "DB_PATH", DB_PATH)
+        db_path = self._sa_get_db_path()
         try:
             conn = sqlite3.connect(db_path, timeout=15.0)
             try:
@@ -338,8 +345,7 @@ class ScheduledActionsTabMixin:
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        import memory_vault
-        db_path = getattr(memory_vault, "DB_PATH", DB_PATH)
+        db_path = self._sa_get_db_path()
         try:
             conn = sqlite3.connect(db_path, timeout=15.0)
             try:
@@ -419,8 +425,7 @@ class ScheduledActionsTabMixin:
             now_str = now.strftime("%Y-%m-%d %H:%M:%S")
             next_str = next_run.strftime("%Y-%m-%d %H:%M:%S")
 
-            import memory_vault
-            db_path = getattr(memory_vault, "DB_PATH", DB_PATH)
+            db_path = self._sa_get_db_path()
             try:
                 conn = sqlite3.connect(db_path, timeout=15.0)
                 try:

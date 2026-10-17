@@ -33,6 +33,44 @@ GRAMMAR_DIR = os.path.join(WORKSPACE_DIR, "data", "grammars")
 SAVE_MARKER_PATH = os.path.join(LOG_DIR, ".save_complete")
 MAX_BACKUPS = 20
 
+
+def is_within_workspace(path: str, root: str | None = None) -> bool:
+    """Return True only if ``path`` resolves to ``root`` or something inside it.
+
+    Canonical path-containment check for every caller that accepts a
+    user-supplied path (plugins, tool executors, web handlers). Replaces the
+    historical ``os.path.abspath(p).startswith(WORKSPACE_DIR)`` idiom, which is
+    a STRING prefix test and therefore fails OPEN on any sibling directory whose
+    name merely begins with the workspace name -- ``C:\\KokertechAI_backup`` and
+    ``C:\\KokertechAI_cleanup_20261009`` both passed the old guard.
+
+    Uses ``os.path.realpath`` (resolves symlinks and NTFS junctions, so a link
+    into another tree cannot smuggle a path through) and ``os.path.normcase``
+    (Windows case-insensitive compare), matching the house defense in
+    ``services/code_intelligence.py::_validate_path``.
+
+    ``root`` defaults to ``WORKSPACE_DIR``. Callers that hold their own copy of
+    the root (plugins do, so tests can monkeypatch it) must pass it explicitly.
+
+    ANTI-FRAGILITY: locked by tests/test_plugin_workspace_guard.py::
+    test_prefix_sibling_directory_is_blocked and
+    test_absolute_escape_is_blocked.
+    """
+    if not path:
+        return False
+    base = root if root is not None else WORKSPACE_DIR
+    if not base:
+        return False
+    try:
+        resolved = os.path.normcase(os.path.realpath(path))
+        resolved_root = os.path.normcase(os.path.realpath(base))
+        return os.path.commonpath([resolved, resolved_root]) == resolved_root
+    except (OSError, ValueError):
+        # ValueError: mixed absolute/relative paths, or different drives
+        # (C: vs D:) which commonpath refuses to compare.
+        # OSError: realpath failed on a malformed or unreadable path.
+        return False
+
 # mtime + TTL cache for _load_settings() — prevents redundant disk I/O
 # when called repeatedly within the min-interval window.
 _settings_mtime_cache: dict = {"mtime": 0.0, "last_check": 0.0}

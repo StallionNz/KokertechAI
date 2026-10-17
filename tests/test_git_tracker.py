@@ -64,6 +64,21 @@ class TestGitTrackerSnapshotFiles(unittest.TestCase):
             snap = GitTracker(repo_path=tmpdir)._snapshot_files()
             self.assertEqual(len(snap), 1)
 
+    def test_snapshot_skips_pruned_directories(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            open(os.path.join(tmpdir, "root.py"), "w").close()
+            venv_dir = os.path.join(tmpdir, ".venv")
+            os.makedirs(venv_dir, exist_ok=True)
+            open(os.path.join(venv_dir, "lib.py"), "w").close()
+            models_dir = os.path.join(tmpdir, "models")
+            os.makedirs(models_dir, exist_ok=True)
+            open(os.path.join(models_dir, "weights.gguf"), "w").close()
+
+            snap = GitTracker(repo_path=tmpdir)._snapshot_files()
+            # Only root.py should be in snap, .venv and models should be pruned
+            self.assertEqual(len(snap), 1)
+            self.assertIn(os.path.join(tmpdir, "root.py"), snap)
+
 class TestGitTrackerSuggestCommitMessage(unittest.TestCase):
     def setUp(self):
         self.tracker = GitTracker()

@@ -18,9 +18,13 @@ from tabs.neural_graph_tab import (
     TYPE_FALLBACK,
     REL_FALLBACK_COLOR,
     _get_rel_color,
+    RELATIONSHIP_STYLES,
+    REL_FALLBACK_STYLE,
+    _get_rel_style,
     AutoLinkWorker,
     NeuralGraphTabMixin,
 )
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QGraphicsScene
 
 # ── Helper: lightweight mock parent for mixin method tests ────────────
@@ -97,6 +101,42 @@ class TestGetRelColor(unittest.TestCase):
 
     def test_none_returns_fallback(self):
         self.assertEqual(_get_rel_color(None), REL_FALLBACK_COLOR)
+
+
+class TestGetRelStyle(unittest.TestCase):
+    """Tests for _get_rel_style helper and relationship style mappings."""
+
+    def test_rel_fallback_style_is_solid(self):
+        self.assertEqual(REL_FALLBACK_STYLE, Qt.PenStyle.SolidLine)
+
+    def test_relationship_styles_dict_structure(self):
+        self.assertIn("RELATES_TO", RELATIONSHIP_STYLES)
+        self.assertEqual(RELATIONSHIP_STYLES["RELATES_TO"], Qt.PenStyle.SolidLine)
+        self.assertIn("REFERENCES", RELATIONSHIP_STYLES)
+        self.assertEqual(RELATIONSHIP_STYLES["REFERENCES"], Qt.PenStyle.DashLine)
+
+    def test_known_types_return_correct_style(self):
+        self.assertEqual(_get_rel_style("RELATES_TO"), Qt.PenStyle.SolidLine)
+        self.assertEqual(_get_rel_style("REFERENCES"), Qt.PenStyle.DashLine)
+        self.assertEqual(_get_rel_style("DERIVED_FROM"), Qt.PenStyle.DotLine)
+        self.assertEqual(_get_rel_style("SEMANTIC_LINK"), Qt.PenStyle.DashDotLine)
+        self.assertEqual(_get_rel_style("CAUSES"), Qt.PenStyle.SolidLine)
+        self.assertEqual(_get_rel_style("DEPENDS_ON"), Qt.PenStyle.DashLine)
+        self.assertEqual(_get_rel_style("CONTAINS"), Qt.PenStyle.SolidLine)
+        self.assertEqual(_get_rel_style("PART_OF"), Qt.PenStyle.DotLine)
+        self.assertEqual(_get_rel_style("FOLLOWS_UP"), Qt.PenStyle.DashDotLine)
+
+    def test_case_insensitive(self):
+        self.assertEqual(_get_rel_style("references"), Qt.PenStyle.DashLine)
+        self.assertEqual(_get_rel_style("References"), Qt.PenStyle.DashLine)
+
+    def test_unknown_type_returns_fallback(self):
+        self.assertEqual(_get_rel_style("UNKNOWN_REL"), REL_FALLBACK_STYLE)
+        self.assertEqual(_get_rel_style(""), REL_FALLBACK_STYLE)
+
+    def test_none_returns_fallback(self):
+        self.assertEqual(_get_rel_style(None), REL_FALLBACK_STYLE)
+
 
 # ═══════════════════════════════════════════════════════════════════════
 # Mixin method tests (no QApplication needed — _MockParent + MagicMock)

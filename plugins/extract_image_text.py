@@ -1,5 +1,7 @@
 import os
 
+from config import WORKSPACE_DIR, is_within_workspace
+
 PLUGIN_METADATA = {
     "name": "Extract Image Text",
     "description": "Performs OCR on images using Tesseract to extract readable text",
@@ -15,7 +17,6 @@ SCHEMA = {
     "action": "EXTRACT_IMAGE_TEXT",
     "path": "<relative or absolute path to the image file>"
 }
-WORKSPACE_DIR = r"C:\KokertechAI"
 CHAR_LIMIT = 3000
 
 def execute(intent_json):
@@ -27,7 +28,7 @@ def execute(intent_json):
     full_path = os.path.abspath(os.path.join(WORKSPACE_DIR, raw_path.lstrip("\\/")))
     
     # Critical Security Gate
-    if not full_path.startswith(WORKSPACE_DIR):
+    if not is_within_workspace(full_path, WORKSPACE_DIR):
         return "❌ Security Exception: Target path is outside the strictly enforced workspace."
         
     if not os.path.exists(full_path):

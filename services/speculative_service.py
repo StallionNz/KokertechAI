@@ -36,6 +36,8 @@ class SpeculativeDraftEngine:
         system_prompt: str = "",
         draft_model: Optional[str] = None,
         verifier_model: Optional[str] = None,
+        draft_provider: Optional[str] = None,
+        verifier_provider: Optional[str] = None,
         draft_max_tokens: int = 512,
         draft_temperature: float = 0.2,
         verifier_max_tokens: int = 2048,
@@ -51,6 +53,8 @@ class SpeculativeDraftEngine:
             system_prompt: Optional governing system instructions.
             draft_model: Model name for fast drafting (defaults to config).
             verifier_model: Model name for primary verification.
+            draft_provider: Provider name for fast drafting (defaults to config).
+            verifier_provider: Provider name for primary verification.
             draft_max_tokens: Token budget for the draft stage.
             draft_temperature: Sampling temperature for drafting.
             verifier_max_tokens: Token budget for verification stage.
@@ -66,6 +70,8 @@ class SpeculativeDraftEngine:
                 - 'verified': bool (True if speculative verification ran)
                 - 'draft_model': str
                 - 'verifier_model': str
+                - 'draft_provider': str
+                - 'verifier_provider': str
         """
         def _log(msg: str) -> None:
             if progress_callback:
@@ -85,7 +91,17 @@ class SpeculativeDraftEngine:
             or CONFIG.get("speculative_draft_model", "")
         )
 
-        provider_name = CONFIG.get("active_provider", "local_llm")
+        active_provider = CONFIG.get("active_provider", "local_llm")
+        resolved_draft_provider = (
+            draft_provider
+            or CONFIG.get("speculative_draft_provider")
+            or active_provider
+        )
+        resolved_verifier_provider = (
+            verifier_provider
+            or CONFIG.get("speculative_verifier_provider")
+            or active_provider
+        )
 
         if cancel_event and cancel_event.is_set():
             return {
@@ -94,14 +110,26 @@ class SpeculativeDraftEngine:
                 "verified": False,
                 "draft_model": target_draft,
                 "verifier_model": target_verifier,
+                "draft_provider": resolved_draft_provider,
+                "verifier_provider": resolved_verifier_provider,
                 "cancelled": True,
             }
 
-        # If speculative drafting is not enabled or draft model matches verifier:
+        # Memory safety guard: if host memory is critically exhausted (>90%), bypass draft
         speculative_enabled = CONFIG.get("speculative_drafting_enabled", False)
+        try:
+            import psutil
+            if psutil.virtual_memory().percent > 90.0:
+                logger.warning("System memory > 90%; bypassing speculative draft stage")
+                _log("⚠️ System memory > 90%; bypassing draft for single-pass verifier")
+                speculative_enabled = False
+        except (ImportError, OSError, AttributeError) as exc:
+            logger.debug(f"psutil memory check skipped ({exc}); proceeding with configured settings")
+
+        # If speculative drafting is not enabled or draft model matches verifier:
         if not speculative_enabled or not target_draft or target_draft == target_verifier:
             _log("⚡ Single-pass inference (speculative drafting bypass)")
-            provider = get_provider(name=provider_name)
+            provider = get_provider(name=resolved_verifier_provider)
             messages = []
             if system_prompt:
                 messages.append({"role": "system", "content": system_prompt})
@@ -121,13 +149,15 @@ class SpeculativeDraftEngine:
                 "verified": False,
                 "draft_model": target_draft,
                 "verifier_model": target_verifier,
+                "draft_provider": resolved_draft_provider,
+                "verifier_provider": resolved_verifier_provider,
             }
 
         # Stage 1: Fast speculative drafting
-        _log(f"⚡ [SPECULATIVE DRAFT] Drafting via {target_draft}...")
+        _log(f"⚡ [SPECULATIVE DRAFT] Drafting via {target_draft} ({resolved_draft_provider})...")
         draft_content = ""
         try:
-            draft_provider = get_provider(name=provider_name)
+            draft_provider_inst = get_provider(name=resolved_draft_provider)
             draft_messages = []
             if system_prompt:
                 draft_messages.append({"role": "system", "content": system_prompt})
@@ -136,7 +166,7 @@ class SpeculativeDraftEngine:
                 "content": f"{prompt}\n\n[Generate a fast preliminary draft.]",
             })
 
-            draft_res = draft_provider.chat_completion(
+            draft_res = draft_provider_inst.chat_completion(
                 messages=draft_messages,
                 model=target_draft,
                 temperature=draft_temperature,
@@ -159,12 +189,14 @@ class SpeculativeDraftEngine:
                 "verified": False,
                 "draft_model": target_draft,
                 "verifier_model": target_verifier,
+                "draft_provider": resolved_draft_provider,
+                "verifier_provider": resolved_verifier_provider,
                 "cancelled": True,
             }
 
         # If draft failed or returned empty, do single-pass on verifier
         if not draft_content.strip():
-            provider = get_provider(name=provider_name)
+            provider = get_provider(name=resolved_verifier_provider)
             messages = []
             if system_prompt:
                 messages.append({"role": "system", "content": system_prompt})
@@ -183,12 +215,14 @@ class SpeculativeDraftEngine:
                 "verified": False,
                 "draft_model": target_draft,
                 "verifier_model": target_verifier,
+                "draft_provider": resolved_draft_provider,
+                "verifier_provider": resolved_verifier_provider,
             }
 
         # Stage 2: Verifier refinement
-        _log(f"🔍 [SPECULATIVE VERIFY] Verifying and refining via {target_verifier}...")
+        _log(f"🔍 [SPECULATIVE VERIFY] Verifying and refining via {target_verifier} ({resolved_verifier_provider})...")
         try:
-            verifier_provider = get_provider(name=provider_name)
+            verifier_provider_inst = get_provider(name=resolved_verifier_provider)
             verifier_messages = []
             if system_prompt:
                 verifier_messages.append({"role": "system", "content": system_prompt})
@@ -201,7 +235,7 @@ class SpeculativeDraftEngine:
             )
             verifier_messages.append({"role": "user", "content": verifier_prompt})
 
-            v_res = verifier_provider.chat_completion(
+            v_res = verifier_provider_inst.chat_completion(
                 messages=verifier_messages,
                 model=target_verifier,
                 temperature=verifier_temperature,
@@ -215,6 +249,8 @@ class SpeculativeDraftEngine:
                 "verified": True,
                 "draft_model": target_draft,
                 "verifier_model": target_verifier,
+                "draft_provider": resolved_draft_provider,
+                "verifier_provider": resolved_verifier_provider,
             }
         except (RuntimeError, ValueError, OSError, TypeError, KeyError, TimeoutError, ConnectionError) as exc:
             logger.error(f"Speculative verification failed: {exc}")
@@ -225,5 +261,7 @@ class SpeculativeDraftEngine:
                 "verified": False,
                 "draft_model": target_draft,
                 "verifier_model": target_verifier,
+                "draft_provider": resolved_draft_provider,
+                "verifier_provider": resolved_verifier_provider,
                 "error": str(exc),
             }

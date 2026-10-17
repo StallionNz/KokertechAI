@@ -1,5 +1,7 @@
 import os
 
+from config import WORKSPACE_DIR, is_within_workspace
+
 PLUGIN_METADATA = {
     "name": "Read PDF",
     "description": "Extracts text from PDF files (up to 10 pages to protect VRAM)",
@@ -15,7 +17,6 @@ SCHEMA = {
     "action": "READ_PDF",
     "path": "<absolute or relative path to PDF>"
 }
-WORKSPACE_DIR = r"C:\KokertechAI"
 
 def execute(intent_json):
     try:
@@ -28,6 +29,9 @@ def execute(intent_json):
     
     full_path = os.path.abspath(os.path.join(WORKSPACE_DIR, raw_path.lstrip("\\/")))
     
+    if not is_within_workspace(full_path, WORKSPACE_DIR):
+        return "❌ Security Exception: Target path is outside the strictly enforced workspace."
+        
     if not os.path.exists(full_path):
         return f"❌ File not found: {full_path}"
         

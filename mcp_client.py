@@ -216,7 +216,19 @@ class MCPClientManager:
                 if cmd_name not in registry.plugins:
                     schema = tool.get("inputSchema", {})
                     properties = schema.get("properties", {})
-                    registry.plugins[cmd_name] = object()
+                    tool_name = tool.get("name", "")
+
+                    def _make_handler(c=conn, t=tool_name):
+                        def _handler(intent_json: dict):
+                            args = {k: v for k, v in intent_json.items() if k not in ("action", "command")}
+                            res = c.call_tool(t, args)
+                            if res.get("isError"):
+                                err_text = "; ".join(item.get("text", "") for item in res.get("content", []))
+                                return f"[ERROR] MCP {t}: {err_text}"
+                            return "\n".join(item.get("text", "") for item in res.get("content", []))
+                        return _handler
+
+                    registry.plugins[cmd_name] = _make_handler(conn, tool_name)
                     registry.metadata[cmd_name] = {
                         "description": tool.get("description", ""),
                         "schema": {k: v.get("description", "") for k, v in properties.items()},

@@ -4,6 +4,7 @@ import logging
 import requests
 from bs4 import BeautifulSoup
 from ai_base import get_provider
+from config import WORKSPACE_DIR
 
 PLUGIN_METADATA = {
     "name": "Research Topic",
@@ -20,7 +21,6 @@ SCHEMA = {
     "action": "RESEARCH_TOPIC",
     "topic": "<the specific topic to research>"
 }
-WORKSPACE_DIR = r"C:\KokertechAI"
 SETTINGS_PATH = os.path.join(WORKSPACE_DIR, "app_settings.json")
 
 def execute(intent_json):

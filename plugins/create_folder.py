@@ -1,5 +1,7 @@
 import os
 
+from config import WORKSPACE_DIR, is_within_workspace
+
 PLUGIN_METADATA = {
     "name": "Create Folder",
     "description": "Creates a new folder/directory within the workspace boundary",
@@ -15,7 +17,6 @@ SCHEMA = {
     "action": "CREATE_FOLDER",
     "path": "<folder name or relative path>"
 }
-WORKSPACE_DIR = r"C:\KokertechAI"
 
 def execute(intent_json):
     target = intent_json.get("path")
@@ -24,7 +25,7 @@ def execute(intent_json):
     
     full_path = os.path.abspath(os.path.join(WORKSPACE_DIR, target.lstrip("\\/")))
     
-    if not full_path.startswith(WORKSPACE_DIR):
+    if not is_within_workspace(full_path, WORKSPACE_DIR):
         return "❌ Security Exception: Path traversal attempt blocked."
         
     if os.path.exists(full_path):

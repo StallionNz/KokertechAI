@@ -1,5 +1,7 @@
 import os
 
+from config import WORKSPACE_DIR, is_within_workspace
+
 PLUGIN_METADATA = {
     "name": "Rename File",
     "description": "Renames or moves a file/folder within the workspace",
@@ -16,7 +18,6 @@ SCHEMA = {
     "source": "<current file/folder path>",
     "destination": "<new file/folder name or path>"
 }
-WORKSPACE_DIR = r"C:\KokertechAI"
 
 def execute(intent_json):
     src = intent_json.get("source")
@@ -25,11 +26,20 @@ def execute(intent_json):
     if not src or not dst:
         return "❌ Missing 'source' or 'destination' parameters."
         
-    full_src = os.path.abspath(os.path.join(WORKSPACE_DIR, src.lstrip("\\/")))
-    full_dst = os.path.abspath(os.path.join(WORKSPACE_DIR, dst.lstrip("\\/")))
+    clean_src = str(src).strip().lstrip("\\/")
+    clean_dst = str(dst).strip().lstrip("\\/")
+    if not clean_src or clean_src == "." or not clean_dst or clean_dst == ".":
+        return "❌ Security Exception: Source or destination cannot be the workspace root itself."
+
+    full_src = os.path.abspath(os.path.join(WORKSPACE_DIR, clean_src))
+    full_dst = os.path.abspath(os.path.join(WORKSPACE_DIR, clean_dst))
     
+    norm_root = os.path.normcase(os.path.abspath(WORKSPACE_DIR))
+    if os.path.normcase(full_src) == norm_root or os.path.normcase(full_dst) == norm_root:
+        return "❌ Security Exception: Moving or replacing the workspace root is forbidden."
+
     # Security Gate: Both paths must be inside the workspace
-    if not full_src.startswith(WORKSPACE_DIR) or not full_dst.startswith(WORKSPACE_DIR):
+    if not is_within_workspace(full_src, WORKSPACE_DIR) or not is_within_workspace(full_dst, WORKSPACE_DIR):
         return "❌ Security Exception: Paths must be within the workspace boundary."
         
     if not os.path.exists(full_src):
@@ -39,5 +49,5 @@ def execute(intent_json):
         os.makedirs(os.path.dirname(full_dst), exist_ok=True)
         os.rename(full_src, full_dst)
         return f"✅ Successfully renamed to {full_dst}"
-    except Exception as e:
-        return f"❌ Rename error: {str(e)}"
+    except (OSError, ValueError, RuntimeError, TypeError) as e:
+        return f"❌ Rename error: {str(e)}"

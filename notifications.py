@@ -157,6 +157,7 @@ class KokerNotificationManager(QObject):
         emoji = _CATEGORY_EMOJI.get(category, "")
         self._tray.showMessage(f"{emoji} {title}", body)
         self._active_toasts += 1
+        QTimer.singleShot(5000, self._on_toast_expired)
 
     # -------------------------------------------------------------------
     # Toast lifecycle
@@ -172,8 +173,8 @@ class KokerNotificationManager(QObject):
     # -------------------------------------------------------------------
 
     def _process_queue(self):
-        """Drain all queued notifications into _show_toast."""
-        while not self._message_queue.empty():
+        """Drain queued notifications into _show_toast if capacity is available."""
+        while self._active_toasts < self._max_concurrent_toasts and not self._message_queue.empty():
             try:
                 title, message, category = self._message_queue.get_nowait()
             except queue.Empty:

@@ -2119,9 +2119,10 @@ class SettingsTabMixin:
 
         def _do_kill():
             killed = []
+            current_pid = os.getpid()
             for proc in psutil.process_iter(["name", "pid"]):
                 try:
-                    if proc.info["name"] in targets:
+                    if proc.info["name"] in targets and proc.info["pid"] != current_pid:
                         proc.kill()
                         killed.append(proc.info["name"])
                 except (psutil.NoSuchProcess, psutil.AccessDenied):

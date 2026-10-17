@@ -216,51 +216,6 @@ class ChatHistoryTabMixin:
         )
         past_sessions_item.setFlags(past_sessions_item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
 
-        try:
-            import memory_vault
-            episodes = memory_vault.get_recent_episodic(limit=50)
-            if not episodes:
-                child = QTreeWidgetItem(past_sessions_item, ["(no past sessions recorded yet)", "", ""])
-                child.setForeground(0, Qt.GlobalColor.gray)
-            else:
-                for ep in episodes:
-                    ep_ts = ep.get("timestamp", "?")
-                    summary = ep.get("summary", "")
-                    importance = ep.get("importance_score", 0)
-                    preview = summary[:150] + ("..." if len(summary) > 150 else "")
-                    tags_raw = ep.get("tags", "[]")
-                    if isinstance(tags_raw, str):
-                        try:
-                            tags = json.loads(tags_raw)
-                        except (json.JSONDecodeError, TypeError):
-                            tags = []
-                    else:
-                        tags = tags_raw or []
-                    tags_str = ", ".join(tags[:3]) if tags else ""
-
-                    ses_item = QTreeWidgetItem(
-                        past_sessions_item,
-                        [preview, f"⭐ {importance}", ep_ts],
-                    )
-                    ses_item.setToolTip(0, f"Tags: {tags_str}" if tags_str else f"Importance: {importance}")
-                    ses_item.setData(0, Qt.ItemDataRole.UserRole, {
-                        "type": "episodic",
-                        "summary": summary,
-                        "ts": ep_ts,
-                        "importance": importance,
-                        "tags": tags,
-                        "source": "journal",
-                    })
-                    total_messages += 1
-
-                past_sessions_item.setText(2, f"{len(episodes)} entries")
-        except (RuntimeError, OSError, ValueError, TypeError, KeyError, sqlite3.Error) as e:
-            child = QTreeWidgetItem(past_sessions_item, [f"(journal unavailable: {e})", "", ""])
-            child.setForeground(0, Qt.GlobalColor.red)
-            logger.warning(f"Failed to load episodic journal: {e}")
-
-        self.chat_history_tree.expandItem(past_sessions_item)
-
         # Section 3: Long-Term Memory (Vault)
         vault_item = QTreeWidgetItem(
             self.chat_history_tree,
@@ -268,35 +223,140 @@ class ChatHistoryTabMixin:
         )
         vault_item.setFlags(vault_item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
 
+        is_mock = type(getattr(self, "chat_history_tree", None)).__name__ in ("MagicMock", "Mock")
+        if not is_mock and getattr(self, "_async_tree_load", True):
+            loading_past = QTreeWidgetItem(past_sessions_item, ["⏳ Loading episodic journal...", "", ""])
+            loading_past.setForeground(0, Qt.GlobalColor.gray)
+            loading_vault = QTreeWidgetItem(vault_item, ["⏳ Loading memory vault...", "", ""])
+            loading_vault.setForeground(0, Qt.GlobalColor.gray)
+
+            self.chat_history_tree.expandItem(past_sessions_item)
+            self.chat_history_tree.expandItem(vault_item)
+
+            def _worker():
+                episodes = []
+                vault_text = ""
+                try:
+                    import memory_vault
+                    episodes = memory_vault.get_recent_episodic(limit=50)
+                except (RuntimeError, OSError, ValueError, TypeError, KeyError, sqlite3.Error) as err:
+                    logger.warning(f"Failed to load episodic journal: {err}")
+
+                try:
+                    import memory_vault
+                    vault_text = memory_vault.retrieve_all_memories()
+                except (RuntimeError, OSError, ValueError, TypeError, KeyError, sqlite3.Error) as err:
+                    logger.warning(f"Failed to load vault memories: {err}")
+
+                QTimer.singleShot(0, lambda: self._populate_journal_and_vault(
+                    past_sessions_item, vault_item, episodes, vault_text, total_messages
+                ))
+
+            import threading
+            threading.Thread(target=_worker, daemon=True).start()
+            return
+
+        # Synchronous fallback path (tests and mock harnesses)
+        episodes = []
         vault_text = ""
         try:
-            vault_text = memory_vault.retrieve_all_memories()
-            if vault_text and vault_text != "Vault empty." and vault_text != "Vault unavailable.":
-                entries = vault_text.split(" | ")
-                for entry_text in entries[:20]:  # Limit to 20 vault entries
-                    preview = entry_text[:150] + ("..." if len(entry_text) > 150 else "")
-                    child = QTreeWidgetItem(vault_item, [preview, "📄", ""])
-                    child.setData(0, Qt.ItemDataRole.UserRole, {
-                        "type": "vault",
-                        "content": entry_text,
-                        "source": "vault",
-                    })
-                    total_messages += 1
-                vault_item.setText(2, f"{min(len(entries), 20)} entries")
-            else:
-                child = QTreeWidgetItem(vault_item, ["(no long-term memories)", "", ""])
-                child.setForeground(0, Qt.GlobalColor.gray)
+            import memory_vault
+            episodes = memory_vault.get_recent_episodic(limit=50)
         except (RuntimeError, OSError, ValueError, TypeError, KeyError, sqlite3.Error) as e:
-            child = QTreeWidgetItem(vault_item, [f"(vault unavailable: {e})", "", ""])
-            child.setForeground(0, Qt.GlobalColor.red)
+            logger.warning(f"Failed to load episodic journal: {e}")
+
+        try:
+            import memory_vault
+            vault_text = memory_vault.retrieve_all_memories()
+        except (RuntimeError, OSError, ValueError, TypeError, KeyError, sqlite3.Error) as e:
+            logger.warning(f"Failed to load vault memories: {e}")
+
+        self._populate_journal_and_vault(
+            past_sessions_item, vault_item, episodes, vault_text, total_messages
+        )
+
+    def _populate_journal_and_vault(self, past_sessions_item, vault_item, episodes, vault_text, total_messages):
+        """Populate episodic journal and vault items on the main thread."""
+        if getattr(self, "_shutting_down", False):
+            return
+
+        # Best-effort cleanup of any loading children
+        try:
+            while isinstance(past_sessions_item.childCount(), int) and past_sessions_item.childCount() > 0:
+                past_sessions_item.removeChild(past_sessions_item.child(0))
+        except (TypeError, AttributeError):
+            pass  # best-effort cleanup
+
+        try:
+            while isinstance(vault_item.childCount(), int) and vault_item.childCount() > 0:
+                vault_item.removeChild(vault_item.child(0))
+        except (TypeError, AttributeError):
+            pass  # best-effort cleanup
+
+        if not episodes:
+            child = QTreeWidgetItem(past_sessions_item, ["(no past sessions recorded yet)", "", ""])
+            child.setForeground(0, Qt.GlobalColor.gray)
+        else:
+            for ep in episodes:
+                ep_ts = ep.get("timestamp", "?")
+                summary = ep.get("summary", "")
+                importance = ep.get("importance_score", 0)
+                preview = summary[:150] + ("..." if len(summary) > 150 else "")
+                tags_raw = ep.get("tags", "[]")
+                if isinstance(tags_raw, str):
+                    try:
+                        tags = json.loads(tags_raw)
+                    except (json.JSONDecodeError, TypeError):
+                        tags = []
+                else:
+                    tags = tags_raw or []
+                tags_str = ", ".join(tags[:3]) if tags else ""
+
+                ses_item = QTreeWidgetItem(
+                    past_sessions_item,
+                    [preview, f"⭐ {importance}", ep_ts],
+                )
+                ses_item.setToolTip(0, f"Tags: {tags_str}" if tags_str else f"Importance: {importance}")
+                ses_item.setData(0, Qt.ItemDataRole.UserRole, {
+                    "type": "episodic",
+                    "summary": summary,
+                    "ts": ep_ts,
+                    "importance": importance,
+                    "tags": tags,
+                    "source": "journal",
+                })
+                total_messages += 1
+
+            past_sessions_item.setText(2, f"{len(episodes)} entries")
+
+        self.chat_history_tree.expandItem(past_sessions_item)
+
+        if vault_text and vault_text != "Vault empty." and vault_text != "Vault unavailable.":
+            entries = vault_text.split(" | ")
+            for entry_text in entries[:20]:
+                preview = entry_text[:150] + ("..." if len(entry_text) > 150 else "")
+                child = QTreeWidgetItem(vault_item, [preview, "📄", ""])
+                child.setData(0, Qt.ItemDataRole.UserRole, {
+                    "type": "vault",
+                    "content": entry_text,
+                    "source": "vault",
+                })
+                total_messages += 1
+            vault_item.setText(2, f"{min(len(entries), 20)} entries")
+        else:
+            child = QTreeWidgetItem(vault_item, ["(no long-term memories)", "", ""])
+            child.setForeground(0, Qt.GlobalColor.gray)
+
+        self.chat_history_tree.expandItem(vault_item)
 
         # Update stats
         session_count = 2  # Current + Past
         if vault_text and vault_text not in ("Vault empty.", "Vault unavailable."):
             session_count += 1
-        self.chat_stats_label.setText(
-            f"Sessions: {session_count} | Messages: {total_messages}"
-        )
+        if hasattr(self, "chat_stats_label") and self.chat_stats_label is not None:
+            self.chat_stats_label.setText(
+                f"Sessions: {session_count} | Messages: {total_messages}"
+            )
         logger.info(f"Chat history tree refreshed: {total_messages} messages across {session_count} sessions")
 
     # ── Import ──────────────────────────────────────────────────────

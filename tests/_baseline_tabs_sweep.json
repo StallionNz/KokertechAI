@@ -1,55 +1,55 @@
 {
   "version": 1,
   "schema": "tabs-regression-baseline",
-  "captured_at": "2026-10-02T18:49:34.891118+00:00",
+  "captured_at": "2026-10-17T06:54:28.241193+00:00",
   "files": {
     "tests/test_session_log_tab.py": {
       "status": "PASS",
-      "duration_seconds": 37.3
+      "duration_seconds": 20.6
     },
     "tests/test_settings_tab.py": {
       "status": "PASS",
-      "duration_seconds": 54.3
+      "duration_seconds": 16.1
     },
     "tests/test_web_view_tab.py": {
       "status": "PASS",
-      "duration_seconds": 49.0
+      "duration_seconds": 14.9
     },
     "tests/test_health_tab.py": {
       "status": "PASS",
-      "duration_seconds": 52.7
+      "duration_seconds": 15.2
     },
     "tests/test_memory_browser_tab.py": {
       "status": "PASS",
-      "duration_seconds": 49.0
+      "duration_seconds": 15.3
     },
     "tests/test_mcp_client_tab.py": {
       "status": "PASS",
-      "duration_seconds": 41.2
+      "duration_seconds": 16.3
     },
     "tests/test_neural_graph.py": {
       "status": "PASS",
-      "duration_seconds": 30.6
+      "duration_seconds": 17.3
     },
     "tests/test_rag_tab.py": {
       "status": "PASS",
-      "duration_seconds": 37.3
+      "duration_seconds": 13.7
     },
     "tests/test_sprint13_ui_wiring.py": {
       "status": "PASS",
-      "duration_seconds": 53.3
+      "duration_seconds": 15.0
     },
     "tests/test_tab_qt_interface.py": {
       "status": "PASS",
-      "duration_seconds": 35.0
+      "duration_seconds": 14.5
     },
     "tests/test_hotkey_system.py": {
       "status": "PASS",
-      "duration_seconds": 40.5
+      "duration_seconds": 15.2
     },
     "tests/test_kokertechController.py": {
       "status": "PASS",
-      "duration_seconds": 39.3
+      "duration_seconds": 24.9
     }
   }
 }

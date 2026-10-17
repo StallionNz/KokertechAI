@@ -59,6 +59,29 @@ def _get_rel_color(rel_type: str) -> str:
     return RELATIONSHIP_COLORS.get(rel_type.upper(), REL_FALLBACK_COLOR)
 
 
+# ── Relationship type → pen style mapping for accessible edge rendering ──
+RELATIONSHIP_STYLES = {
+    "RELATES_TO":    Qt.PenStyle.SolidLine,
+    "REFERENCES":    Qt.PenStyle.DashLine,
+    "DERIVED_FROM":  Qt.PenStyle.DotLine,
+    "SEMANTIC_LINK": Qt.PenStyle.DashDotLine,
+    "CAUSES":        Qt.PenStyle.SolidLine,
+    "DEPENDS_ON":    Qt.PenStyle.DashLine,
+    "CONTAINS":      Qt.PenStyle.SolidLine,
+    "PART_OF":       Qt.PenStyle.DotLine,
+    "FOLLOWS_UP":    Qt.PenStyle.DashDotLine,
+}
+REL_FALLBACK_STYLE = Qt.PenStyle.SolidLine
+
+
+def _get_rel_style(rel_type: str) -> Qt.PenStyle:
+    """Return Qt.PenStyle for a relationship type, with fallback."""
+    if not rel_type:
+        return REL_FALLBACK_STYLE
+    return RELATIONSHIP_STYLES.get(rel_type.upper(), REL_FALLBACK_STYLE)
+
+
+
 class AutoLinkWorker(QThread):
     """Worker thread for computing semantic auto-link suggestions."""
 
@@ -596,8 +619,6 @@ class NeuralGraphTabMixin:
                     continue
                 pair = (min(src, tgt), max(src, tgt))
                 pair_links[pair].append((src, tgt, rel, weight, conf))
-
-        base_style = Qt.PenStyle.DashLine if self._expand_focus_id else Qt.PenStyle.SolidLine
         for pair, edge_list in pair_links.items():
             a, b = pair
             p1, p2 = pos[a], pos[b]
@@ -633,7 +654,8 @@ class NeuralGraphTabMixin:
                 color.setAlpha(alpha)
 
                 link_pen = QPen(color, pen_width)
-                link_pen.setStyle(base_style)
+                edge_style = Qt.PenStyle.DashLine if self._expand_focus_id else _get_rel_style(rel)
+                link_pen.setStyle(edge_style)
 
                 line = EdgeItem(sx, sy, ex, ey, a, b, rel_type=rel, weight=weight, confidence=conf)
                 line._offset_x = nx  # store for drag repositioning
@@ -1185,11 +1207,13 @@ class NeuralGraphTabMixin:
 
         # Gather connected node IDs
         connected = {focus}
-        for src, tgt, _ in links:
-            if src == focus:
-                connected.add(tgt)
-            if tgt == focus:
-                connected.add(src)
+        for link in links:
+            if len(link) >= 2:
+                src, tgt = link[0], link[1]
+                if src == focus:
+                    connected.add(tgt)
+                if tgt == focus:
+                    connected.add(src)
 
         for item in self.graph_scene.items():
             if isinstance(item, NodeGraphicsItem):
@@ -1350,10 +1374,16 @@ class NeuralGraphTabMixin:
 
     def _sync_type_checkboxes(self, checked: bool):
         """Sync all type checkbox widgets to match _type_visibility state."""
-        for child in self.findChildren(QCheckBox):
-            child.blockSignals(True)
-            child.setChecked(checked)
-            child.blockSignals(False)
+        if hasattr(self, "_type_checkboxes") and self._type_checkboxes:
+            for cb in self._type_checkboxes.values():
+                cb.blockSignals(True)
+                cb.setChecked(checked)
+                cb.blockSignals(False)
+        elif hasattr(self, "_graph_panel") and self._graph_panel:
+            for child in self._graph_panel.findChildren(QCheckBox):
+                child.blockSignals(True)
+                child.setChecked(checked)
+                child.blockSignals(False)
 
     def _apply_type_filter(self):
         """Apply current type visibility to the scene, respecting expand/search state."""

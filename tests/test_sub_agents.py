@@ -247,6 +247,28 @@ class TestMode2VerificationLoop(unittest.TestCase):
             self.assertEqual(result["status"], "approved")
             self.assertEqual(result["retries"], 0)
 
+    def test_mode2_default_is_rejected_on_error_or_failure(self):
+        """ANTI-FRAGILITY: Auditor error or failure messages must trigger rejection and retries."""
+        from sub_agents import OrchestratorAgent, SubAgent
+        orch = OrchestratorAgent()
+        planner = SubAgent("Planner")
+        coder = SubAgent("Coder")
+        auditor = SubAgent("Auditor")
+
+        with patch.object(planner, "execute", return_value="Plan"), \
+             patch.object(coder, "execute", side_effect=["code_v1()", "code_v2()"]), \
+             patch.object(auditor, "execute", side_effect=["Error: Model connection lost", "APPROVED: LGTM"]):
+
+            result = orch.run_mode2(
+                goal="Handle auditor transient error",
+                planner=planner,
+                coder=coder,
+                auditor=auditor,
+                max_retries=2,
+            )
+            self.assertEqual(result["status"], "approved")
+            self.assertEqual(result["retries"], 1)
+
     def test_mode2_custom_is_rejected_predicate(self):
         """Verify caller can pass a custom rejection evaluation predicate."""
         from sub_agents import OrchestratorAgent, SubAgent

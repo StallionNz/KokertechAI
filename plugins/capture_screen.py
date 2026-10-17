@@ -5,6 +5,8 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+from config import WORKSPACE_DIR
+
 PLUGIN_METADATA = {
     "name": "Capture & Analyze Screen",
     "description": "Captures the current screen (or specified monitor) and optionally analyzes it using a vision-capable AI model",
@@ -23,7 +25,6 @@ SCHEMA = {
     "query": "<optional natural language question about the screen content>"
 }
 
-WORKSPACE_DIR = r"C:\KokertechAI"
 
 def execute(intent_json):
     monitor = intent_json.get("monitor", 1)

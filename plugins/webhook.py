@@ -106,20 +106,34 @@ def _register_route(app, cmd, plugin_fn):
     """
     import functools
 
+    wrapper_target = getattr(plugin_fn, "execute", plugin_fn) if (hasattr(plugin_fn, "execute") or callable(plugin_fn)) else (lambda: None)
+
     @app.route(f"/webhook/{cmd}", methods=["POST"])
-    @functools.wraps(plugin_fn.execute if hasattr(plugin_fn, "execute") else (lambda: None))
+    @functools.wraps(wrapper_target)
     def _webhook_handler():
         from flask import request, jsonify
+        import plugin_registry
+        pr = plugin_registry.registry
+
+        if not pr.is_enabled(cmd):
+            return jsonify({"ok": False, "error": f"Plugin '{cmd}' is disabled"}), 403
 
         try:
-            payload = request.get_json(silent=True) or {}
-        except Exception:
-            return jsonify({"ok": False, "error": "Invalid JSON payload"}), 400
+            payload = request.get_json(silent=True)
+            if payload is None:
+                payload = {}
+            if not isinstance(payload, dict):
+                return jsonify({"ok": False, "error": "JSON payload must be a dictionary"}), 400
+        except (ValueError, TypeError, KeyError) as e:
+            return jsonify({"ok": False, "error": f"Invalid JSON payload: {e}"}), 400
 
         try:
-            result = plugin_fn.execute(payload)
+            fn = getattr(plugin_fn, "execute", plugin_fn) if (hasattr(plugin_fn, "execute") or callable(plugin_fn)) else None
+            if fn is None:
+                return jsonify({"ok": False, "error": f"Plugin '{cmd}' has no executable entrypoint"}), 500
+            result = fn(payload)
             return jsonify({"ok": True, "result": str(result)})
-        except Exception as e:
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError) as e:
             logger.error(f"Webhook /webhook/{cmd} execution failed: {e}")
             return jsonify({"ok": False, "error": str(e)}), 500
 
@@ -180,6 +194,9 @@ def execute(intent_json):
     if not target:
         return "❌ Missing 'target' parameter — specify a plugin command name (e.g. SEARCH_WEB)"
 
+    if not isinstance(payload, dict):
+        return "❌ 'payload' must be a JSON dictionary of parameters"
+
     # Resolve from the live plugin registry
     try:
         import plugin_registry
@@ -195,10 +212,13 @@ def execute(intent_json):
         return f"❌ Plugin '{target}' is disabled — enable it in the Plugins tab first"
 
     try:
-        plugin_fn = pr.plugins[target]
-        result = plugin_fn.execute(payload)
+        plugin_obj = pr.plugins[target]
+        fn = getattr(plugin_obj, "execute", plugin_obj) if (hasattr(plugin_obj, "execute") or callable(plugin_obj)) else None
+        if fn is None:
+            return f"❌ Plugin '{target}' has no valid execute handler"
+        result = fn(payload)
         logger.info(f"WEBHOOK -> {target}: executed via AI command")
         return f"✅ Webhook triggered '{target}': {result}"
-    except Exception as e:
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError) as e:
         logger.error(f"WEBHOOK -> {target} failed: {e}")
         return f"❌ Webhook '{target}' failed: {e}"

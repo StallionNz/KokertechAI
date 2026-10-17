@@ -116,6 +116,7 @@ class GraphLayoutWorker(QThread):
         area = float(w * h)
         k = max(50.0, min(250.0, 0.75 * math.sqrt(area / float(n))))
         k_sq = k * k
+        max_repel_sq = 9.0 * k_sq
 
         iterations = min(self.MAX_ITERATIONS, max(40, self.iterations))
         temp = float(w) / 10.0
@@ -135,7 +136,10 @@ class GraphLayoutWorker(QThread):
                     xj, yj = node_coords[j][0], node_coords[j][1]
                     dx = xi - xj
                     dy = yi - yj
-                    dist = math.hypot(dx, dy)
+                    dist_sq = dx * dx + dy * dy
+                    if dist_sq > max_repel_sq:
+                        continue
+                    dist = math.sqrt(dist_sq)
                     if dist < 0.001:
                         # Jitter coincident nodes apart deterministically
                         dx = 0.1 * math.cos(float(i + j))

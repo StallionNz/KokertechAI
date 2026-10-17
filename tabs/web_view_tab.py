@@ -133,11 +133,13 @@ class WebViewTabMixin:
 
         toolbar.addWidget(QLabel("Port:"))
 
-        self.web_port_spin = QSpinBox()
-        self.web_port_spin.setRange(1024, 65535)
-        self.web_port_spin.setValue(CONFIG.get("web_server_port", 5050))
-        self.web_port_spin.editingFinished.connect(self._on_port_changed)
-        toolbar.addWidget(self.web_port_spin)
+        self.web_tab_port_spin = QSpinBox()
+        self.web_tab_port_spin.setRange(1024, 65535)
+        self.web_tab_port_spin.setValue(CONFIG.get("web_server_port", 5050))
+        self.web_tab_port_spin.editingFinished.connect(self._on_port_changed)
+        toolbar.addWidget(self.web_tab_port_spin)
+        if not hasattr(self, "web_port_spin"):
+            self.web_port_spin = self.web_tab_port_spin
 
         self.web_status_lbl = QLabel("⏹ Stopped")
         self.web_status_lbl.setStyleSheet(
@@ -262,7 +264,7 @@ class WebViewTabMixin:
                 self.web_status_lbl.setText("⚠ Already running")
                 return
 
-            port = self.web_port_spin.value()
+            port = self.web_tab_port_spin.value()
             root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             script_fastapi = os.path.normpath(os.path.join(root_dir, "kokerpro_fastapi.py"))
             script_flask = os.path.normpath(os.path.join(root_dir, "kokerpro_web.py"))
@@ -364,14 +366,14 @@ class WebViewTabMixin:
         if not getattr(self, '_web_engine_available', False):
             self.web_page_status.setText("QtWebEngine not available — use Open in Browser")
             return
-        port = self.web_port_spin.value()
+        port = self.web_tab_port_spin.value()
         url = f"http://localhost:{port}"
         self.web_view.setUrl(QUrl(url))
         self.web_page_status.setText(f"Loading {url}...")
 
     def _open_external(self):
         """Open the web UI in the default system browser."""
-        port = self.web_port_spin.value()
+        port = self.web_tab_port_spin.value()
         url = f"http://localhost:{port}"
         QDesktopServices.openUrl(QUrl(url))
 
@@ -388,7 +390,7 @@ class WebViewTabMixin:
 
     def _on_port_changed(self):
         """Handle port spinbox change (triggered on editing finished)."""
-        port = self.web_port_spin.value()
+        port = self.web_tab_port_spin.value()
         CONFIG["web_server_port"] = port
         save_settings()
         self.web_url_input.setText(f"http://localhost:{port}")
@@ -402,11 +404,14 @@ class WebViewTabMixin:
         if progress < 100:
             self.web_page_status.setText(f"Loading... {progress}%")
         else:
-            self.web_page_status.setText("Page loaded")
-            self.web_status_lbl.setText("▶ Running")
-            self.web_status_lbl.setStyleSheet(
-                "font-size: 10pt; color: #10B981; font-weight: bold;"
-            )
+            if self._web_server_proc is not None and self._web_server_proc.poll() is None:
+                self.web_page_status.setText("Page loaded")
+                self.web_status_lbl.setText("▶ Running")
+                self.web_status_lbl.setStyleSheet(
+                    "font-size: 10pt; color: #10B981; font-weight: bold;"
+                )
+            else:
+                self.web_page_status.setText("Server stopped")
 
     # ── Navigation controls ──
 

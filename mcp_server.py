@@ -76,10 +76,14 @@ def handle_call_tool(name, arguments):
     if not registry.is_enabled(name):
         return {"isError": True, "content": [{"type": "text", "text": f"Tool disabled: {name}"}]}
     try:
-        intent = {"action": name, **arguments}
+        args = dict(arguments) if isinstance(arguments, dict) else {}
+        intent = {**args, "action": name}
         result = registry.execute_command(intent)
-        return {"content": [{"type": "text", "text": str(result)}]}
-    except Exception as e:
+        res_str = str(result)
+        if res_str.startswith("[ERROR]") or res_str.startswith("[EXECUTION FATAL ERROR]"):
+            return {"isError": True, "content": [{"type": "text", "text": res_str}]}
+        return {"content": [{"type": "text", "text": res_str}]}
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError) as e:
         return {"isError": True, "content": [{"type": "text", "text": str(e)}]}
 
 

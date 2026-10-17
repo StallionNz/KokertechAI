@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from cli.diff_viewer import compute_unified_diff, confirm_diff
 from cli.project_context import ProjectContext, detect
+from config import is_within_workspace
 from logging_config import get_logger
 from services.code_intelligence import CodeIntelligence
 
@@ -95,7 +96,11 @@ class CodingAgent:
             return False, "Undo stack is empty."
 
         record = self._undo_stack.pop()
-        abs_path = os.path.join(self.workspace, record.path)
+        clean_path = str(record.path).strip().lstrip("\\/")
+        abs_path = os.path.abspath(os.path.join(self.workspace, clean_path))
+        norm_ws = os.path.normcase(os.path.abspath(self.workspace))
+        if not is_within_workspace(abs_path, self.workspace) or os.path.normcase(abs_path) == norm_ws:
+            return False, f"Security Exception: Target path '{record.path}' is outside the workspace or is workspace root."
 
         try:
             if record.old_content is None:
@@ -122,7 +127,11 @@ class CodingAgent:
             return False, "Redo stack is empty."
 
         record = self._redo_stack.pop()
-        abs_path = os.path.join(self.workspace, record.path)
+        clean_path = str(record.path).strip().lstrip("\\/")
+        abs_path = os.path.abspath(os.path.join(self.workspace, clean_path))
+        norm_ws = os.path.normcase(os.path.abspath(self.workspace))
+        if not is_within_workspace(abs_path, self.workspace) or os.path.normcase(abs_path) == norm_ws:
+            return False, f"Security Exception: Target path '{record.path}' is outside the workspace or is workspace root."
 
         try:
             if record.new_content is None:

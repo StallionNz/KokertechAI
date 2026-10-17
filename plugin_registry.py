@@ -255,7 +255,7 @@ class PluginRegistry:
         Returns:
             Result string from the plugin, or an error description string.
         """
-        action = intent_json.get("action", "")
+        action = intent_json.get("action") or intent_json.get("command", "")
         if not action:
             return "[ERROR] Action '' unknown or not registered."
 

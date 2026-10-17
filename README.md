@@ -20,7 +20,7 @@ share one in-process AI backend and one local memory store:
 - **Local LLM** — `llama-cpp-python` running GGUF models fully in-process. No
   separate inference server and no external API. A mock mode is available for
   offline testing and CI.
-- **Desktop dashboard** — PyQt6 application (`main.py` → `app_core.py`) with 15+
+- **Desktop dashboard** — PyQt6 application (`main.py` → `app_core.py`) with 24
   tab modules covering chat, memory browsing, plugins, health, neural graph,
   cognitive agency, computer use, and more.
 - **Web UI** — Flask app on port `:5050` (`kokerpro_web.py`) for remote access,
@@ -39,7 +39,8 @@ share one in-process AI backend and one local memory store:
 ## Requirements
 
 - Windows (the desktop layer assumes it; the CLI and services are portable)
-- Python 3.10 (see `tox.ini`)
+- Python 3.10+ (`tox.ini` declares `py310`; CI pins 3.11, and the suite is
+  developed on 3.14 — see the `pytest.ini` header)
 - Optional: Docker, for the code sandbox
 - Optional: a local GGUF model file
 
@@ -64,7 +65,7 @@ python kokertech_terminal.py  # headless terminal CLI
 
 ## Testing
 
-The suite is ~164 test files and is designed for parallel execution:
+The suite lives in `tests/` and is designed for parallel execution:
 
 ```bash
 python scripts/run_parallel_chunked.py   # full suite, chunked (recommended)
@@ -87,6 +88,61 @@ python scripts/run_all_gates.py --json    # machine-readable output
 python scripts/run_all_gates.py --verbose # full output per gate
 ```
 
+## Terminal CLI & Slash Commands
+
+The interactive terminal CLI (`python kokertech_terminal.py`) provides 50+ built-in slash commands:
+
+| Category | Key Commands | Description |
+| --- | --- | --- |
+| **Conversation** | `/undo`, `/retry`, `/clear`, `/pin`, `/system` | Manage context turns, retry prompts, pin messages |
+| **Model & Health** | `/model`, `/health`, `/vram`, `/temp`, `/ctx` | Hot-swap models, check VRAM, run health diagnostics |
+| **Code & Diagnostics** | `/code`, `/diff`, `/search`, `/audit`, `/test` | Autonomous coding agent, git diff viewer, test runner |
+| **External & RAG** | `/rag`, `/web`, `/scan`, `/pipe`, `/multi` | Deep research, webpage context fetch, pipeline shell execution |
+| **Memory & Vault** | `/sql`, `/graph`, `/snapshot`, `/restore` | Query vault DB, inspect knowledge graphs, save snapshots |
+| **Sessions** | `/save`, `/load`, `/sessions`, `/fork`, `/export` | Session lifecycle, tagging, merging, and exports |
+| **Customization** | `/persona`, `/theme`, `/prompt`, `/alias`, `/config` | Switch personas, customize prompts, configure settings |
+
+### Autonomous Coding Workflows
+
+The terminal CLI features a built-in coding agent with interactive patch confirmation, diff rendering, and git snapshot tracking:
+
+1. **Investigate and patch a defect**:
+   ```text
+   >>> /code Refactor html_sanitizer.py to scope quote unescaping to tag delimiters
+   ⚡ [Buffy Mode] Analyzing file context...
+   Proposed diff:
+   --- a/html_sanitizer.py
+   +++ b/html_sanitizer.py
+   ...
+   Apply this diff to workspace? [Y/n]: y
+   ✔ Applied patch cleanly.
+   ```
+
+2. **Inspect and verify changes**:
+   ```text
+   >>> /diff
+   >>> /git
+   >>> /test
+   ```
+
+3. **Multi-model speculative drafting**:
+   ```text
+   >>> /config speculative_drafting_enabled true
+   >>> /config speculative_draft_provider local_llm
+   >>> /config speculative_verifier_provider cloud_llm
+   ```
+
+## Architecture V2 Modular Vault
+
+The memory layer is structured around the modular `vault/` package:
+
+- `vault/core.py` — Vault configuration, path resolution, and schema management
+- `vault/db.py` — SQLite connection lifecycle with thread-safe connection pooling (`timeout=15.0`)
+- `vault/graph.py` — Knowledge graph extraction, node/edge persistence, and semantic traversal
+- `vault/journal.py` — Episodic memory journal and session logging
+- `vault/search.py` — FTS5 hybrid search and embedding similarity ranking
+- `vault/sessions.py` — Session state persistence and metadata tracking
+
 ## Repository layout
 
 | Path | Contents |
@@ -96,13 +152,16 @@ python scripts/run_all_gates.py --verbose # full output per gate
 | `tabs/` | Dashboard tab modules |
 | `plugins/` | Native plugin implementations |
 | `services/` | Backend service layer (code intelligence, tool use, prompts, …) |
-| `cli/` | Terminal CLI package |
+| `vault/` | Modular Architecture V2 vault package (core, db, graph, journal, search, sessions) |
+| `cli/` | Terminal CLI package with 50+ slash commands & autonomous coding agent |
 | `agent/` | Agent behaviour contracts |
-| `.agents/` | Bundled skills |
+| `.agents/` | Bundled skills (local working tree only) |
 | `scripts/` | Pre-flight gates, test runners, maintenance tooling |
 | `tests/` | Test suite |
-| `vscode-freebuff-agents/` | VS Code agent extension sources |
-| `tools/` | Standalone utilities |
+| `vscode-freebuff-agents/` | VS Code agent extension sources (local working tree only) |
+
+`docs/`, `.agents/`, and `vscode-freebuff-agents/` are gitignored: they exist in
+the local working tree but are not part of this repository.
 
 ## Status
 

@@ -106,7 +106,12 @@ class GitTracker(QObject):
         if not os.path.isdir(target):
             return {}
         snap = {}
-        for root, _dirs, files in os.walk(target):
+        skip_dirs = {
+            ".venv", ".tox", "node_modules", ".git", "models", "voice_models",
+            "build", "dist", "__pycache__", "Backups", "_scratch", ".scratch", "_runs",
+        }
+        for root, dirs, files in os.walk(target):
+            dirs[:] = [d for d in dirs if d not in skip_dirs]
             for f in files:
                 full = os.path.join(root, f)
                 try:

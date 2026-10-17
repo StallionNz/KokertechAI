@@ -55,6 +55,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CASCADE_PATH = PROJECT_ROOT / "_runs" / "_cascade_summary.py"
 
 
+def setUpModule():
+    if not CASCADE_PATH.exists():
+        raise unittest.SkipTest(f"{CASCADE_PATH} not present (working-set internal script)")
+
+
 def _load_cascade_module():
     """Spec-load ``_cascade_summary.py`` as a uniquely-named module.
 

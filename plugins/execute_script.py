@@ -7,7 +7,7 @@ via docker_sandbox.py, with automatic local fallback.
 
 import os
 import sys
-from config import CONFIG
+from config import CONFIG, WORKSPACE_DIR, is_within_workspace
 from logging_config import get_logger
 
 logger = get_logger(name="ExecuteScript")
@@ -29,7 +29,6 @@ SCHEMA = {
     "content": "<python code to execute>",
     "sandbox": True
 }
-WORKSPACE_DIR = r"C:\KokertechAI"
 
 
 def execute(intent_json):
@@ -68,13 +67,17 @@ def execute(intent_json):
     # If code_content is empty, check if filename/path points to an existing file
     if not code_content and (intent_json.get("filename") or intent_json.get("path") or intent_json.get("file")):
         target = intent_json.get("filename") or intent_json.get("path") or intent_json.get("file")
+        # Every candidate must stay inside the workspace. An absolute or
+        # parent-directory target used to be opened here and then executed by
+        # this plugin, which made the file lookup itself a sandbox hole.
         candidate_paths = [
-            target,
             os.path.join(WORKSPACE_DIR, target),
             os.path.join(WORKSPACE_DIR, "scripts", target),
             os.path.join(WORKSPACE_DIR, "plugins", target),
         ]
         for cp in candidate_paths:
+            if not is_within_workspace(cp, WORKSPACE_DIR):
+                continue
             if os.path.isfile(cp):
                 try:
                     with open(cp, "r", encoding="utf-8") as f:

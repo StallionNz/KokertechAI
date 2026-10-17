@@ -214,9 +214,9 @@ def list_sessions(tag_filter: str = "", favorites_only: bool = False) -> list:
             sessions.append(_session_summary(data, path))
     except OSError:
         pass
-    # Sort: favorites first, then by updated
-    sessions.sort(key=lambda s: (not s.get("favorite", False), s.get("updated", "")),
-                  reverse=False)
+    # Sort: favorites first, then newest updated first
+    sessions.sort(key=lambda s: (s.get("favorite", False), s.get("updated", "")),
+                  reverse=True)
     return sessions
 
 
