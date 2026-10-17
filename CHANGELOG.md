@@ -4,6 +4,14 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 
 ---
 
+## [0.24.3] - 2026-10-18 — Sprint 8: Ambient Cockpit Telemetry & Fluid Audio Waveforms
+
+- **Ambient Cockpit Telemetry Sparklines (`tabs/telemetry_sparkline.py`)**: Real-time micro-sparkline graph in the status bar rendering rolling token generation velocity (t/s), dynamic VRAM utilization bar with warning thresholds (Crimson >90%, Amber >70%, Emerald normal), and speculative drafting multiplier badge (`⚡ Nx` / `⚡ Direct`). High-DPI QPainter antialiased rendering with smooth gradient fills and rich tooltip telemetry.
+- **Fluid Audio Waveform Push-to-Talk Visualizer (`tabs/audio_waveform.py`)**: Animated 7-bar equalizer widget docked in the input row next to `btn_mic`. Features 25 FPS wave physics reacting to microphone recording, VAD voice input, and TTS playback states (`idle`, `recording`, `speaking`). Emits click and recording toggle signals with smooth sinusoidal height interpolation.
+- **Executive App Wiring & Synchronization (`app_ui.py`, `app_hotkeys.py`, `app_lifecycle.py`)**: Integrated sparkline into `statusBar().addPermanentWidget()` and audio waveform into `input_row`. Synchronized live token velocity callbacks in `_on_stream_token` and `handle_ai_reply`, real-time VRAM polling in `update_vram`, push-to-talk toggling in `start_voice_record`/`stop_voice_record`, and TTS speaking states.
+- **Dedicated Ambient Telemetry Test Suite (`tests/test_ambient_telemetry.py`)**: Authored 12 unit tests covering ring buffer management, t/s samples, VRAM MB/GB calculations, speculative decoding badges, waveform state machine, RMS amplitude normalization, mouse click toggles, and crash-free offscreen paint events.
+- **Conductor Milestone Archival**: Completed, verified, and archived Sprint 8 tracks in `conductor/archive/`.
+
 ## [0.24.2] - 2026-10-18 — Sprint 7: Spotlight Omnibar & Universal Command Palette
 
 - **Spotlight Omnibar & Action Registry (`tabs/mini_hud.py`)**: Supercharged the floating Mini-HUD overlay into a full Raycast-grade Command Palette (`>`) with fuzzy matching across 22 tabs, executive system actions, and instant settings toggles.

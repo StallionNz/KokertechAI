@@ -818,6 +818,8 @@ class AppLifecycleMixin:
         self.vram_label.setStyleSheet(
             "color: #EF4444; font-weight: bold;" if is_high else "color: #10B981;"
         )
+        if hasattr(self, 'telemetry_sparkline') and self.telemetry_sparkline:
+            self.telemetry_sparkline.set_vram(vram, limit)
         # ── VRAM health events + rate-limiting ──
         already_notified = getattr(self, '_vram_high_notified', False)
         if is_high and not already_notified:
@@ -1219,6 +1221,8 @@ class AppLifecycleMixin:
                 live_tps = (self._gen_token_count - 1) / gen_elapsed
                 self.latency_label.setText(
                     f"⚡ {live_tps:.1f} tok/s | 📝 {self._gen_token_count} tok | streaming…")
+                if hasattr(self, 'telemetry_sparkline') and self.telemetry_sparkline:
+                    self.telemetry_sparkline.add_tps_sample(live_tps)
             except (RuntimeError, AttributeError, ZeroDivisionError):
                 # Deliberate (silent-catch audit): per-token hot path --
                 # widget torn down mid-stream; per-token logging would spam.
@@ -1638,6 +1642,8 @@ class AppLifecycleMixin:
                 self.latency_label.setStyleSheet(
                     f"font-size: 8pt; color: {color}; padding: 0 2px;"
                 )
+                if hasattr(self, 'telemetry_sparkline') and self.telemetry_sparkline:
+                    self.telemetry_sparkline.add_tps_sample(tps)
             except (ValueError, TypeError, AttributeError):
                 # Deliberate (silent-catch audit): cosmetic latency badge
                 # update; widget may be gone at response teardown.
@@ -1690,8 +1696,18 @@ class AppLifecycleMixin:
             self.latency_label.setStyleSheet(
                 f"font-size: 8pt; color: {color}; padding: 0 2px;"
             )
+            if hasattr(self, 'telemetry_sparkline') and self.telemetry_sparkline:
+                self.telemetry_sparkline.add_tps_sample(tps)
+
+        if hasattr(self, 'telemetry_sparkline') and self.telemetry_sparkline:
+            speedup = ai_data.get("speculative_speedup") or ai_data.get("draft_speedup")
+            acceptance = ai_data.get("draft_acceptance") or ai_data.get("speculative_acceptance")
+            if speedup is not None:
+                self.telemetry_sparkline.set_draft_stats(speedup, acceptance or 0.0)
 
         if CONFIG.get("tts_enabled", True) and final_text and final_text != 'Error':
+            if hasattr(self, 'audio_waveform') and self.audio_waveform:
+                self.audio_waveform.set_state("speaking")
             self.voice_output.speak(final_text[:500])
 
         if ai_data.get('command'):

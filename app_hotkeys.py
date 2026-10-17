@@ -235,6 +235,8 @@ class AppHotkeysMixin:
 
     def start_voice_record(self):
         self.btn_mic.setStyleSheet("background-color: #EF4444; color: white;")
+        if hasattr(self, 'audio_waveform') and self.audio_waveform:
+            self.audio_waveform.start_recording()
         from workers import VoiceRecorderWorker
         self.voice_worker = VoiceRecorderWorker()
         self.voice_worker.transcription_signal.connect(lambda t: self.txt_input.setPlainText(t))
@@ -244,6 +246,8 @@ class AppHotkeysMixin:
 
     def stop_voice_record(self):
         self.btn_mic.setStyleSheet("")
+        if hasattr(self, 'audio_waveform') and self.audio_waveform:
+            self.audio_waveform.stop_recording()
         if hasattr(self, 'voice_worker'):
             self.voice_worker.stop_recording()
 

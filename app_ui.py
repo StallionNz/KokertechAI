@@ -23,6 +23,8 @@ from app_hotkeys import _WAKE_WORD_AVAILABLE
 from tabs.activity_rail import ActivityRailWidget
 from tabs.inspector_drawer import InspectorDrawerWidget
 from tabs.canvas_renderer import CanvasBlockRenderer, PromptChipsBar
+from tabs.audio_waveform import AudioWaveformWidget
+from tabs.telemetry_sparkline import TelemetrySparklineWidget
 
 
 class AppUIMixin:
@@ -737,6 +739,15 @@ class AppUIMixin:
         elif not checked:
             # Switch to parsed thinking view
             self.thinking_display.setPlainText(parsed_thinking)
+
+    def _on_waveform_recording_toggled(self, is_recording: bool):
+        """Toggle push-to-talk recording from waveform click."""
+        if is_recording:
+            if hasattr(self, "start_voice_record"):
+                self.start_voice_record()
+        else:
+            if hasattr(self, "stop_voice_record"):
+                self.stop_voice_record()
 
     def _on_anchor_clicked(self, url):
         """Handle clicks on HTML anchor tags (retry links + external URLs).
@@ -2012,6 +2023,10 @@ class AppUIMixin:
         self.btn_mic.setFixedWidth(40)
         input_row.addWidget(self.btn_mic)
 
+        self.audio_waveform = AudioWaveformWidget(self)
+        self.audio_waveform.recording_toggled.connect(self._on_waveform_recording_toggled)
+        input_row.addWidget(self.audio_waveform)
+
         self.voice_barge_in_badge = QLabel("")
         self.voice_barge_in_badge.setStyleSheet(
             "font-size: 8pt; color: #F59E0B; font-weight: bold; padding: 2px;"
@@ -2146,6 +2161,9 @@ class AppUIMixin:
         self.vram_label = QLabel("VRAM: Checking...")
         self.vram_label.setObjectName("VramLabel")
         self.statusBar().addPermanentWidget(self.vram_label)
+
+        self.telemetry_sparkline = TelemetrySparklineWidget(self)
+        self.statusBar().addPermanentWidget(self.telemetry_sparkline)
 
         self.tabs.addTab(core_tab, "Core")
         self.tabs.addTab(self.create_workspace_tab(), "Workspace")
