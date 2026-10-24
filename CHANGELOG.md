@@ -4,6 +4,36 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 
 ---
 
+## [0.25.0] - 2026-10-25 — Sprints 9–12: Zero-Trust Defense, Storage Unification, Spatial Ergonomics & Autonomous Workflows
+
+- **Sprint 12: Tooling, Autonomous Workflows & Developer Infrastructure (`conductor/archive/sprint_12_tooling_workflows_and_infrastructure_20261018/`)**:
+  - Implemented per-step execution timeouts via `_run_single_step_timed` in `workflow_engine.py` using bounded thread executors.
+  - Conformed MCP client tool parameter unpacking to official JSON-RPC schemas in `mcp_client.py` and added standalone CLI entrypoint in `mcp_server.py`.
+  - Added OS pipe draining (`proc.communicate`) before process tree termination in `scripts/safe_subprocess.py` to prevent child process deadlocks.
+  - Fixed reversed log slice in `plugin_registry.py` for correct reverse-chronological order.
+  - Added `CanvasBlockType.OUTPUT` live streaming card with duration badges and copy links in `tabs/canvas_renderer.py`.
+- **Sprint 11: Spatial GUI Decoupling & Ergonomics Hardening (`conductor/archive/sprint_11_spatial_gui_decoupling_and_ergonomics_20261018/`)**:
+  - Offloaded synchronous `nvidia-smi` subprocesses and `VisionAnalyzer.analyze()` calls from the GUI event loop to background workers.
+  - Injected agent persona contracts into single-model chat in `kokertechController.py`.
+  - Added confirmation dialogs to destructive UI actions in `tabs/chat_history_tab.py` and `tabs/memory_browser_tab.py`.
+  - Decoupled Git commit message text changes from diff viewing in `tabs/git_tracker_tab.py` and added batch cancellation tokens in `tabs/document_pipeline_tab.py`.
+- **Sprint 10: Storage Architecture Unification & Dual-Vault Facade (`conductor/archive/sprint_10_storage_architecture_unification_20261018/`)**:
+  - Replaced all 58 connection-destroying `with closing(_get_conn())` instances in `memory_vault.py` with pooled `with get_conn()`.
+  - Unified `_connection_pool` and `_pool_lock` directly with `vault.db`, and `_vector_matrix_cache` with `vault.core`.
+  - Upgraded `_clear_connection_pool()` in `memory_vault.py` to close handles across all threads via `vault.db._clear_connection_pool()`, satisfying SQLite Invariant 2.
+  - Fixed `get_session_context` loop unindent in `vault/sessions.py` and `time_decay_rerank` timestamp parsing in `vault/search.py`.
+  - Maintained 100% line-count neutrality in `memory_vault.py` (3,846 lines; net 0 line drift).
+- **Sprint 9: Zero-Trust Runtime Defense & Invariant Hardening (`conductor/archive/sprint_9_zero_trust_runtime_defense_20261018/`)**:
+  - Disconnected duplicate stream signal registrations in `app_lifecycle.py`.
+  - Scoped Neural Graph type checkboxes strictly to local container in `tabs/neural_graph_tab.py`.
+  - Added reject filters for provider error strings and offline responses in `sub_agents.py:default_is_rejected()`.
+  - Enforced workspace root deletion and renaming protection in `plugins/delete_file.py` and `plugins/rename_file.py`.
+  - Hardened default-deny test vault isolation in `conftest.py`.
+- **Empirical Verification**:
+  - All 14 chunked pytest suites passed cleanly (**4,460 passed, 0 failed, 80 skipped, 0 errors**).
+  - All 12 tab test suites passed offscreen regression sweep (**12 PASS, 0 FAIL, 0 ERROR, 0 TIMEOUT**).
+  - All 12 pre-flight quality gates passed in 22.59s.
+
 ## [0.24.3] - 2026-10-18 — Sprint 8: Ambient Cockpit Telemetry & Fluid Audio Waveforms
 
 - **Ambient Cockpit Telemetry Sparklines (`tabs/telemetry_sparkline.py`)**: Real-time micro-sparkline graph in the status bar rendering rolling token generation velocity (t/s), dynamic VRAM utilization bar with warning thresholds (Crimson >90%, Amber >70%, Emerald normal), and speculative drafting multiplier badge (`⚡ Nx` / `⚡ Direct`). High-DPI QPainter antialiased rendering with smooth gradient fills and rich tooltip telemetry.

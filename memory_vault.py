@@ -23,7 +23,7 @@ import math
 import copy
 import importlib.util
 import threading
-from contextlib import closing
+from contextlib import contextmanager
 from typing import Optional, Union
 import re
 from collections import defaultdict, deque
@@ -76,11 +76,11 @@ _db_initialized: bool = False    # Lazy-init guard for ensure_tables_exist
 _current_session_id: str | None = None
 _session_start_time: datetime | None = None
 
-# Connection pooling for better performance (thread-local to avoid SQLite threading issues)
-_connection_pool = threading.local()
-_pool_lock = threading.Lock()
 _MAX_POOL_SIZE = 5
-
+try:
+    from vault.db import _connection_pool, _pool_lock
+except (ImportError, AttributeError):
+    _connection_pool, _pool_lock = threading.local(), threading.Lock()
 # Locks
 _session_lock = threading.Lock()
 _embedding_lock = threading.RLock()
@@ -321,16 +321,12 @@ def _get_conn() -> sqlite3.Connection:
 def _return_conn(conn: Optional[sqlite3.Connection]) -> None:
     """Return a connection to the pool for reuse."""
     if conn is not None:
-        # Rollback any pending transaction and reset connection state
         try:
             conn.rollback()
         except Exception:
-            pass  # Ignore errors during rollback
-        
-        # Initialize thread-local connection pool if it doesn't exist
+            pass  # rollback ignore
         if not hasattr(_connection_pool, 'pool'):
             _connection_pool.pool = []
-        
         with _pool_lock:
             if len(_connection_pool.pool) < _MAX_POOL_SIZE:
                 _connection_pool.pool.append(conn)
@@ -338,25 +334,29 @@ def _return_conn(conn: Optional[sqlite3.Connection]) -> None:
                 conn.close()
 
 
+@contextmanager
+def get_conn():
+    """Yield a pooled connection, returning it on context exit."""
+    conn = _get_conn()
+    try:
+        yield conn
+    finally:
+        _return_conn(conn)
+
+
 def _clear_connection_pool() -> None:
-    """Close all pooled connections and empty the pool.
-
-    Call this when ``DB_PATH`` is changed (e.g. in test setUp/tearDown)
-    to prevent stale connections from being reused against the wrong
-    database file.
-    """
-    # Initialize thread-local connection pool if it doesn't exist
-    if not hasattr(_connection_pool, 'pool'):
-        _connection_pool.pool = []
-    
+    """Close all pooled connections across threads and empty the pool."""
+    try:
+        from vault.db import _clear_connection_pool as _vccp
+        _vccp()
+    except (ImportError, AttributeError):
+        pass  # graceful fallback
     with _pool_lock:
-        while _connection_pool.pool:
-            conn = _connection_pool.pool.pop()
+        while hasattr(_connection_pool, 'pool') and _connection_pool.pool:
             try:
-                conn.close()
+                _connection_pool.pool.pop().close()
             except Exception:
-                pass
-
+                pass  # cleanup
 
 def checkpoint_wal(mode: str = "PASSIVE", db_path: Optional[str] = None) -> tuple[int, int, int]:
     """Execute SQLite WAL checkpoint and return (busy, log_frames, checkpointed_frames).
@@ -472,7 +472,7 @@ def _ensure_promoted_column():
     and treated as success).
     """
     try:
-        with closing(_get_conn()) as conn:
+        with get_conn() as conn:
             conn.execute(
                 "ALTER TABLE episodic_journal ADD COLUMN promoted INTEGER NOT NULL DEFAULT 0")
             conn.commit()
@@ -746,10 +746,10 @@ class _VectorMatrixCache:
         self.dims = None       # np.ndarray[int64] per-row dims
         self.valid = False
 
-
-_vector_matrix_cache = _VectorMatrixCache()
-
-
+try:
+    from vault.core import _vector_matrix_cache
+except (ImportError, AttributeError):
+    _vector_matrix_cache = _VectorMatrixCache()
 def _check_embedding_dims(embedding, context: str) -> None:
     """Warn when an embedding's dim differs from the active ``_EMBEDDING_DIM``.
 
@@ -791,7 +791,7 @@ def check_vector_cache_health() -> dict:
         "drift": 0,
     }
     try:
-        with closing(_get_conn()) as conn:
+        with get_conn() as conn:
             row = conn.execute(
                 "SELECT COUNT(*) FROM core_memories WHERE embedding IS NOT NULL AND length(embedding) > 0"
             ).fetchone()
@@ -833,7 +833,7 @@ def _get_vector_matrix():
             return (_vector_matrix_cache.ids, _vector_matrix_cache.matrix,
                     _vector_matrix_cache.dims)
     ensure_tables_exist()
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         rows = conn.execute(
             "SELECT id, embedding FROM core_memories WHERE embedding IS NOT NULL"
         ).fetchall()
@@ -908,7 +908,7 @@ def _search_vectors_by_embedding(query_emb, top_k: int) -> list:
     if not top_ids:
         return []
     placeholders = ",".join("?" * len(top_ids))
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         rows = conn.execute(
             f"SELECT id, node_type, content FROM core_memories WHERE id IN ({placeholders})",
             top_ids,
@@ -960,7 +960,7 @@ def _update_tags_async(memory_id: int, content: str):
                 tags = []
         except (json.JSONDecodeError, TypeError):
             tags = []
-        with closing(_get_conn()) as conn:
+        with get_conn() as conn:
             conn.execute("UPDATE core_memories SET tags = ? WHERE id = ?",
                          (json.dumps(tags), memory_id))
             conn.commit()
@@ -1129,7 +1129,7 @@ def semantic_search(query: str, top_k: int = 5, candidate_limit: int = 50) -> li
     query_emb = _get_embedding(query)
     if query_emb is None:
         # No embeddings available — return recent memories sorted by importance
-        with closing(_get_conn()) as conn:
+        with get_conn() as conn:
             rows = conn.execute(
                 "SELECT id, content, node_type, importance_score FROM core_memories "
                 "ORDER BY importance_score DESC, timestamp DESC LIMIT ?",
@@ -1148,7 +1148,7 @@ def semantic_search(query: str, top_k: int = 5, candidate_limit: int = 50) -> li
         scored.sort(key=lambda x: x[3], reverse=True)
         return scored[:top_k]
     # Fallback (no embeddings / dim mismatch): importance-ordered recents.
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         rows = conn.execute(
             "SELECT id, content, node_type, importance_score FROM core_memories "
             "ORDER BY importance_score DESC, timestamp DESC LIMIT ?",
@@ -1164,7 +1164,7 @@ def retrieve_all_memories() -> str:
     """
     ensure_tables_exist()
     try:
-        with closing(_get_conn()) as conn:
+        with get_conn() as conn:
             rows = conn.execute(
                 "SELECT id, node_type, content FROM core_memories ORDER BY id DESC"
             ).fetchall()
@@ -1198,7 +1198,7 @@ def link_memories(source_id: int, target_id: int,
     w = float(weight if weight is not None else 1.0)
     conf = float(confidence if confidence is not None else w)
     ts = timestamp or datetime.now(timezone.utc).isoformat()
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         cursor = conn.execute(
             "INSERT INTO memory_links (source_id, target_id, relationship_type, relation_type, weight, confidence, created_at, timestamp) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1223,7 +1223,7 @@ def reinforce_link(source_id: int, target_id: int, delta: float = 0.1,
     source_id = int(source_id)
     target_id = int(target_id)
     ts = datetime.now(timezone.utc).isoformat()
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         query = (
             "SELECT rowid AS id, weight FROM memory_links WHERE source_id = ? AND target_id = ?"
         )
@@ -1289,7 +1289,7 @@ def apply_link_decay(decay_factor: float = 0.95, min_weight: float = 0.05,
     if decay_factor < 0:
         raise ValueError("decay_factor must be non-negative")
     factor = float(decay_factor)
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         cursor = conn.execute(
             "UPDATE memory_links SET weight = ROUND(COALESCE(weight, 1.0) * ?, 4), "
             "confidence = ROUND(COALESCE(confidence, 1.0) * ?, 4)",
@@ -1314,7 +1314,7 @@ def get_memory_links(node_id: int = None, direction: str = "both",
     """
     ensure_tables_exist()
     min_w = float(min_weight) if min_weight is not None else 0.0
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         if node_id is None:
             rows = conn.execute(
                 "SELECT rowid AS id, source_id, target_id, relationship_type, "
@@ -1381,7 +1381,7 @@ def traverse_subgraph(start_node_id: int, max_hops: int = 2,
     if start_node_id is None:
         return {"start_node_id": None, "nodes": [], "links": [], "traversal_weights": {}, "paths": {}}
 
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         start_row = conn.execute(
             "SELECT id, content, node_type, importance_score, timestamp FROM core_memories WHERE id = ?",
             (start_node_id,)
@@ -1608,7 +1608,7 @@ def store_semantic_triple(subject: Union[str, int], predicate: str,
     if pred not in CANONICAL_RELATION_TYPES:
         pred = "RELATES_TO"
 
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         # Resolve subject
         if isinstance(subject, int):
             source_id = subject
@@ -1706,7 +1706,7 @@ def get_semantic_triples(node_id: int = None, limit: int = 100) -> list:
     Returns list of dicts: {link_id, source_id, target_id, subject, predicate, relation_type, object, timestamp, weight, confidence}.
     """
     ensure_tables_exist()
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         if node_id is None:
             rows = conn.execute(
                 "SELECT l.rowid AS link_id, l.source_id, l.target_id, "
@@ -1752,7 +1752,7 @@ def log_bias(agent_id: str, bias_type: str, confidence_score: float = 0.5, descr
     """
     ensure_tables_exist()
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         cursor = conn.execute(
             "INSERT INTO bias_ledger (timestamp, agent_id, bias_type, confidence_score, description) "
             "VALUES (?, ?, ?, ?, ?)",
@@ -1768,7 +1768,7 @@ def get_recent_bias(agent_id: str, limit: int = 10) -> list:
     Returns a list of dicts with timestamp, bias_type, confidence_score, description.
     """
     ensure_tables_exist()
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         rows = conn.execute(
             "SELECT timestamp, bias_type, confidence_score, description "
             "FROM bias_ledger WHERE agent_id = ? ORDER BY id DESC LIMIT ?",
@@ -1784,7 +1784,7 @@ def log_growth(agent_id: str, event_description: str, energy_shift: float = 0.0)
     """
     ensure_tables_exist()
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         cursor = conn.execute(
             "INSERT INTO growth_arcs (timestamp, agent_id, event_description, energy_shift) "
             "VALUES (?, ?, ?, ?)",
@@ -1800,7 +1800,7 @@ def get_growth_arc(agent_id: str, limit: int = 10) -> list:
     Returns a list of dicts with timestamp, event_description, energy_shift.
     """
     ensure_tables_exist()
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         rows = conn.execute(
             "SELECT timestamp, event_description, energy_shift "
             "FROM growth_arcs WHERE agent_id = ? ORDER BY id DESC LIMIT ?",
@@ -1878,7 +1878,7 @@ def rebuild_fts_index():
     when sync issues are suspected. Safe to call multiple times.
     """
     ensure_tables_exist(force=True)
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         try:
             conn.execute("INSERT INTO core_memories_fts(core_memories_fts) VALUES('rebuild')")
             conn.execute("INSERT INTO episodic_journal_fts(episodic_journal_fts) VALUES('rebuild')")
@@ -1915,7 +1915,7 @@ def check_fts_health() -> dict:
         "error": None,
     }
     try:
-        with closing(_get_conn()) as conn:
+        with get_conn() as conn:
             c1 = conn.execute("SELECT COUNT(*) FROM core_memories").fetchone()[0]
             # In FTS5 external content tables, the shadow table <name>_docsize stores
             # the exact count of indexed rows in the FTS index structure.
@@ -1979,7 +1979,7 @@ def fts5_search(query: str, top_k: int = 10, allow_self_heal: bool = True) -> li
     results = []
     need_heal = False
 
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         # Search core_memories
         try:
             fts_rows = conn.execute(
@@ -2177,7 +2177,7 @@ def log_search(query: str, result_count: int, latency_ms: float,
     ensure_tables_exist()
     meta_json = json.dumps(metadata or {})
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         cursor = conn.execute(
             "INSERT INTO search_log (timestamp, query, result_count, latency_ms, search_type, metadata) "
             "VALUES (?, ?, ?, ?, ?, ?)",
@@ -2501,7 +2501,7 @@ def store_entity(name: str, entity_type: str = "concept",
             embedding = None
     embedding_blob = _encode_embedding(embedding) if embedding is not None else None
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         # Check if entity exists
         existing = conn.execute(
             "SELECT id, mention_count FROM kg_entities WHERE name = ? AND entity_type = ?",
@@ -2548,7 +2548,7 @@ def store_relationship(source_entity_id: int, target_entity_id: int,
         relationship_type = "RELATES_TO"
     ensure_tables_exist()
     meta_json = json.dumps(metadata or {})
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         # Check for existing duplicate
         existing = conn.execute(
             "SELECT id, confidence FROM kg_relationships WHERE source_entity_id = ? AND target_entity_id = ? AND relationship_type = ?",
@@ -2579,7 +2579,7 @@ def get_entity(entity_id: int = None, name: str = None) -> dict:
     Name lookup is case-insensitive. Returns a dict with entity fields or None.
     """
     ensure_tables_exist()
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         if entity_id is not None:
             row = conn.execute(
                 "SELECT * FROM kg_entities WHERE id = ?", (entity_id,)
@@ -2602,7 +2602,7 @@ def search_entities(query: str, entity_type: str = None, top_k: int = 10) -> lis
     SQLite error.
     """
     ensure_tables_exist()
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         if entity_type:
             rows = conn.execute(
                 "SELECT * FROM kg_entities WHERE entity_type = ? AND INSTR(LOWER(name), LOWER(?)) > 0 "
@@ -2630,7 +2630,7 @@ def get_entity_relationships(entity_id: int, direction: str = "both",
     """
     ensure_tables_exist()
     results = []
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         if direction in ("outgoing", "both"):
             if rel_type:
                 rows = conn.execute(
@@ -2712,7 +2712,7 @@ def graph_traverse(start_entity_id: int, depth: int = 2,
 def get_graph_stats() -> dict:
     """Return summary statistics of the knowledge graph."""
     ensure_tables_exist()
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         entity_count = conn.execute("SELECT COUNT(*) AS c FROM kg_entities").fetchone()["c"]
         rel_count = conn.execute("SELECT COUNT(*) AS c FROM kg_relationships").fetchone()["c"]
         type_dist = conn.execute(
@@ -2809,7 +2809,7 @@ def fuzzy_merge_entities(threshold: float = 0.85) -> int:
     merges performed.
     """
     ensure_tables_exist()
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         entities = conn.execute(
             "SELECT id, name, mention_count FROM kg_entities ORDER BY mention_count DESC"
         ).fetchall()
@@ -2823,7 +2823,7 @@ def fuzzy_merge_entities(threshold: float = 0.85) -> int:
                     primary, secondary = e2, e1
                 else:
                     primary, secondary = e1, e2
-                with closing(_get_conn()) as conn:
+                with get_conn() as conn:
                     # Update relationships
                     conn.execute(
                         "UPDATE kg_relationships SET source_entity_id = ? WHERE source_entity_id = ?",
@@ -2861,7 +2861,7 @@ def detect_communities(min_cluster_size: int = 3) -> list:
     'size', and 'entities' keys.
     """
     ensure_tables_exist()
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         rels = conn.execute(
             "SELECT source_entity_id, target_entity_id FROM kg_relationships"
         ).fetchall()
@@ -2909,7 +2909,7 @@ def export_graph(fmt: str = "json") -> dict:
     'relationship_count', 'format', and 'exported_at' keys.
     """
     ensure_tables_exist()
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         entities = [dict(r) for r in conn.execute("SELECT * FROM kg_entities").fetchall()]
         relationships = [dict(r) for r in conn.execute("SELECT * FROM kg_relationships").fetchall()]
     for e in entities:
@@ -3045,7 +3045,7 @@ def cascade_cleanup_orphaned_entities() -> int:
     Returns the number of entities removed.
     """
     ensure_tables_exist()
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         rows = conn.execute(
             "SELECT id FROM kg_entities e WHERE NOT EXISTS ("
             "SELECT 1 FROM kg_relationships WHERE source_entity_id = e.id OR target_entity_id = e.id"
@@ -3204,7 +3204,7 @@ def get_current_session_id() -> str:
             return _current_session_id
         sid = _generate_session_id()
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with closing(_get_conn()) as conn:
+        with get_conn() as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO session_metadata (session_id, start_time, entry_count) VALUES (?, ?, 0)",
                 (sid, ts)
@@ -3225,7 +3225,7 @@ def start_new_session(summary: str = "", metadata: dict = None) -> str:
         old_sid = _current_session_id
         # Update old session summary
         if old_sid and summary:
-            with closing(_get_conn()) as conn:
+            with get_conn() as conn:
                 conn.execute(
                     "UPDATE session_metadata SET summary = ?, end_time = datetime('now','localtime') WHERE session_id = ?",
                     (summary, old_sid)
@@ -3234,7 +3234,7 @@ def start_new_session(summary: str = "", metadata: dict = None) -> str:
         # Create new session
         sid = _generate_session_id()
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with closing(_get_conn()) as conn:
+        with get_conn() as conn:
             conn.execute(
                 "INSERT INTO session_metadata (session_id, start_time, entry_count) VALUES (?, ?, 0)",
                 (sid, ts)
@@ -3248,7 +3248,7 @@ def start_new_session(summary: str = "", metadata: dict = None) -> str:
 def list_recent_sessions(limit: int = 10) -> list:
     """Return a list of recent session metadata dicts."""
     ensure_tables_exist()
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         rows = conn.execute(
             "SELECT * FROM session_metadata ORDER BY id DESC LIMIT ?",
             (limit,)
@@ -3281,7 +3281,7 @@ def get_session_context(limit: int = 10) -> str:
         # graceful fallback
         pass
     ensure_tables_exist()
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         return "No episodic journal entries yet."
     # end get_session_context
 
@@ -3292,7 +3292,7 @@ def delete_session(session_id: str) -> bool:
     Returns True on success.
     """
     ensure_tables_exist()
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         conn.execute("DELETE FROM episodic_journal WHERE session_id = ?", (session_id,))
         conn.execute("DELETE FROM session_metadata WHERE session_id = ?", (session_id,))
         conn.commit()
@@ -3316,7 +3316,7 @@ def store_episodic(summary: str, session_id: str = None,
     tags_json = json.dumps(tags or [])
     meta_json = json.dumps(metadata or {})
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         cursor = conn.execute(
             "INSERT INTO episodic_journal (timestamp, session_id, summary, tags, importance_score, metadata) "
             "VALUES (?, ?, ?, ?, ?, ?)",
@@ -3351,7 +3351,7 @@ def search_episodic(query: str, top_k: int = 5) -> list:
     except Exception as e:
         logger.debug(f"FTS5 episodic search failed, falling back to substring matching: {e}")
     # Fallback: substring matching
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         rows = conn.execute(
             "SELECT id, summary, importance_score FROM episodic_journal "
             "WHERE INSTR(LOWER(summary), LOWER(?)) > 0 "
@@ -3368,7 +3368,7 @@ def get_recent_episodic(limit: int = 10, session_id: str = None) -> list:
     importance_score, metadata.
     """
     ensure_tables_exist()
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         if session_id:
             rows = conn.execute(
                 "SELECT * FROM episodic_journal WHERE session_id = ? ORDER BY id DESC LIMIT ?",
@@ -3411,7 +3411,7 @@ def consolidate_episodic(importance_threshold: int = 6, max_age_days: int = 7) -
     ensure_tables_exist()
     _ensure_promoted_column()
     cutoff = (datetime.now() - timedelta(days=max_age_days)).strftime("%Y-%m-%d %H:%M:%S")
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         rows = conn.execute(
             "SELECT id, summary, importance_score FROM episodic_journal "
             "WHERE promoted = 0 "
@@ -3450,7 +3450,7 @@ def get_episodic_context(limit: int = 10, session_id: str = None,
     Returns a multi-line string or "No episodic journal entries yet." if empty.
     """
     ensure_tables_exist()
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         if session_id:
             rows = conn.execute(
                 "SELECT * FROM episodic_journal WHERE session_id = ? ORDER BY id DESC LIMIT ?",
@@ -3530,7 +3530,7 @@ def global_search(query: str, top_k: int = 5, include_keywords: bool = True) -> 
 
     # Include keyword results if requested
     if include_keywords:
-        with closing(_get_conn()) as conn:
+        with get_conn() as conn:
             core_rows = conn.execute(
                 "SELECT id, content FROM core_memories WHERE INSTR(LOWER(content), LOWER(?)) > 0 LIMIT ?",
                 (query, top_k)
@@ -3557,7 +3557,7 @@ def record_persona_vote(prompt: str, persona_a: str, persona_b: str,
     """
     ensure_tables_exist()
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         cursor = conn.execute(
             "INSERT INTO persona_votes (timestamp, prompt, persona_a, persona_b, response_a, response_b, winner, notes) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -3573,7 +3573,7 @@ def update_persona_vote(vote_id: int, winner: str, notes: str = "") -> bool:
     Returns True on success.
     """
     ensure_tables_exist()
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         conn.execute(
             "UPDATE persona_votes SET winner = ?, notes = ? WHERE id = ?",
             (winner, notes, vote_id)
@@ -3589,7 +3589,7 @@ def get_persona_leaderboard(limit: int = 10) -> list:
     sorted by win rate descending.
     """
     ensure_tables_exist()
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         rows = conn.execute(
             "SELECT persona_a AS persona FROM persona_votes "
             "UNION SELECT persona_b AS persona FROM persona_votes"
@@ -3597,7 +3597,7 @@ def get_persona_leaderboard(limit: int = 10) -> list:
     leaderboard = {}
     for r in rows:
         persona = r["persona"]
-        with closing(_get_conn()) as conn:
+        with get_conn() as conn:
             total = conn.execute(
                 "SELECT COUNT(*) AS c FROM persona_votes WHERE persona_a = ? OR persona_b = ?",
                 (persona, persona)
@@ -3613,7 +3613,7 @@ def get_persona_leaderboard(limit: int = 10) -> list:
 def get_recent_persona_votes(limit: int = 10) -> list:
     """Return recent persona vote records as dicts."""
     ensure_tables_exist()
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         rows = conn.execute(
             "SELECT * FROM persona_votes ORDER BY id DESC LIMIT ?",
             (limit,)
@@ -3628,7 +3628,7 @@ def get_recent_persona_votes(limit: int = 10) -> list:
 def get_core_memory_by_id(memory_id: int) -> dict:
     """Fetch a single core memory by ID."""
     ensure_tables_exist()
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         row = conn.execute(
             "SELECT * FROM core_memories WHERE id = ?", (memory_id,)
         ).fetchone()
@@ -3638,7 +3638,7 @@ def get_core_memory_by_id(memory_id: int) -> dict:
 def get_all_core_memories(limit: int = 100) -> list:
     """Return all core memories as dicts, ordered by id DESC."""
     ensure_tables_exist()
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         rows = conn.execute(
             "SELECT * FROM core_memories ORDER BY id DESC LIMIT ?",
             (limit,)
@@ -3653,7 +3653,7 @@ def update_entry_content(entry_id: int, new_content: str, source: str = "core") 
     Returns True on success.
     """
     ensure_tables_exist()
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         if source == "core":
             conn.execute("UPDATE core_memories SET content = ? WHERE id = ?", (new_content, entry_id))
         else:
@@ -3669,7 +3669,7 @@ def boost_entry_importance(entry_id: int, increment: int = 1) -> bool:
     Returns True on success.
     """
     ensure_tables_exist()
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         conn.execute(
             "UPDATE core_memories SET importance_score = MIN(10, importance_score + ?) WHERE id = ?",
             (increment, entry_id)
@@ -3686,7 +3686,7 @@ def delete_entry(entry_id: int, source: str = "core") -> bool:
     """
     ensure_tables_exist()
     table = "core_memories" if source == "core" else "episodic_journal"
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
         conn.execute(f"DELETE FROM {table} WHERE id = ?", (entry_id,))
         conn.commit()
         # FTS cleanup (inside with block while conn is open)
@@ -3748,7 +3748,7 @@ def generate_daily_summary(log_callback=None) -> int:
         return 0
     ensure_tables_exist()
     cutoff = (datetime.now() - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
-    with closing(_get_conn()) as conn:
+    with get_conn() as conn:
             today_start = datetime.now().strftime("%Y-%m-%d")
             existing = conn.execute(
                 "SELECT COUNT(*) AS c FROM episodic_journal "
@@ -3821,7 +3821,7 @@ def generate_daily_summary(log_callback=None) -> int:
         # Mark original entries as summarized
         for e in unsummarized:
             try:
-                with closing(_get_conn()) as conn:
+                with get_conn() as conn:
                     old_meta = json.loads(e["metadata"]) if e["metadata"] else {}
                     old_meta["summarized_in_daily"] = "true"
                     conn.execute(
