@@ -29,7 +29,8 @@ class SandboxConfig:
     """
     def __init__(self, image="python:3.11-slim", memory_limit="256m",
                  cpu_period=100000, cpu_quota=50000, timeout=30,
-                 network_disabled=True, max_output_chars=10000):
+                 network_disabled=True, max_output_chars=10000,
+                 allow_local_fallback=True):
         self.image = image
         self.memory_limit = memory_limit
         self.cpu_period = cpu_period
@@ -37,6 +38,7 @@ class SandboxConfig:
         self.timeout = timeout
         self.network_disabled = network_disabled
         self.max_output_chars = max_output_chars
+        self.allow_local_fallback = allow_local_fallback
 
 class ExecutionResult:
     """
@@ -107,25 +109,40 @@ def _try_pull_image(client, image):
             return False
 
 
-def execute_code(code, config=None):
+def execute_code(code, config=None, allow_local_fallback=None):
     """
     Execute Python code in a Docker sandbox or locally with fallback.
-        
-        Args:
-            code: Python code to execute
-            config: SandboxConfig with resource limits (uses defaults if None)
-            
-        Returns:
-            ExecutionResult with stdout, stderr, exit_code, etc.
-        
+
+    Args:
+        code: Python code to execute
+        config: SandboxConfig with resource limits (uses defaults if None)
+        allow_local_fallback: bool override to allow or disallow local execution
+
+    Returns:
+        ExecutionResult with stdout, stderr, exit_code, etc.
     """
     if config is None:
         config = SandboxConfig()
+
+    can_fallback = (
+        allow_local_fallback
+        if allow_local_fallback is not None
+        else getattr(config, "allow_local_fallback", True)
+    )
+
     if is_docker_available():
         try:
             return _execute_in_docker(code, config)
         except RuntimeError:
             pass  # Fall through to local execution on Docker failure
+
+    if not can_fallback:
+        return ExecutionResult(
+            exit_code=-1,
+            error="Docker sandbox is unavailable and local unsandboxed execution fallback is disabled.",
+            docker_used=False,
+        )
+
     return _execute_local(code, config)
 
 
@@ -155,21 +172,20 @@ def _execute_in_docker(code, config):
             docker_used=True,
         )
 
+    import shutil
     import tempfile
 
+    temp_dir = tempfile.mkdtemp(prefix="koker_sandbox_")
+    fpath = os.path.join(temp_dir, "script.py")
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".py", delete=False, encoding="utf-8"
-        ) as f:
+        with open(fpath, "w", encoding="utf-8") as f:
             f.write(code)
-            fpath = f.name
 
         volumes = {}
         if sys.platform == "win32":
-            # On Windows, mount the temp dir
-            tmpdir = os.path.dirname(fpath)
-            volumes[tmpdir] = {"bind": "/code", "mode": "rw"}
-            container_code_path = f"/code/{os.path.basename(fpath)}"
+            # On Windows, mount dedicated isolated temp dir with read-only permissions
+            volumes[temp_dir] = {"bind": "/code", "mode": "ro"}
+            container_code_path = "/code/script.py"
         else:
             volumes[fpath] = {"bind": "/code.py", "mode": "ro"}
             container_code_path = "/code.py"
@@ -242,7 +258,7 @@ def _execute_in_docker(code, config):
             except Exception:
                 pass
             try:
-                os.unlink(fpath)
+                shutil.rmtree(temp_dir, ignore_errors=True)
             except (OSError, NameError):
                 pass
     except Exception as e:

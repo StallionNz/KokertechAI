@@ -29,3 +29,4 @@ jobs:
       - name: Run Quality Gates
         run: |
           python scripts/run_all_gates.py
+          python scripts/run_parallel_chunked.py

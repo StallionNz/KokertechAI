@@ -306,7 +306,7 @@ def _restore_safe_tags(html, allowed_tags=None):
 
     # Opening tags: &lt;tag attr="value"&gt;
     html = re.sub(
-        rf"&lt;({tags_alt})([^&]*(?:&(?:quot|#39|amp);[^&]*)*)\s*&gt;",
+        rf"&lt;({tags_alt})((?:\s+[^&<>]*(?:&(?:quot|#39|amp);[^&<>]*)*)?)\s*&gt;",
         r"<\1\2>",
         html,
         flags=re.IGNORECASE,
@@ -322,16 +322,17 @@ def _restore_safe_tags(html, allowed_tags=None):
 
     # Self-closing: &lt;tag/&gt; or &lt;tag /&gt;
     html = re.sub(
-        rf"&lt;({tags_alt})\s*/&gt;",
-        r"<\1/>",
+        rf"&lt;({tags_alt})((?:\s+[^&<>]*(?:&(?:quot|#39|amp);[^&<>]*)*)?)\s*/&gt;",
+        r"<\1\2/>",
         html,
         flags=re.IGNORECASE,
     )
 
-    # Restore void elements (br, hr, img) that may appear without closing
-    for tag in VOID_ELEMENTS:
+    # Restore void elements (br, hr, img) that may appear without closing only if allowed
+    allowed_voids = VOID_ELEMENTS & set(tags)
+    for tag in allowed_voids:
         html = re.sub(
-            rf"&lt;({re.escape(tag)})([^>]*?)&gt;",
+            rf"&lt;({re.escape(tag)})((?:\s+[^&<>]*(?:&(?:quot|#39|amp);[^&<>]*)*)?)\s*&gt;",
             rf"<{tag}\2>",
             html,
             flags=re.IGNORECASE,

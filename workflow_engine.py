@@ -351,25 +351,35 @@ def execute_workflow(workflow, progress_callback=None, stop_event=None):
         # Execute all steps in parallel (no dependency checking in parallel mode)
         threads = []
         lock = threading.Lock()
+        completed_names = set()
 
         def _run_step(s):
             sr = execute_step(s)
             with lock:
                 step_results.append(sr)
+                completed_names.add(s.name)
 
         for s in workflow.steps:
             t = threading.Thread(target=_run_step, args=(s,), daemon=True)
-            threads.append(t)
+            threads.append((t, s))
             t.start()
 
-        for t in threads:
-            t.join(timeout=30)
+        for t, s in threads:
+            step_timeout = getattr(s, "timeout", None) or 30
+            t.join(timeout=step_timeout)
 
-        # Fill in any missing results
-        executed_names = {sr.step_name for sr in step_results}
-        for s in workflow.steps:
-            if s.name not in executed_names:
-                step_results.append(StepResult(step_name=s.name, status="success"))
+        # Fill in any missing/timed-out results with failure status under lock
+        with lock:
+            for s in workflow.steps:
+                if s.name not in completed_names:
+                    timeout_val = getattr(s, "timeout", None) or 30
+                    step_results.append(
+                        StepResult(
+                            step_name=s.name,
+                            status="failed",
+                            error=f"Step '{s.name}' timed out after {timeout_val}s",
+                        )
+                    )
 
     else:
         # Sequential execution with dependency resolution and conditional branching

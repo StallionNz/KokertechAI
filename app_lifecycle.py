@@ -1173,6 +1173,10 @@ class AppLifecycleMixin:
         self.worker = AIWorker(self.controller, user_text, cancel_event=self._cancel_event)
         self.worker.reply_signal.connect(self.handle_ai_response)
         self.worker.log_signal.connect(self.log_to_audit)
+        if hasattr(self, "_update_progress_step"):
+            self.worker.log_signal.connect(self._update_progress_step)
+        if hasattr(self, "_connect_log_signal"):
+            self._connect_log_signal()
         self.worker.stream_signal.connect(self._on_stream_token)
         # Rule 1 (KNOWLEDGE.md §17): cleanup hooks wire to lifecycle signals,
         # not data signals — so kc.done fires even if handle_ai_response raises.
@@ -1186,6 +1190,10 @@ class AppLifecycleMixin:
         self.worker.finished.connect(_drop_slot_when_done)
         self.worker.reply_signal.connect(lambda data: kc.done())
         self.last_user_text = user_text
+        if hasattr(self, "_show_typing_indicator"):
+            self._show_typing_indicator()
+        if hasattr(self, 'btn_stop') and self.btn_stop:
+            self.btn_stop.show()
         self.worker.start()
 
     def _on_stream_token(self, token):
@@ -1249,17 +1257,8 @@ class AppLifecycleMixin:
                 pass
 
         # ── Progressive Streaming UI ──
-        # Show the progress panel above the input row with live step updates.
-        # The _show_typing_indicator() call below delegates to the progress
-        # panel when available (backward compatible). The log_signal emits
-        # STEP 1/5 through STEP 5/5 as the controller processes the request
-        # — these appear in real-time in the progress panel's scrolling log.
-        self._show_typing_indicator()
-        self.worker.log_signal.connect(self._update_progress_step)
-        if hasattr(self, "_connect_log_signal"):
-            self._connect_log_signal()
-        if hasattr(self, 'btn_stop') and self.btn_stop:
-            self.btn_stop.show()
+        # Progress indicator and stop button are activated at worker startup;
+        # log_signal is connected once during worker initialization.
 
     def _action_stop_generation(self):
         """User-initiated stop: cancel in-flight request + interrupt worker.

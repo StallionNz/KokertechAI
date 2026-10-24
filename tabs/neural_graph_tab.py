@@ -1374,16 +1374,12 @@ class NeuralGraphTabMixin:
 
     def _sync_type_checkboxes(self, checked: bool):
         """Sync all type checkbox widgets to match _type_visibility state."""
-        if hasattr(self, "_type_checkboxes") and self._type_checkboxes:
+        if hasattr(self, "_type_checkboxes") and isinstance(self._type_checkboxes, dict):
             for cb in self._type_checkboxes.values():
-                cb.blockSignals(True)
-                cb.setChecked(checked)
-                cb.blockSignals(False)
-        elif hasattr(self, "_graph_panel") and self._graph_panel:
-            for child in self._graph_panel.findChildren(QCheckBox):
-                child.blockSignals(True)
-                child.setChecked(checked)
-                child.blockSignals(False)
+                if cb is not None:
+                    cb.blockSignals(True)
+                    cb.setChecked(checked)
+                    cb.blockSignals(False)
 
     def _apply_type_filter(self):
         """Apply current type visibility to the scene, respecting expand/search state."""

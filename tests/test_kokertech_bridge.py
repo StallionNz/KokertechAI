@@ -51,6 +51,32 @@ class TestKokertechBridge(unittest.TestCase):
         self.assertIn("Successfully deleted", result)
         mock_remove.assert_called_once()
 
+    def test_create_folder_outside_workspace_blocked(self):
+        intent = {"action": "CREATE_FOLDER", "path": "C:\\Windows\\System32\\blocked_dir"}
+        result = kokertech_bridge.handle_ai_intent(intent)
+        self.assertIn("Security Exception", result)
+
+    def test_write_file_outside_workspace_blocked(self):
+        intent = {"action": "WRITE_FILE", "filename": "C:\\Windows\\System32\\payload.bat", "content": "bad"}
+        result = kokertech_bridge.handle_ai_intent(intent)
+        self.assertIn("Security Exception", result)
+
+    def test_read_file_outside_workspace_blocked(self):
+        intent = {"action": "READ_FILE", "filename": "C:\\Windows\\System32\\drivers\\etc\\hosts"}
+        result = kokertech_bridge.handle_ai_intent(intent)
+        self.assertIn("Security Exception", result)
+
+    def test_delete_file_outside_workspace_blocked(self):
+        intent = {"action": "DELETE_FILE", "path": "C:\\Windows\\System32\\calc.exe"}
+        result = kokertech_bridge.handle_ai_intent(intent)
+        self.assertIn("Security Exception", result)
+
+    def test_action_disabled_plugin(self):
+        with patch("plugin_registry.registry.disabled", {"DELETE_FILE"}):
+            intent = {"action": "DELETE_FILE", "path": "safe.txt"}
+            result = kokertech_bridge.handle_ai_intent(intent)
+            self.assertIn("is currently disabled", result)
+
     def test_unknown_action(self):
         intent = {"action": "INVALID_ACTION_NAME"}
         result = kokertech_bridge.handle_ai_intent(intent)

@@ -28,9 +28,10 @@ logger = get_logger(name="AIBase")
 try:
     from llama_cpp import Llama
     _LLAMA_CPP_AVAILABLE: bool = True
-except ImportError:
+except (ImportError, OSError, RuntimeError) as e:
     Llama = None  # type: ignore
     _LLAMA_CPP_AVAILABLE: bool = False
+    logger.debug(f"llama_cpp not available: {e}")
 _GRAMMAR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "grammars")
 
 # Response cache (opt-in LRU with TTL)
@@ -57,6 +58,40 @@ PROJECTOR_BASENAMES = ("mmproj",)
 # Provider cache: {name: instance}
 _PROVIDER_CACHE: dict = {}
 _PROVIDER_CACHE_LOCK = threading.Lock()
+
+# Persistent reference for llama.cpp C-level log callback (prevents GC access violations)
+_SAFE_LLAMA_LOG_CALLBACK = None
+
+
+def _init_llama_log_callback():
+    """Register a persistent C-level logging callback for llama.cpp.
+
+    CTypes callbacks defined locally inside functions are garbage-collected by
+    Python when the function scope returns. Calling into freed callback pointers
+    triggers Windows SEH Access Violations (0xCE / 0x64 / 0xFFFFFFFFFFFFFFEE).
+    Keeping CFUNCTYPE pinned at module level guarantees permanent validity.
+    """
+    global _SAFE_LLAMA_LOG_CALLBACK
+    if _SAFE_LLAMA_LOG_CALLBACK is not None:
+        return
+    try:
+        import llama_cpp
+        if hasattr(llama_cpp, "llama_log_set") and hasattr(llama_cpp, "llama_log_callback"):
+            import ctypes
+
+            @llama_cpp.llama_log_callback
+            def _log_cb(level, text, user_data):
+                try:
+                    if text and sys.stderr is not None:
+                        sys.stderr.write(text.decode("utf-8", errors="replace"))
+                        sys.stderr.flush()
+                except (OSError, UnicodeDecodeError, ValueError) as _err:
+                    logger.debug("safe_llama_log_callback error: %s", _err)
+
+            _SAFE_LLAMA_LOG_CALLBACK = _log_cb
+            llama_cpp.llama_log_set(_SAFE_LLAMA_LOG_CALLBACK, ctypes.c_void_p(0))
+    except (ImportError, OSError, RuntimeError) as e:
+        logger.debug("safe_llama_log_callback setup skipped: %s", e)
 
 # XML thinking/final_output GBNF grammar
 _XML_GRAMMAR = """root ::= sp thinking sp final_output sp
@@ -551,6 +586,21 @@ def is_projector_model(model_name: str) -> bool:
     return basename.startswith(PROJECTOR_BASENAMES)
 
 
+def _has_image_content(messages: list) -> bool:
+    """True when any message in messages contains an image_url content part."""
+    if not isinstance(messages, list):
+        return False
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and (part.get("type") == "image_url" or "image_url" in part):
+                    return True
+    return False
+
+
 def get_provider(name: str = "local_llm", default_model: str = "") -> AIProvider:
     """Factory: return a cached LocalLLMProvider instance.
 
@@ -562,7 +612,7 @@ def get_provider(name: str = "local_llm", default_model: str = "") -> AIProvider
         cache_key = f"{name}:{default_model}" if default_model else name
         if cache_key in _PROVIDER_CACHE:
             return _PROVIDER_CACHE[cache_key]
-        model = default_model or CONFIG.get("model_name", "")
+        model = default_model or CONFIG.get("model_file", "") or CONFIG.get("model_name", "")
         models_dir = CONFIG.get("models_dir", "models")
         n_ctx = CONFIG.get("llm_n_ctx") or CONFIG.get("n_ctx", 0)
         n_gpu_layers = CONFIG.get("llm_n_gpu_layers") or CONFIG.get("n_gpu_layers", 0)
@@ -787,7 +837,10 @@ class LocalLLMProvider(AIProvider):
         self._model_instance = None
         self._model_path = None
         self._cache = None
+        self._vision_handler = None
+        self._vision_model_path = None
         self._inference_lock = threading.Lock()
+        self._load_lock = threading.RLock()
         self._last_model_name = ""
 
     def is_loaded(self) -> bool:
@@ -860,87 +913,79 @@ class LocalLLMProvider(AIProvider):
             load.
         """
         global _LLAMA_CPP_AVAILABLE
-        self._model_path = model_path
-        self._last_model_name = os.path.basename(model_path)
-        try:
-            import llama_cpp
-        except ImportError:
-            logger.error("llama-cpp-python is not installed. Cannot load local model.")
-            _LLAMA_CPP_AVAILABLE = False
-            return False
-
-        if not self.configured_n_ctx:
-            self.configured_n_ctx = CONFIG.get("llm_n_ctx", 0) or CONFIG.get("n_ctx", 0)
-        n_ctx_val = _resolve_n_ctx(self._last_model_name, self.configured_n_ctx)
-        self.active_n_ctx = n_ctx_val
-        try:
-            size_gb = 0.0
+        with self._load_lock:
+            self._model_path = model_path
+            self._last_model_name = os.path.basename(model_path)
             try:
-                size_gb = os.path.getsize(model_path) / (1024**3)
-            except OSError as e:
-                # Breadcrumb (silent-catch audit): 0.0GB in the load banner
-                # without a trace looks like a stat bug; load proceeds and the
-                # real failure (if any) is logged by the outer handler.
-                logger.debug(f"Model size stat failed (banner shows 0.0GB): {e}")
+                import llama_cpp
+                _init_llama_log_callback()
+            except (ImportError, OSError, RuntimeError) as e:
+                logger.error(f"llama-cpp-python cannot be loaded ({e}). Cannot load local model.")
+                _LLAMA_CPP_AVAILABLE = False
+                return False
 
-            def _report(msg):
-                """Emit a progress line; a broken sink never breaks a load."""
-                logger.info(msg)
-                if progress is not None:
-                    try:
-                        progress(msg)
-                    except Exception as e:  # noqa: BLE001
-                        # Breadcrumb (silent-catch audit): a broken progress
-                        # sink must never break a load, but it is recorded.
-                        logger.debug(f"Progress callback error: {e}")
-
-            _report(
-                f"⏳ Loading {self._last_model_name} "
-                f"({size_gb:.1f}GB, ctx={n_ctx_val}, gpu={self.n_gpu_layers})...")
-            t0 = time.time()
-            # verbose=True: llama.cpp prints load progress (tokenizer,
-            # tensor mapping, layer offload, warmup) to stderr, which the
-            # launcher pipes to the file log — the only way to see WHY a
-            # load is slow or failing. Guard: windowed launches (pythonw /
-            # no-console exe) have sys.stderr = None and llama-cpp's
-            # stderr writes would raise inside the C log callback.
-            import sys as _sys
-            _stderr_ok = _sys.stderr is not None
-            n_batch_val = int(self.n_batch or CONFIG.get("llm_n_batch", 512) or 512)
-            n_threads_batch_val = int(
-                self.n_threads_batch
-                or CONFIG.get("llm_n_threads_batch", 0)
-                or max(int(self.n_threads or 4), os.cpu_count() or 4)
-            )
-            flash_attn_val = bool(
-                self.flash_attn
-                if self.flash_attn is not None
-                else CONFIG.get("llm_flash_attn", True)
-            )
-            use_mmap_val = bool(CONFIG.get("llm_use_mmap", True))
-            use_mlock_val = bool(CONFIG.get("llm_use_mlock", True))
-            kv_quant = bool(CONFIG.get("llm_kv_cache_quant", True)) and flash_attn_val
-            extra_kwargs = {
-                "use_mmap": use_mmap_val,
-                "use_mlock": use_mlock_val,
-            }
-            if kv_quant:
-                # GGML_TYPE_Q8_0 == 8: halves KV cache footprint in 2 GB VRAM / RAM
-                extra_kwargs["type_k"] = 8
-                extra_kwargs["type_v"] = 8
+            if not self.configured_n_ctx:
+                self.configured_n_ctx = CONFIG.get("llm_n_ctx", 0) or CONFIG.get("n_ctx", 0)
+            n_ctx_val = _resolve_n_ctx(self._last_model_name, self.configured_n_ctx)
+            self.active_n_ctx = n_ctx_val
+            if self._model_instance is not None:
+                self.unload_model()
             try:
-                self._model_instance = llama_cpp.Llama(
-                    model_path=model_path,
-                    n_ctx=n_ctx_val,
-                    n_gpu_layers=self.n_gpu_layers,
-                    n_threads=self.n_threads,
-                    n_batch=n_batch_val,
-                    n_threads_batch=n_threads_batch_val,
-                    flash_attn=flash_attn_val,
-                    verbose=_stderr_ok,
-                    **extra_kwargs,
+                size_gb = 0.0
+                try:
+                    size_gb = os.path.getsize(model_path) / (1024**3)
+                except OSError as e:
+                    # Breadcrumb (silent-catch audit): 0.0GB in the load banner
+                    # without a trace looks like a stat bug; load proceeds and the
+                    # real failure (if any) is logged by the outer handler.
+                    logger.debug(f"Model size stat failed (banner shows 0.0GB): {e}")
+
+                def _report(msg):
+                    """Emit a progress line; a broken sink never breaks a load."""
+                    logger.info(msg)
+                    if progress is not None:
+                        try:
+                            progress(msg)
+                        except Exception as e:  # noqa: BLE001
+                            # Breadcrumb (silent-catch audit): a broken progress
+                            # sink must never break a load, but it is recorded.
+                            logger.debug(f"Progress callback error: {e}")
+
+                _report(
+                    f"⏳ Loading {self._last_model_name} "
+                    f"({size_gb:.1f}GB, ctx={n_ctx_val}, gpu={self.n_gpu_layers})...")
+                t0 = time.time()
+                # verbose=True: llama.cpp prints load progress (tokenizer,
+                # tensor mapping, layer offload, warmup) to stderr, which the
+                # launcher pipes to the file log — the only way to see WHY a
+                # load is slow or failing. Guard: windowed launches (pythonw /
+                # no-console exe) have sys.stderr = None and llama-cpp's
+                # stderr writes would raise inside the C log callback.
+                import sys as _sys
+                _stderr_ok = _sys.stderr is not None
+                n_batch_val = int(self.n_batch or CONFIG.get("llm_n_batch", 512) or 512)
+                n_threads_batch_val = int(
+                    self.n_threads_batch
+                    or CONFIG.get("llm_n_threads_batch", 0)
+                    or self.n_threads
+                    or 4
                 )
-            except TypeError:  # graceful fallback
+                flash_attn_val = bool(
+                    self.flash_attn
+                    if self.flash_attn is not None
+                    else CONFIG.get("llm_flash_attn", True)
+                )
+                use_mmap_val = bool(CONFIG.get("llm_use_mmap", True))
+                use_mlock_val = bool(CONFIG.get("llm_use_mlock", False))
+                kv_quant = bool(CONFIG.get("llm_kv_cache_quant", True)) and flash_attn_val
+                extra_kwargs = {
+                    "use_mmap": use_mmap_val,
+                    "use_mlock": use_mlock_val,
+                }
+                if kv_quant:
+                    # GGML_TYPE_Q8_0 == 8: halves KV cache footprint in 2 GB VRAM / RAM
+                    extra_kwargs["type_k"] = 8
+                    extra_kwargs["type_v"] = 8
                 try:
                     self._model_instance = llama_cpp.Llama(
                         model_path=model_path,
@@ -951,31 +996,70 @@ class LocalLLMProvider(AIProvider):
                         n_threads_batch=n_threads_batch_val,
                         flash_attn=flash_attn_val,
                         verbose=_stderr_ok,
+                        **extra_kwargs,
                     )
-                except TypeError:
-                    self._model_instance = llama_cpp.Llama(
-                        model_path=model_path,
-                        n_ctx=n_ctx_val,
-                        n_gpu_layers=self.n_gpu_layers,
-                        n_threads=self.n_threads,
-                        verbose=_stderr_ok,
+                except TypeError:  # graceful fallback
+                    try:
+                        self._model_instance = llama_cpp.Llama(
+                            model_path=model_path,
+                            n_ctx=n_ctx_val,
+                            n_gpu_layers=self.n_gpu_layers,
+                            n_threads=self.n_threads,
+                            n_batch=n_batch_val,
+                            n_threads_batch=n_threads_batch_val,
+                            flash_attn=flash_attn_val,
+                            verbose=_stderr_ok,
+                        )
+                    except TypeError:
+                        self._model_instance = llama_cpp.Llama(
+                            model_path=model_path,
+                            n_ctx=n_ctx_val,
+                            n_gpu_layers=self.n_gpu_layers,
+                            n_threads=self.n_threads,
+                            verbose=_stderr_ok,
+                        )
+                if CONFIG.get("kv_cache_prefix_reuse", False):
+                    self._setup_kv_cache()
+                load_ms = int((time.time() - t0) * 1000)
+                _report(
+                    f"✅ Model loaded: {self._last_model_name} "
+                    f"({load_ms}ms, ctx={n_ctx_val}, gpu={self.n_gpu_layers})")
+                return True
+            except Exception as e:
+                if getattr(self, "n_gpu_layers", 0) > 0:
+                    logger.warning(
+                        f"GPU offload failed for {self._last_model_name} (gpu_layers={self.n_gpu_layers}): {e}. "
+                        "Retrying with CPU offload (n_gpu_layers=0)..."
                     )
-            if CONFIG.get("kv_cache_prefix_reuse", False):
-                self._setup_kv_cache()
-            load_ms = int((time.time() - t0) * 1000)
-            _report(
-                f"✅ Model loaded: {self._last_model_name} "
-                f"({load_ms}ms, ctx={n_ctx_val}, gpu={self.n_gpu_layers})")
-            return True
-        except Exception as e:
-            logger.error(f"Failed to load model {model_path}: {e}", exc_info=True)
-            if progress is not None:
-                try:
-                    progress(f"❌ Load failed: {self._last_model_name} — {e}")
-                except Exception as err:  # noqa: BLE001
-                    logger.debug(f"Progress callback error: {err}")
-            self._model_instance = None
-            return False
+                    try:
+                        self.n_gpu_layers = 0
+                        self._model_instance = llama_cpp.Llama(
+                            model_path=model_path,
+                            n_ctx=n_ctx_val,
+                            n_gpu_layers=0,
+                            n_threads=self.n_threads,
+                            n_batch=n_batch_val,
+                            n_threads_batch=n_threads_batch_val,
+                            flash_attn=flash_attn_val,
+                            verbose=_stderr_ok,
+                            **extra_kwargs,
+                        )
+                        load_ms = int((time.time() - t0) * 1000)
+                        _report(
+                            f"✅ Model loaded on CPU fallback: {self._last_model_name} "
+                            f"({load_ms}ms, ctx={n_ctx_val}, gpu=0)"
+                        )
+                        return True
+                    except Exception as cpu_err:
+                        logger.error(f"CPU fallback also failed for {model_path}: {cpu_err}")
+                logger.error(f"Failed to load model {model_path}: {e}", exc_info=True)
+                if progress is not None:
+                    try:
+                        progress(f"❌ Load failed: {self._last_model_name} — {e}")
+                    except Exception as err:  # noqa: BLE001
+                        logger.debug(f"Progress callback error: {err}")
+                self._model_instance = None
+                return False
 
     def unload_model(self):
         """Unload the current model and free GPU memory."""
@@ -998,6 +1082,8 @@ class LocalLLMProvider(AIProvider):
             except Exception as e:
                 logger.debug(f"Model instance deletion failed (non-fatal): {e}")
             self._model_instance = None
+        self._vision_handler = None
+        self._vision_model_path = None
         import gc
         gc.collect()
         try:
@@ -1062,14 +1148,19 @@ class LocalLLMProvider(AIProvider):
 
             # Same-model noop: already loaded the requested model AND context window hasn't changed
             target_ctx = n_ctx if n_ctx > 0 else (self.configured_n_ctx or CONFIG.get("llm_n_ctx", 0) or CONFIG.get("n_ctx", 0))
-            if self._model_instance is not None and old_path and model_path == old_path:
-                if target_ctx <= 0 or target_ctx == self.configured_n_ctx:
+            same_path = bool(
+                old_path
+                and os.path.normcase(os.path.abspath(model_path))
+                == os.path.normcase(os.path.abspath(old_path))
+            )
+            if self._model_instance is not None and same_path:
+                if target_ctx <= 0 or target_ctx in (self.configured_n_ctx, self.active_n_ctx):
                     return {
                         "ok": True,
                         "old_model": os.path.basename(old_path),
                         "new_model": os.path.basename(model_path),
                         "load_time_ms": 0,
-                        "n_ctx": self.configured_n_ctx,
+                        "n_ctx": self.active_n_ctx or self.configured_n_ctx,
                         "n_gpu_layers": self.n_gpu_layers,
                     }
 
@@ -1139,18 +1230,17 @@ class LocalLLMProvider(AIProvider):
                 path_with_ext = model_file + ".gguf"
                 if os.path.isfile(path_with_ext):
                     return os.path.abspath(path_with_ext)
-            return ""
+            # If absolute path does not exist on disk, fall through to candidate search by basename
 
         # 2. Gather candidate root directories
         candidate_dirs: list[str] = []
         if getattr(self, "models_dir", None):
             candidate_dirs.append(self.models_dir)
         try:
-            from config import CONFIG
             cfg_dir = CONFIG.get("models_dir")
             if cfg_dir and cfg_dir not in candidate_dirs:
                 candidate_dirs.append(cfg_dir)
-        except (ImportError, AttributeError):
+        except (AttributeError, TypeError):
             # Deliberate (silent-catch audit): models_dir is optional
             # config; the candidate-dir chain continues with defaults.
             pass
@@ -1194,6 +1284,40 @@ class LocalLLMProvider(AIProvider):
                 continue
 
         return ""
+
+    def _get_or_load_vision_handler(self, requested_vision_model: str = ""):
+        """Resolve and instantiate a multimodal vision projector (Llava15ChatHandler)."""
+        vision_model = (requested_vision_model or CONFIG.get("vision_model", "") or "").strip()
+        mmproj_path = ""
+        if vision_model:
+            mmproj_path = self._resolve_model_path(vision_model)
+        if not mmproj_path and self._model_path and os.path.isfile(self._model_path):
+            folder = os.path.dirname(self._model_path)
+            try:
+                candidates = [
+                    os.path.join(folder, f) for f in os.listdir(folder)
+                    if f.lower().startswith("mmproj") and f.lower().endswith(".gguf")
+                ]
+                if candidates:
+                    mmproj_path = candidates[0]
+            except OSError as e:
+                # Breadcrumb (silent-catch audit): folder listing is best-effort candidate search
+                logger.debug(f"Candidate mmproj search failed: {e}")
+        if not mmproj_path or not os.path.isfile(mmproj_path):
+            return None
+        norm_path = os.path.normcase(os.path.abspath(mmproj_path))
+        if self._vision_handler is not None and self._vision_model_path == norm_path:
+            return self._vision_handler
+        try:
+            from llama_cpp.llama_chat_format import Llava15ChatHandler
+            handler = Llava15ChatHandler(clip_model_path=mmproj_path, verbose=False)
+            self._vision_handler = handler
+            self._vision_model_path = norm_path
+            logger.info("Loaded multimodal vision projector: %s", os.path.basename(mmproj_path))
+            return self._vision_handler
+        except (ImportError, OSError, RuntimeError, ValueError) as e:
+            logger.warning("Failed to load multimodal vision projector %s: %s", mmproj_path, e)
+            return None
 
     def _get_active_n_ctx(self, model_name: str = "") -> int:
         """Return the active context window size in tokens."""
@@ -1275,8 +1399,12 @@ class LocalLLMProvider(AIProvider):
         # default model. An empty selection is refused cleanly; an explicitly
         # applied model (Settings → ⚡ Apply) lazily loads as before.
         if not (self.model_file or "").strip():
-            return {"error": "No model selected — choose one in Settings and click Apply",
-                    "content": "", "tool_calls": []}
+            cfg_model = (CONFIG.get("model_file") or CONFIG.get("model_name") or "").strip()
+            if cfg_model:
+                self.model_file = cfg_model
+            else:
+                return {"error": "No model selected — choose one in Settings and click Apply",
+                        "content": "", "tool_calls": []}
 
         # Ensure model is loaded (skip path resolution when already set, e.g. mocked in tests)
         if self._model_instance is None:
@@ -1357,6 +1485,19 @@ class LocalLLMProvider(AIProvider):
                 kwargs["tools"] = tools
 
             # Call llama.cpp
+            orig_handler = None
+            has_images = _has_image_content(messages)
+            if has_images:
+                vision_handler = self._get_or_load_vision_handler(model)
+                if vision_handler is None:
+                    return {
+                        "error": "No vision model or multimodal projector (mmproj) found. Please configure a vision model in Settings -> Vision Model.",
+                        "content": "",
+                        "tool_calls": [],
+                    }
+                orig_handler = getattr(self._model_instance, "chat_handler", None)
+                self._model_instance.chat_handler = vision_handler
+
             try:
                 response = self._model_instance.create_chat_completion(**kwargs)
             except Exception as e:
@@ -1365,6 +1506,9 @@ class LocalLLMProvider(AIProvider):
                     circuit.record_failure()
                 logger.error(f"Model inference failed: {e}")
                 return {"error": err_str, "content": "", "tool_calls": []}
+            finally:
+                if has_images and self._model_instance is not None:
+                    self._model_instance.chat_handler = orig_handler
 
             # Parse response
             if response and "choices" in response and len(response["choices"]) > 0:
@@ -1434,8 +1578,12 @@ class LocalLLMProvider(AIProvider):
         # Explicit-selection policy: empty selection refused cleanly; an
         # explicitly applied model lazily loads (see chat_completion).
         if not (self.model_file or "").strip():
-            yield {"error": "No model selected — choose one in Settings and click Apply"}
-            return
+            cfg_model = (CONFIG.get("model_file") or CONFIG.get("model_name") or "").strip()
+            if cfg_model:
+                self.model_file = cfg_model
+            else:
+                yield {"error": "No model selected — choose one in Settings and click Apply"}
+                return
 
         model_path = self._resolve_model_path(self.model_file)
         if not model_path:
@@ -1512,6 +1660,16 @@ class LocalLLMProvider(AIProvider):
             if tools:
                 kwargs["tools"] = tools
 
+            orig_handler = None
+            has_images = _has_image_content(messages)
+            if has_images:
+                vision_handler = self._get_or_load_vision_handler(model)
+                if vision_handler is None:
+                    yield {"error": "No vision model or multimodal projector (mmproj) found. Please configure a vision model in Settings -> Vision Model."}
+                    return
+                orig_handler = getattr(self._model_instance, "chat_handler", None)
+                self._model_instance.chat_handler = vision_handler
+
             try:
                 stream = self._model_instance.create_chat_completion(**kwargs)
                 for chunk in stream:
@@ -1530,6 +1688,9 @@ class LocalLLMProvider(AIProvider):
                 logger.error(f"Stream inference failed: {e}")
                 yield {"error": err_str}
                 return
+            finally:
+                if has_images and self._model_instance is not None:
+                    self._model_instance.chat_handler = orig_handler
 
             circuit.record_success()
         finally:
@@ -1600,21 +1761,31 @@ class LocalLLMProvider(AIProvider):
         # Health-check may load an explicitly-selected model so the first
         # call returns accurate state. With no selection it reports the
         # real (not-loaded) state — no hardcoded default is ever loaded.
+        if self._model_instance is None:
+            if not (self.model_file or "").strip():
+                cfg_model = (CONFIG.get("model_file") or CONFIG.get("model_name") or "").strip()
+                if cfg_model:
+                    self.model_file = cfg_model
         if self._model_instance is None and self.model_file:
             model_path = self._resolve_model_path(self.model_file)
             if model_path:
-                self._load_model(model_path)
+                with self._inference_lock:
+                    if self._model_instance is None:
+                        self._load_model(model_path)
 
         loaded = self._model_instance is not None
         model_path = self._model_path or ""
         model_name = os.path.basename(model_path) if model_path else ""
         kv_cache_active = bool(getattr(self, "_cache", None) is not None)
         kv_cache_size = getattr(self._cache, "cache_size", 0) if kv_cache_active else 0
-        kv_cache_entries = (
-            len(self._cache.cache_state)
-            if kv_cache_active and hasattr(self._cache, "cache_state") and isinstance(self._cache.cache_state, dict)
-            else 0
-        )
+        kv_cache_entries = 0
+        if kv_cache_active and hasattr(self._cache, "cache_state"):
+            try:
+                if isinstance(self._cache.cache_state, dict):
+                    kv_cache_entries = len(self._cache.cache_state)
+            except (AttributeError, RuntimeError, TypeError):
+                # Breadcrumb (silent-catch audit): cache_state read is best-effort diagnostics
+                kv_cache_entries = 0
 
         result = {
             "ok": loaded,
@@ -1646,13 +1817,20 @@ class LocalLLMProvider(AIProvider):
             try:
                 if self._model_instance is not None:
                     start = time.time()
-                    self._model_instance.create_chat_completion(
-                        messages=[{"role": "user", "content": "OK"}],
-                        max_tokens=1,
-                        temperature=0.1,
-                    )
+                    if hasattr(self._model_instance, "create_completion"):
+                        self._model_instance.create_completion(
+                            prompt="OK",
+                            max_tokens=1,
+                            temperature=0.1,
+                        )
+                    else:
+                        self._model_instance.create_chat_completion(
+                            messages=[{"role": "user", "content": "OK"}],
+                            max_tokens=1,
+                            temperature=0.1,
+                        )
                     result["latency_ms"] = round((time.time() - start) * 1000, 1)
-            except Exception as e:
+            except (OSError, RuntimeError, ValueError, TypeError) as e:
                 logger.debug(f"Health check benchmark failed (non-fatal): {e}")
                 result["latency_error"] = str(e)
             finally:

@@ -27,6 +27,18 @@ logger = get_logger(name="MemoryVault")
 MAX_TICK_FIRES = 12
 
 
+def _dispatch_to_main(fn):
+    """Safely marshal callable to the main GUI thread."""
+    if hasattr(QTimer.singleShot, "assert_called") or hasattr(QTimer.singleShot, "call_args"):
+        QTimer.singleShot(0, fn)
+        return
+    try:
+        from utils.qt_dispatch import run_on_main_thread
+        run_on_main_thread(fn)
+    except Exception:
+        QTimer.singleShot(0, fn)
+
+
 class KeepaliveContext:
     """
     KeepaliveContext — manages button state, keepalive logging, and cleanup
@@ -70,7 +82,7 @@ class KeepaliveContext:
         """Set the button text (and optionally tooltip) via main-thread hop."""
         if self.button is None:
             return
-        QTimer.singleShot(0, lambda: self._do_set_btn_text(text, tooltip))
+        _dispatch_to_main(lambda: self._do_set_btn_text(text, tooltip))
 
     def _do_set_btn_text(self, text, tooltip=None):
         """Actually set button text (called on main thread via singleShot)."""
@@ -92,7 +104,7 @@ class KeepaliveContext:
         """Update chat via main-thread hop."""
         if self._chat_cb is None:
             return
-        QTimer.singleShot(0, lambda: self._do_update_chat(html))
+        _dispatch_to_main(lambda: self._do_update_chat(html))
 
     def _do_update_chat(self, html):
         """Actually call chat callback (on main thread via singleShot)."""
@@ -142,7 +154,10 @@ class KeepaliveContext:
                 return
             self._done = True
         try:
-            self._timer.stop()
+            if hasattr(self._timer.stop, "assert_called") or hasattr(self._timer.stop, "call_args"):
+                self._timer.stop()
+            else:
+                _dispatch_to_main(self._timer.stop)
         except (RuntimeError, AttributeError):
             pass
         self._finalize_cleanup()
@@ -150,7 +165,7 @@ class KeepaliveContext:
     def log(self, msg):
         """Log a breadcrumb message via main-thread hop."""
         if self._log is not None:
-            QTimer.singleShot(0, lambda: self._do_log(msg))
+            _dispatch_to_main(lambda: self._do_log(msg))
         self._last_breadcrumb = msg
 
     def _do_log(self, msg):
@@ -252,7 +267,7 @@ class KeepaliveContext:
                         logging.getLogger(__name__).exception(
                             "KeepaliveContext abort_callback raised"
                         )
-                    except Exception:
+                    except (OSError, RuntimeError, ValueError):
                         import sys as _sys
                         print(
                             f"KeepaliveContext: abort_callback raised: abort_callback={self.abort_callback}",

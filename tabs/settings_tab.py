@@ -498,6 +498,7 @@ class SettingsTabMixin:
         self.registry_output.setWordWrap(True)
         self.registry_output.setStyleSheet('font-size: 9pt; color: #9CA3AF; padding: 4px; background: #1C1C1C; border: 1px solid #333;')
         self.registry_output.setMinimumHeight(60)
+        layout.addRow('', self.registry_output)
         history_header = QHBoxLayout()
         history_title = QLabel('📊 Benchmark History')
         history_title.setStyleSheet('font-weight: bold; color: #F59E0B; font-size: 9pt;')
@@ -539,6 +540,7 @@ class SettingsTabMixin:
         layout.addRow('', self.chk_always_on_top)
         self.chk_debug_logging = QCheckBox('Enable verbose debug logging')
         self.chk_debug_logging.setChecked(CONFIG.get('debug_logging', False))
+        layout.addRow('', self.chk_debug_logging)
         self.chk_autosave_logs = QCheckBox('Autosave conversation log')
         self.chk_autosave_logs.setChecked(CONFIG.get('autosave_logs', True))
         layout.addRow('', self.chk_autosave_logs)
@@ -965,12 +967,21 @@ class SettingsTabMixin:
 
         # Local LLM: check if model file exists on disk
         def _check_local():
-            model_path = CONFIG.get("model_file", "")
-            models_dir = CONFIG.get("models_dir", r"C:\KokertechAI\models")
-            if model_path and not os.path.isabs(model_path):
-                resolved = os.path.join(models_dir, model_path)
-            else:
-                resolved = model_path
+            model_path = CONFIG.get("model_file", "") or CONFIG.get("model_name", "")
+            resolved = ""
+            if model_path:
+                try:
+                    from ai_base import get_provider
+                    prov = get_provider(name="local_llm")
+                    resolved = prov._resolve_model_path(model_path)
+                except (ImportError, RuntimeError, AttributeError):
+                    resolved = ""
+                if not resolved:
+                    models_dir = CONFIG.get("models_dir", r"C:\KokertechAI\models")
+                    if not os.path.isabs(model_path):
+                        resolved = os.path.join(models_dir, model_path)
+                    else:
+                        resolved = model_path
             exists = os.path.isfile(resolved) if resolved else False
             if exists:
                 size_gb = os.path.getsize(resolved) / (1024**3)
@@ -983,8 +994,8 @@ class SettingsTabMixin:
                 else:
                     label = "No model selected"
                 icon, color = "\U0001f534", "#EF4444"
-            from PyQt6.QtCore import QTimer
-            QTimer.singleShot(0, lambda: self._set_provider_status(icon, label, color, provider))
+            from utils.qt_dispatch import run_on_main_thread
+            run_on_main_thread(lambda: self._set_provider_status(icon, label, color, provider))
         threading.Thread(target=_check_local, daemon=True).start()
 
     def _set_provider_status(self, icon, label, color, provider):
@@ -1033,9 +1044,22 @@ class SettingsTabMixin:
         # Don't swap if the model is already the active one
         current = getattr(ctrl, "provider", None)
         if current is not None:
-            current_path = getattr(current, "_current_model_path", "")
-            if current_path and os.path.basename(current_path) == model_name:
-                return
+            current_path = ""
+            for attr in ("_model_path", "_current_model_path"):
+                val = getattr(current, attr, "")
+                if isinstance(val, str) and val.strip():
+                    current_path = val.strip()
+                    break
+            if current_path and getattr(current, "is_loaded", lambda: False)():
+                same_base = os.path.basename(current_path).strip().lower() == os.path.basename(model_name).strip().lower()
+                same_abs = False
+                try:
+                    same_abs = os.path.normcase(os.path.abspath(current_path)) == os.path.normcase(os.path.abspath(model_name))
+                except (OSError, ValueError):
+                    # Best-effort path normalization; fall back to basename check
+                    same_abs = False
+                if same_base or same_abs:
+                    return
         # Disable Apply button during swap to prevent double-clicks
         btn = getattr(self, "_btn_apply_model", None)
         if btn is not None:
@@ -1047,19 +1071,19 @@ class SettingsTabMixin:
         self.context.log(f"🔄 Hot-swapping model to {model_name}")
 
         def _do_swap():
-            from PyQt6.QtCore import QTimer
+            from utils.qt_dispatch import run_on_main_thread
             try:
                 result = ctrl.hot_swap_model(model_name)
                 if result.get("ok"):
                     load_ms = result.get("load_time_ms", 0)
                     n_ctx = result.get("n_ctx", 0)
-                    QTimer.singleShot(0, lambda: self._on_model_swap_success(model_name, load_ms, n_ctx))
+                    run_on_main_thread(lambda: self._on_model_swap_success(model_name, load_ms, n_ctx))
                 else:
                     error = result.get("error", "unknown error")
-                    QTimer.singleShot(0, lambda: self._on_model_swap_failure(model_name, error))
+                    run_on_main_thread(lambda: self._on_model_swap_failure(model_name, error))
             except (OSError, RuntimeError, ValueError, TypeError, KeyError) as e:
                 err_str = str(e)
-                QTimer.singleShot(0, lambda err=err_str: self._on_model_swap_failure(model_name, err))
+                run_on_main_thread(lambda err=err_str: self._on_model_swap_failure(model_name, err))
 
         threading.Thread(target=_do_swap, daemon=True).start()
 
@@ -1092,7 +1116,12 @@ class SettingsTabMixin:
             if ctrl is not None:
                 provider = getattr(ctrl, "provider", None)
                 if provider is not None:
-                    current_path = getattr(provider, "_current_model_path", "")
+                    current_path = ""
+                    for attr in ("_model_path", "_current_model_path"):
+                        val = getattr(provider, attr, "")
+                        if isinstance(val, str) and val.strip():
+                            current_path = val.strip()
+                            break
                     if current_path:
                         current_name = os.path.basename(current_path)
                         idx = self.model_combo.findText(current_name)
@@ -1116,6 +1145,10 @@ class SettingsTabMixin:
             btn.setEnabled(False)
             btn.setText('⏳ Applying…')
         CONFIG["vision_model"] = model_name
+        try:
+            save_settings()
+        except (OSError, RuntimeError, ValueError) as err:
+            logger.debug(f"Failed to persist vision_model: {err}")
         self.context.log(f'🎯 Vision model set to: {model_name or "(main model)"}')
         if btn is not None:
             btn.setText('⚡ Apply')
@@ -1784,9 +1817,9 @@ class SettingsTabMixin:
         def _do():
             try:
                 models = model_registry.list_models(provider_key)
-                from PyQt6.QtCore import QTimer
+                from utils.qt_dispatch import run_on_main_thread
                 if not models:
-                    QTimer.singleShot(0, lambda: self.registry_output.setText(
+                    run_on_main_thread(lambda: self.registry_output.setText(
                         f"⚠️ No models found for {self.registry_provider_combo.currentText()}.\n"
                         "Is the provider running?"))
                     return
@@ -1803,11 +1836,11 @@ class SettingsTabMixin:
                     if desc:
                         line += f" — {desc}"
                     lines.append(line)
-                QTimer.singleShot(0, lambda l=lines: self.registry_output.setText("\n".join(l)))
+                run_on_main_thread(lambda l=lines: self.registry_output.setText("\n".join(l)))
             except (OSError, RuntimeError, ValueError, TypeError, KeyError) as e:
-                from PyQt6.QtCore import QTimer
+                from utils.qt_dispatch import run_on_main_thread
                 err_str = str(e)
-                QTimer.singleShot(0, lambda err=err_str: self.registry_output.setText(f"❌ List failed: {err}"))
+                run_on_main_thread(lambda err=err_str: self.registry_output.setText(f"❌ List failed: {err}"))
 
         import threading
         threading.Thread(target=_do, daemon=True).start()
@@ -1815,7 +1848,6 @@ class SettingsTabMixin:
     def _test_registry_model(self):
         """Test connectivity to a model from the registry."""
         import model_registry
-        from PyQt6.QtCore import QTimer
         provider_key = self._PROVIDER_MAP.get(self.registry_provider_combo.currentText(), "local_llm")
 
         # Use the active model from config
@@ -1836,7 +1868,8 @@ class SettingsTabMixin:
                 msg = (f"❌ Test failed — {model}\n"
                        f"   Error: {result.get('error', 'Unknown')}\n"
                        f"   Time: {result.get('response_time_ms', 0)}ms")
-            QTimer.singleShot(0, lambda m=msg: self.registry_output.setText(m))
+            from utils.qt_dispatch import run_on_main_thread
+            run_on_main_thread(lambda m=msg: self.registry_output.setText(m))
 
         import threading
         threading.Thread(target=_do, daemon=True).start()
@@ -1844,7 +1877,6 @@ class SettingsTabMixin:
     def _benchmark_registry_model(self):
         """Benchmark a model for speed."""
         import model_registry
-        from PyQt6.QtCore import QTimer
         provider_key = self._PROVIDER_MAP.get(self.registry_provider_combo.currentText(), "local_llm")
 
         model = CONFIG.get("model_name", "")
@@ -1866,7 +1898,8 @@ class SettingsTabMixin:
             else:
                 msg = (f"❌ Benchmark failed — {model}\n"
                        f"   Error: {result.get('error', 'Unknown')}")
-            QTimer.singleShot(0, lambda m=msg: self.registry_output.setText(m))
+            from utils.qt_dispatch import run_on_main_thread
+            run_on_main_thread(lambda m=msg: self.registry_output.setText(m))
 
         import threading
         threading.Thread(target=_do, daemon=True).start()
@@ -1879,7 +1912,6 @@ class SettingsTabMixin:
         in a compact summary table.
         """
         import model_registry
-        from PyQt6.QtCore import QTimer
 
         # Guard: prevent duplicate refreshes
         if getattr(self, '_benchmark_refreshing', False):
@@ -1938,7 +1970,8 @@ class SettingsTabMixin:
                 finally:
                     self._benchmark_refreshing = False
 
-            QTimer.singleShot(0, lambda: _update(history))
+            from utils.qt_dispatch import run_on_main_thread
+            run_on_main_thread(lambda: _update(history))
 
         self._benchmark_history_display.setText("⏳ Loading history...")
         import threading
@@ -1947,7 +1980,6 @@ class SettingsTabMixin:
     def _compare_registry_models(self):
         """Benchmark all known models for the selected provider side-by-side (Sprint 6.3)."""
         import model_registry
-        from PyQt6.QtCore import QTimer
         provider_key = self._PROVIDER_MAP.get(self.registry_provider_combo.currentText(), "local_llm")
 
         # Gather models from the provider
@@ -1957,8 +1989,9 @@ class SettingsTabMixin:
         def _do():
             try:
                 models = model_registry.list_models(provider_key)
+                from utils.qt_dispatch import run_on_main_thread
                 if not models:
-                    QTimer.singleShot(0, lambda: self.registry_output.setText(
+                    run_on_main_thread(lambda: self.registry_output.setText(
                         f"⚠️ No models found for {self.registry_provider_combo.currentText()}.\n"
                         "Is the provider running?"))
                     return
@@ -1986,10 +2019,11 @@ class SettingsTabMixin:
                 for r in results:
                     model_registry.log_benchmark_result(r)
 
-                QTimer.singleShot(0, lambda l=lines: self.registry_output.setText("\n".join(l)))
+                run_on_main_thread(lambda l=lines: self.registry_output.setText("\n".join(l)))
             except (OSError, RuntimeError, ValueError, TypeError, KeyError) as e:
+                from utils.qt_dispatch import run_on_main_thread
                 err_str = str(e)
-                QTimer.singleShot(0, lambda err=err_str: self.registry_output.setText(f"❌ Comparison failed: {err}"))
+                run_on_main_thread(lambda err=err_str: self.registry_output.setText(f"❌ Comparison failed: {err}"))
 
         import threading
         threading.Thread(target=_do, daemon=True).start()
@@ -1998,7 +2032,6 @@ class SettingsTabMixin:
     def _refresh_vision_models(self):
         """Auto-detect vision-capable models and populate the combo.
         """
-        from PyQt6.QtCore import QTimer
         import model_registry
         from ai_base import _is_vision_model
         import threading
@@ -2008,10 +2041,12 @@ class SettingsTabMixin:
                 models = model_registry.list_models("local_llm")
                 model_names = [m.get("name", "") for m in models if m.get("name", "")]
                 vision_models = [m for m in model_names if _is_vision_model(m)]
-                QTimer.singleShot(0, lambda: self._populate_vision_combo(vision_models))
+                from utils.qt_dispatch import run_on_main_thread
+                run_on_main_thread(lambda: self._populate_vision_combo(vision_models))
             except (OSError, RuntimeError, ValueError, TypeError, KeyError) as e:
                 err_str = str(e)
-                QTimer.singleShot(0, lambda err=err_str: self.registry_output.setText(f"Vision refresh failed: {err}"))
+                from utils.qt_dispatch import run_on_main_thread
+                run_on_main_thread(lambda err=err_str: self.registry_output.setText(f"Vision refresh failed: {err}"))
         threading.Thread(target=_do, daemon=True).start()
 
     def _populate_vision_combo(self, all_models):
@@ -2058,8 +2093,6 @@ class SettingsTabMixin:
         """Refresh the main model dropdown by scanning the models directory for .gguf files.
         Called from _update_provider_fields and the refresh button.
         """
-        from PyQt6.QtCore import QTimer
-
         provider = self.provider_combo.currentText()
         provider_key = self._PROVIDER_MAP.get(provider, "local_llm")
         defaults = self._PROVIDER_DEFAULTS.get(provider_key, {})
@@ -2072,13 +2105,14 @@ class SettingsTabMixin:
             models = LocalLLMProvider.scan_models(models_dir)
             model_names = [m["name"] for m in models]
             model_names_with_path = [m["path"] for m in models]
+            from utils.qt_dispatch import run_on_main_thread
             if model_names:
-                QTimer.singleShot(0, lambda: self._update_main_model_combo_local(
+                run_on_main_thread(lambda: self._update_main_model_combo_local(
                     model_names, model_names_with_path))
             else:
                 default = defaults.get("model", "")
                 names = [default] if default else []
-                QTimer.singleShot(0, lambda: self._update_main_model_combo_local(names, names))
+                run_on_main_thread(lambda: self._update_main_model_combo_local(names, names))
 
         threading.Thread(target=_scan, daemon=True).start()
 
@@ -2093,7 +2127,7 @@ class SettingsTabMixin:
                 self.model_combo.addItem(display, path)
 
         # Restore selection from CONFIG
-        saved_file = CONFIG.get("model_file", "")
+        saved_file = CONFIG.get("model_file", "") or CONFIG.get("model_name", "")
         if saved_file:
             # Try matching by full path first, then by display name
             idx = self.model_combo.findData(saved_file)
@@ -2110,12 +2144,24 @@ class SettingsTabMixin:
     # Removed _update_main_model_combo — local LLM uses _update_main_model_combo_local
 
     def _kill_provider_process(self):
-        """Kill the AI provider process."""
-        import psutil
-        from PyQt6.QtCore import QTimer
+        """Kill the AI provider process with user confirmation."""
+        from PyQt6.QtWidgets import QMessageBox
 
         provider = CONFIG.get("active_provider", "local_llm")
-        targets = ["python.exe", "llama-server.exe"]
+        reply = QMessageBox.question(
+            self,
+            "Confirm Kill Provider Process",
+            f"Are you sure you want to kill the active {provider} provider process (e.g. llama-server)?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        import psutil
+        from utils.qt_dispatch import run_on_main_thread
+
+        targets = ["llama-server.exe", "llama-server"]
 
         def _do_kill():
             killed = []
@@ -2127,7 +2173,7 @@ class SettingsTabMixin:
                         killed.append(proc.info["name"])
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
                     pass
-            QTimer.singleShot(0, lambda: self._on_kill_result(killed, provider))
+            run_on_main_thread(lambda: self._on_kill_result(killed, provider))
 
         threading.Thread(target=_do_kill, daemon=True).start()
 
@@ -2142,28 +2188,28 @@ class SettingsTabMixin:
 
     def _test_docker_sandbox(self):
         """Test Docker sandbox availability and display status."""
-        from PyQt6.QtCore import QTimer
+        from utils.qt_dispatch import run_on_main_thread
 
         def _do_test():
             try:
                 from docker_sandbox import is_docker_available
                 available = is_docker_available()
                 if available:
-                    QTimer.singleShot(0, lambda: self.sandbox_status_label.setText(
-                        "✅ Docker daemon running"))
-                    QTimer.singleShot(0, lambda: self.sandbox_status_label.setStyleSheet(
-                        "font-size: 9pt; color: #10B981;"))
+                    run_on_main_thread(lambda: (
+                        self.sandbox_status_label.setText("✅ Docker daemon running"),
+                        self.sandbox_status_label.setStyleSheet("font-size: 9pt; color: #10B981;")
+                    ))
                 else:
-                    QTimer.singleShot(0, lambda: self.sandbox_status_label.setText(
-                        "⚠️ Docker not running (local fallback enabled)"))
-                    QTimer.singleShot(0, lambda: self.sandbox_status_label.setStyleSheet(
-                        "font-size: 9pt; color: #FBBF24;"))
+                    run_on_main_thread(lambda: (
+                        self.sandbox_status_label.setText("⚠️ Docker not running (local fallback enabled)"),
+                        self.sandbox_status_label.setStyleSheet("font-size: 9pt; color: #FBBF24;")
+                    ))
             except (OSError, RuntimeError, ValueError, TypeError, KeyError) as e:
                 err_str = str(e)
-                QTimer.singleShot(0, lambda err=err_str: self.sandbox_status_label.setText(
-                    f"❌ Error: {err}"))
-                QTimer.singleShot(0, lambda: self.sandbox_status_label.setStyleSheet(
-                    "font-size: 9pt; color: #EF4444;"))
+                run_on_main_thread(lambda err=err_str: (
+                    self.sandbox_status_label.setText(f"❌ Error: {err}"),
+                    self.sandbox_status_label.setStyleSheet("font-size: 9pt; color: #EF4444;")
+                ))
 
         self.sandbox_status_label.setText("⏳ Testing...")
         self.sandbox_status_label.setStyleSheet("font-size: 9pt; color: #FBBF24;")
@@ -2573,6 +2619,8 @@ class SettingsTabMixin:
                 return
             except (OSError, RuntimeError, ValueError, TypeError, KeyError) as e:
                 self.context.log(f"Health check error: {e}")
+                QMessageBox.critical(self, "Health Check Error", str(e))
+                return
 
         # Fallback: basic connectivity test
         from ai_base import get_provider
@@ -2600,8 +2648,8 @@ class SettingsTabMixin:
         provider_key = self._PROVIDER_MAP.get(self.provider_combo.currentText(), "local_llm")
         CONFIG["active_provider"] = provider_key
         CONFIG["vram_limit_mb"] = self.vram_spinbox.value()
-        CONFIG["model_name"] = self.model_combo.currentText().strip() or CONFIG["model_name"]
-        CONFIG["model_file"] = self.model_combo.currentData() or CONFIG["model_name"]
+        CONFIG["model_name"] = self.model_combo.currentText().strip() or CONFIG.get("model_name", "")
+        CONFIG["model_file"] = self.model_combo.currentData() or CONFIG.get("model_name", "")
         if hasattr(self, "models_dir_input"):
                 CONFIG["models_dir"] = self.models_dir_input.text().strip() or CONFIG.get("models_dir", "")
         if hasattr(self, "llm_n_ctx_spin"):

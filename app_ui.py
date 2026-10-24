@@ -324,12 +324,23 @@ class AppUIMixin:
             controller = getattr(self, 'controller', None)
             provider = getattr(controller, 'provider', None)
             if provider is not None and getattr(provider, 'is_loaded', lambda: False)():
-                path = getattr(provider, '_model_path', '') or ''
+                path = (
+                    getattr(provider, '_model_path', '')
+                    or getattr(provider, 'model_file', '')
+                    or getattr(provider, '_current_model_path', '')
+                    or ''
+                )
                 name = os.path.basename(path) if path else 'model'
                 self._set_model_status(f"🟢 {name}", "#10B981")
                 self._set_main_model_header(f"🟢 {name}", "#10B981")
-            elif (CONFIG.get('model_file', '') or '').strip():
-                name = os.path.basename(CONFIG.get('model_file', ''))
+                if hasattr(self, 'settings_tab') and hasattr(self.settings_tab, '_set_provider_status'):
+                    try:
+                        self.settings_tab._set_provider_status("🟢", f"Online ({name})", "#10B981", "Local LLM")
+                    except (RuntimeError, AttributeError) as err:
+                        if hasattr(self, 'file_logger') and self.file_logger:
+                            self.file_logger.debug(f"Settings tab status update skipped: {err}")
+            elif (CONFIG.get('model_file', '') or CONFIG.get('model_name', '') or '').strip():
+                name = os.path.basename(CONFIG.get('model_file', '') or CONFIG.get('model_name', ''))
                 self._set_model_status(f"🟡 {name} (unloaded)", "#F59E0B")
                 self._set_main_model_header(f"🟡 {name} (unloaded)", "#F59E0B")
             else:

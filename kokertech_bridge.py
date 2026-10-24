@@ -56,19 +56,10 @@ def handle_ai_intent(intent_json):
 
     action = intent_json.get("action", "") if isinstance(intent_json, dict) else ""
 
-    # ── Direct file operations ──────────────────────────────────
-    if action == "CREATE_FOLDER":
-        path = intent_json.get("path", "")
-        if not path:
-            return "Missing 'path' in CREATE_FOLDER intent"
-        try:
-            os.makedirs(path, exist_ok=True)
-            return f"Created folder: {path}"
-        except OSError as e:
-            return f"Error creating folder '{path}': {e}"
+    from config import WORKSPACE_DIR, is_within_workspace
 
-    if action == "WRITE_FILE":
-        # Check if plugin is disabled first (before direct handling)
+    # ── Disabled plugin check for direct actions ────────────────
+    if action in ("CREATE_FOLDER", "WRITE_FILE", "READ_FILE", "DELETE_FILE"):
         try:
             from plugin_registry import registry
             if action in registry.disabled:
@@ -78,37 +69,54 @@ def handle_ai_intent(intent_json):
             # means disabled-check cannot run -- fall through to direct
             # file handling below (action still served).
             pass
+
+    norm_root = os.path.normcase(os.path.abspath(WORKSPACE_DIR))
+
+    # ── Direct file operations ──────────────────────────────────
+    if action == "CREATE_FOLDER":
+        path = intent_json.get("path", "")
+        if not path:
+            return "Missing 'path' in CREATE_FOLDER intent"
+        raw_str = str(path).strip()
+        full_path = os.path.abspath(raw_str) if os.path.isabs(raw_str) else os.path.abspath(os.path.join(WORKSPACE_DIR, raw_str.lstrip("\\/")))
+        if not is_within_workspace(full_path, WORKSPACE_DIR) or os.path.normcase(full_path) == norm_root:
+            return f"Security Exception: Target path is outside workspace or is workspace root: {path}"
+        try:
+            os.makedirs(full_path, exist_ok=True)
+            return f"Created folder: {path}"
+        except OSError as e:
+            return f"Error creating folder '{path}': {e}"
+
+    if action == "WRITE_FILE":
         filename = intent_json.get("filename") or intent_json.get("path", "")
         content = intent_json.get("content", "")
         if not filename:
             return "Missing 'filename' in WRITE_FILE intent"
+        raw_str = str(filename).strip()
+        full_path = os.path.abspath(raw_str) if os.path.isabs(raw_str) else os.path.abspath(os.path.join(WORKSPACE_DIR, raw_str.lstrip("\\/")))
+        if not is_within_workspace(full_path, WORKSPACE_DIR) or os.path.normcase(full_path) == norm_root:
+            return f"Security Exception: Target path is outside workspace or is workspace root: {filename}"
         try:
-            parent_dir = pathlib.Path(filename).parent
+            parent_dir = pathlib.Path(full_path).parent
             os.makedirs(str(parent_dir), exist_ok=True)
-            with open(filename, "w", encoding="utf-8") as f:
+            with open(full_path, "w", encoding="utf-8") as f:
                 f.write(content)
             return f"Successfully wrote to {filename}"
         except OSError as e:
             return f"Error writing file '{filename}': {e}"
 
     if action == "READ_FILE":
-        # Check if plugin is disabled first (before direct handling)
-        try:
-            from plugin_registry import registry
-            if action in registry.disabled:
-                return f"Plugin '{action}' is currently disabled."
-        except Exception:
-            # Deliberate (silent-catch audit): registry import/unavailable
-            # means disabled-check cannot run -- fall through to direct
-            # file handling below (action still served).
-            pass
         filename = intent_json.get("filename") or intent_json.get("path", "")
         if not filename:
             return "Missing 'filename' in READ_FILE intent"
-        if not os.path.exists(filename):
+        raw_str = str(filename).strip()
+        full_path = os.path.abspath(raw_str) if os.path.isabs(raw_str) else os.path.abspath(os.path.join(WORKSPACE_DIR, raw_str.lstrip("\\/")))
+        if not is_within_workspace(full_path, WORKSPACE_DIR) or os.path.normcase(full_path) == norm_root:
+            return f"Security Exception: Target path is outside workspace or is workspace root: {filename}"
+        if not os.path.exists(full_path):
             return f"File not found: {filename}"
         try:
-            with open(filename, "r", encoding="utf-8") as f:
+            with open(full_path, "r", encoding="utf-8") as f:
                 content = f.read()
             return f"Read {len(content)} chars from {filename}:\n\n{content}"
         except OSError as e:
@@ -118,12 +126,16 @@ def handle_ai_intent(intent_json):
         path = intent_json.get("path", "")
         if not path:
             return "Missing 'path' in DELETE_FILE intent"
-        if not os.path.exists(path):
+        raw_str = str(path).strip()
+        full_path = os.path.abspath(raw_str) if os.path.isabs(raw_str) else os.path.abspath(os.path.join(WORKSPACE_DIR, raw_str.lstrip("\\/")))
+        if not is_within_workspace(full_path, WORKSPACE_DIR) or os.path.normcase(full_path) == norm_root:
+            return f"Security Exception: Target path is outside workspace or is workspace root: {path}"
+        if not os.path.exists(full_path):
             return f"File not found: {path}"
-        if os.path.isdir(path):
+        if os.path.isdir(full_path):
             return f"Path is a directory, not a file: {path}"
         try:
-            os.remove(path)
+            os.remove(full_path)
             return f"Successfully deleted {path}"
         except OSError as e:
             return f"Error deleting file '{path}': {e}"

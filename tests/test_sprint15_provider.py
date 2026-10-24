@@ -145,17 +145,24 @@ class TestHealthCheck(unittest.TestCase):
 
     def test_health_check_latency_benchmark_runs(self):
         self.provider._model_instance = MagicMock()
+        self.provider._model_instance.create_completion.return_value = {
+            "choices": [{"text": "hi"}]
+        }
         self.provider._model_instance.create_chat_completion.return_value = {
             "choices": [{"message": {"content": "hi"}}]
         }
         times = [0.0, 0.1]
         with patch("ai_base.time.time", side_effect=times):
             result = self.provider.health_check()
-        self.provider._model_instance.create_chat_completion.assert_called_once()
+        self.assertTrue(
+            self.provider._model_instance.create_completion.called
+            or self.provider._model_instance.create_chat_completion.called
+        )
         self.assertEqual(result["latency_ms"], 100)
 
     def test_health_check_benchmark_exception_captured(self):
         self.provider._model_instance = MagicMock()
+        self.provider._model_instance.create_completion.side_effect = RuntimeError("busy")
         self.provider._model_instance.create_chat_completion.side_effect = RuntimeError("busy")
         result = self.provider.health_check()
         self.assertTrue(result["ok"])

@@ -508,7 +508,7 @@ class GlobalSearchDialog(QDialog):
             explanation = memory_vault.search_explanation(self.search_input.text(), result_tuple)
             reasons = explanation.get('reasons', [])
             if reasons:
-                metadata = metadata + chr(10) + chr(10024) + repr(' Why this matched:') + chr(10) + chr(10).join([repr('  ') + chr(8226) + repr(' ') + r for r in reasons])
+                metadata = metadata + "\n✨ Why this matched:\n" + "\n".join(f"  • {r}" for r in reasons)
         except (ValueError, TypeError, KeyError, RuntimeError, OSError, AttributeError) as e:
             logger.debug(f"Search-explanation enrichment failed: {e}")
 

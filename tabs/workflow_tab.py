@@ -1,6 +1,6 @@
 import threading
 from typing import TYPE_CHECKING
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QTextEdit, QProgressBar, QSplitter, QTreeWidget, QTreeWidgetItem
@@ -105,11 +105,13 @@ class WorkflowTabMixin:
             # Also update the progress tab if available
             if hasattr(self, "on_workflow_progress"):
                 self.on_workflow_progress(done, total, step_name)
-            QTimer.singleShot(0, lambda: self.workflow_progress.setValue(
-                int(done / total * 100)))
+            pct = int(done / max(total, 1) * 100) if total else 0
+            from utils.qt_dispatch import run_on_main_thread
+            run_on_main_thread(lambda: self.workflow_progress.setValue(pct))
 
         def on_done(result):
-            QTimer.singleShot(0, lambda: self._workflow_done(result))
+            from utils.qt_dispatch import run_on_main_thread
+            run_on_main_thread(lambda: self._workflow_done(result))
 
         self._wf_thread = execute_workflow_async(
             wf, progress_callback=on_progress, done_callback=on_done,
@@ -125,9 +127,10 @@ class WorkflowTabMixin:
             f"Workflow '{result.workflow_name}' — {result.overall}")
         self.workflow_tree.clear()
         for step in result.steps:
+            detail = str(step.output or step.error or "")[:120]
             item = QTreeWidgetItem([
                 step.step_name,
                 "✅" if step.status == "success" else ("❌" if step.status == "failed" else "⏭"),
-                (step.output or step.error)[:120]
+                detail
             ])
             self.workflow_tree.addTopLevelItem(item)

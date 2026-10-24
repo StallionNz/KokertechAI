@@ -42,8 +42,6 @@ _diag/
 _scratch/
 .scratch/
 conductor/
-subagents/
-vault/
 .sessions/
 execution_log.txt
 _pytest_full_output.txt
@@ -148,4 +146,6 @@ tools/
 # --- Local scan artifacts (Project X-Ray) ---
 /_xray_scan/
 /SCAN_REPORT_*.md
+/_audit/
+/AUDIT_*.md
 

@@ -32,11 +32,11 @@ def visualize_ecosystem():
             cursor = conn.cursor()
 
             # Fetch all nodes
-            cursor.execute("SELECT id, type, content FROM core_memories")
+            cursor.execute("SELECT id, node_type, content FROM core_memories")
             nodes = {row[0]: {"type": row[1], "content": row[2]} for row in cursor.fetchall()}
 
             # Fetch all links
-            cursor.execute("SELECT source_id, target_id, link_type FROM memory_links")
+            cursor.execute("SELECT source_id, target_id, relation_type FROM memory_links")
             links = cursor.fetchall()
 
         finally:

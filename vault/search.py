@@ -1,0 +1,841 @@
+"""
+vault/search.py — Vector, FTS5, and Hybrid Search Layer for KokertechAI.
+
+Provides:
+    - Pure vector search via cached embedding matrix (_search_vectors_by_embedding, semantic_search)
+    - Full-text search via SQLite FTS5 (fts5_search, rebuild_fts_index, check_fts_health)
+    - FTS synchronization hooks (_fts_sync_core_*, _fts_sync_episodic_*)
+    - Reciprocal Rank Fusion hybrid search (hybrid_search, adaptive_alpha)
+    - Query expansion, snippet extraction, and result deduplication
+    - Cross-encoder reranker with fallback diagnostics
+    - Global multi-tier search (global_search, search_explanation)
+"""
+
+import sys
+import threading
+import sqlite3
+import os
+import json
+import math
+import importlib.util
+from datetime import datetime, timezone
+from collections import defaultdict
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
+from config import CONFIG
+from logging_config import get_logger
+from vault.db import ensure_tables_exist, get_conn
+from vault.core import _get_vector_matrix, _decode_embedding
+
+logger = get_logger(name="MemoryVault")
+
+# ── Module-level flags & state ─────────────────────────────────────────
+_FTS_SYNC_ENABLED: bool = True
+_CROSS_ENCODER_WARNED: bool = False
+_cross_encoder_cache: dict = {}
+_cross_encoder_cache_name = None
+
+
+def _get_mv():
+    """Return memory_vault module if loaded, allowing dynamic test monkeypatch access."""
+    return sys.modules.get("memory_vault")
+
+
+def _get_logger():
+    """Return logger, prioritizing memory_vault.logger if patched during tests."""
+    mv = _get_mv()
+    if mv is not None and hasattr(mv, "logger"):
+        return mv.logger
+    return logger
+
+
+def _get_config():
+    """Return CONFIG, prioritizing memory_vault.CONFIG if patched during tests."""
+    mv = _get_mv()
+    if mv is not None and hasattr(mv, "CONFIG"):
+        return mv.CONFIG
+    return CONFIG
+
+
+def _get_util():
+    """Return importlib.util, prioritizing memory_vault.importlib.util if patched."""
+    mv = _get_mv()
+    if mv is not None and hasattr(mv, "importlib") and hasattr(mv.importlib, "util"):
+        return mv.importlib.util
+    return importlib.util
+
+
+def _get_warned() -> bool:
+    """Check _CROSS_ENCODER_WARNED flag, honoring memory_vault attribute if patched."""
+    mv = _get_mv()
+    if mv is not None and hasattr(mv, "_CROSS_ENCODER_WARNED"):
+        return bool(mv._CROSS_ENCODER_WARNED)
+    return _CROSS_ENCODER_WARNED
+
+
+def _set_warned(val: bool) -> None:
+    """Set _CROSS_ENCODER_WARNED flag on both this module and memory_vault."""
+    global _CROSS_ENCODER_WARNED
+    _CROSS_ENCODER_WARNED = val
+    mv = _get_mv()
+    if mv is not None:
+        mv._CROSS_ENCODER_WARNED = val
+
+
+def _is_fts_sync_enabled() -> bool:
+    """Check _FTS_SYNC_ENABLED flag, honoring memory_vault attribute if set."""
+    mv = _get_mv()
+    if mv is not None and hasattr(mv, "_FTS_SYNC_ENABLED"):
+        return bool(mv._FTS_SYNC_ENABLED)
+    return _FTS_SYNC_ENABLED
+
+
+def _call_get_embedding(query):
+    """Retrieve embedding vector, delegating to memory_vault or vault.core."""
+    mv = _get_mv()
+    if mv is not None and hasattr(mv, "_get_embedding"):
+        return mv._get_embedding(query)
+    from vault.core import _get_embedding as core_get_embedding
+    return core_get_embedding(query)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 1. VECTOR SEARCH
+# ═══════════════════════════════════════════════════════════════════════
+
+def _search_vectors_by_embedding(query_emb, top_k: int) -> list:
+    """Two-phase vector search: matrix-vector product, then fetch content.
+
+    Replaces the per-row ``_cosine_similarity`` Python loop (Sprint 19.8).
+    Cached rows are pre-normalized (see ``_get_vector_matrix``), so the
+    score is ``unit_row @ (q / |q|)`` — exactly cosine, computed in ONE
+    matrix pass per query. Returns ``[(id, 'core', content, score)]``
+    sorted by descending score.
+    """
+    if np is None or query_emb is None:
+        return []
+    mv = _get_mv()
+    get_vm = getattr(mv, "_get_vector_matrix", _get_vector_matrix) if mv else _get_vector_matrix
+    ids, matrix, _dims = get_vm()
+    if ids is None or matrix.size == 0:
+        return []
+    q = np.asarray(query_emb, dtype=np.float32)
+    if q.ndim != 1 or q.shape[0] != matrix.shape[1]:
+        return []
+    q_norm = np.linalg.norm(q)
+    if q_norm == 0:
+        return []
+    q = q / q_norm
+    scores = matrix @ q
+    if top_k < scores.shape[0]:
+        top_idx = np.argpartition(-scores, top_k)[:top_k]
+    else:
+        top_idx = np.arange(scores.shape[0])
+    top_idx = top_idx[np.argsort(-scores[top_idx])]
+    top_ids = ids[top_idx].tolist()
+    if not top_ids:
+        return []
+    placeholders = ",".join("?" * len(top_ids))
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT id, node_type, content FROM core_memories WHERE id IN ({placeholders})",  # noqa: S608
+            top_ids,
+        ).fetchall()
+    by_id = {r["id"]: (r["node_type"], r["content"]) for r in rows}
+    return [
+        (mem_id, by_id[mem_id][0], by_id[mem_id][1], float(scores[idx]))
+        for idx, mem_id in zip(top_idx.tolist(), top_ids, strict=False)
+        if mem_id in by_id
+    ]
+
+
+def _cosine_similarity(a, b) -> float:
+    """Compute cosine similarity between two vectors.
+
+    REGRESSION GUARD for the decode-compatibility invariant: ``b`` may be
+    a JSON string (legacy rows) or raw bytes (2.1.0+ rows); both must
+    score identically for identical vectors.
+    """
+    if np is None:
+        return 0.0
+    try:
+        if isinstance(a, str):
+            a = json.loads(a)
+        a_arr = np.asarray(a, dtype=np.float32)
+        mv = _get_mv()
+        decode_emb = getattr(mv, "_decode_embedding", _decode_embedding) if mv else _decode_embedding
+        b_arr = decode_emb(b)
+        if b_arr is None or a_arr.shape != b_arr.shape:
+            return 0.0
+        norm_a = np.linalg.norm(a_arr)
+        norm_b = np.linalg.norm(b_arr)
+        if norm_a == 0 or norm_b == 0:
+            return 0.0
+        return float(np.dot(a_arr, b_arr) / (norm_a * norm_b))
+    except (ValueError, TypeError, json.JSONDecodeError, RuntimeError) as e:
+        _get_logger().debug(f"_cosine_similarity failed (graceful fallback to 0.0): {e}")
+        return 0.0
+
+
+def semantic_search(query: str, top_k: int = 5, candidate_limit: int = 50) -> list:
+    """Search across long-term memory using hybrid search (Sprint 13).
+
+    When ``CONFIG["hybrid_search_enabled"]`` is True (default), this
+    delegates to :func:`hybrid_search` which combines vector cosine
+    similarity with FTS5 keyword matching via Reciprocal Rank Fusion.
+
+    When hybrid search is disabled or FTS is unavailable, falls back
+    to the original pure-vector approach.
+
+    Returns a list of tuples: ``(id, node_type, content, score)`` sorted
+    by descending relevance.
+    """
+    ensure_tables_exist()
+    cfg = _get_config()
+    hybrid_enabled = cfg.get("hybrid_search_enabled", True)
+    if hybrid_enabled:
+        try:
+            alpha = adaptive_alpha(query)
+            return hybrid_search(query, top_k, alpha, candidate_limit)
+        except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError) as e:
+            _get_logger().debug(f"hybrid_search failed, falling back to pure vector search: {e}")
+    # Fallback: pure vector search
+    query_emb = _call_get_embedding(query)
+    if query_emb is None:
+        # No embeddings available — return recent memories sorted by importance
+        with get_conn() as conn:
+            rows = conn.execute(
+                "SELECT id, content, node_type, importance_score FROM core_memories "
+                "ORDER BY importance_score DESC, timestamp DESC LIMIT ?",
+                (top_k,)
+            ).fetchall()
+        return [(r["id"], r["node_type"], r["content"], float(r["importance_score"]) / 10.0) for r in rows]
+
+    # Vector search — Sprint 19.8 two-phase fast path
+    results = _search_vectors_by_embedding(query_emb, candidate_limit)
+    if results:
+        imp_boost = 0.1 * (cfg.get("default_importance", 5) / 10.0)
+        scored = [(rid, ntype, content, score + imp_boost)
+                  for (rid, ntype, content, score) in results]
+        scored.sort(key=lambda x: x[3], reverse=True)
+        return scored[:top_k]
+    # Fallback (no embeddings / dim mismatch): importance-ordered recents.
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, content, node_type, importance_score FROM core_memories "
+            "ORDER BY importance_score DESC, timestamp DESC LIMIT ?",
+            (top_k,)
+        ).fetchall()
+    return [(r["id"], r["node_type"], r["content"], float(r["importance_score"]) / 10.0) for r in rows]
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 2. FTS5 SYNCHRONIZATION HOOKS & HEALTH
+# ═══════════════════════════════════════════════════════════════════════
+
+def _fts_sync_core_insert(conn, row_id: int, content: str):
+    """Insert a row into core_memories_fts after a core_memories INSERT."""
+    if not _is_fts_sync_enabled():
+        return
+    try:
+        conn.execute(
+            "INSERT INTO core_memories_fts (rowid, content) VALUES (?, ?)",
+            (row_id, content)
+        )
+        conn.commit()
+    except sqlite3.OperationalError as e:
+        _get_logger().warning(f"_fts_sync_core_insert failed for row {row_id}: {e}")
+
+
+def _fts_sync_core_delete(conn, row_id: int):
+    """Remove a row from core_memories_fts after a core_memories DELETE."""
+    if not _is_fts_sync_enabled():
+        return
+    try:
+        conn.execute("DELETE FROM core_memories_fts WHERE rowid = ?", (row_id,))
+        conn.commit()
+    except sqlite3.OperationalError as e:
+        _get_logger().warning(f"core_memories_fts delete failed for row {row_id}: {e}")
+
+
+def _fts_sync_episodic_insert(conn, row_id: int, summary: str):
+    """Insert a row into episodic_journal_fts after an episodic_journal INSERT."""
+    if not _is_fts_sync_enabled():
+        return
+    try:
+        conn.execute(
+            "INSERT INTO episodic_journal_fts (rowid, summary) VALUES (?, ?)",
+            (row_id, summary)
+        )
+        conn.commit()
+    except sqlite3.OperationalError as e:
+        _get_logger().warning(f"episodic_journal_fts insert failed for row {row_id}: {e}")
+
+
+def _fts_sync_episodic_delete(conn, row_id: int):
+    """Remove a row from episodic_journal_fts after an episodic_journal DELETE."""
+    if not _is_fts_sync_enabled():
+        return
+    try:
+        conn.execute("DELETE FROM episodic_journal_fts WHERE rowid = ?", (row_id,))
+        conn.commit()
+    except sqlite3.OperationalError as e:
+        _get_logger().warning(f"episodic_journal_fts delete failed for row {row_id}: {e}")
+
+
+def rebuild_fts_index():
+    """Rebuild FTS5 index from core_memories and episodic_journal content.
+
+    Called on first use if FTS tables are empty, and as a fallback
+    when sync issues are suspected. Safe to call multiple times.
+    """
+    ensure_tables_exist(force=True)
+    with get_conn() as conn:
+        try:
+            conn.execute("INSERT INTO core_memories_fts(core_memories_fts) VALUES('rebuild')")
+            conn.execute("INSERT INTO episodic_journal_fts(episodic_journal_fts) VALUES('rebuild')")
+            conn.commit()
+            _get_logger().info("FTS index rebuilt successfully")
+        except sqlite3.OperationalError as e:
+            _get_logger().warning(f"FTS rebuild failed: {e}")
+
+
+def check_fts_health() -> dict:
+    """Check row count consistency between source tables and FTS5 index tables."""
+    ensure_tables_exist()
+    res = {
+        "healthy": True,
+        "core_count": 0,
+        "fts_core_count": 0,
+        "core_diff": 0,
+        "episodic_count": 0,
+        "fts_episodic_count": 0,
+        "episodic_diff": 0,
+        "error": None,
+    }
+    try:
+        with get_conn() as conn:
+            c1 = conn.execute("SELECT COUNT(*) FROM core_memories").fetchone()[0]
+            c2_row = conn.execute("SELECT COUNT(*) FROM core_memories_fts_docsize").fetchone()
+            c2 = c2_row[0] if c2_row else 0
+
+            e1 = conn.execute("SELECT COUNT(*) FROM episodic_journal").fetchone()[0]
+            e2_row = conn.execute("SELECT COUNT(*) FROM episodic_journal_fts_docsize").fetchone()
+            e2 = e2_row[0] if e2_row else 0
+
+            res["core_count"] = c1
+            res["fts_core_count"] = c2
+            res["core_diff"] = abs(c1 - c2)
+            res["episodic_count"] = e1
+            res["fts_episodic_count"] = e2
+            res["episodic_diff"] = abs(e1 - e2)
+            if res["core_diff"] > 0 or res["episodic_diff"] > 0:
+                res["healthy"] = False
+    except (sqlite3.OperationalError, sqlite3.DatabaseError) as e:
+        res["healthy"] = False
+        res["error"] = str(e)
+    return res
+
+
+def heal_fts_index_if_needed(tolerance: int = 0) -> bool:
+    """Inspect FTS health and execute rebuild_fts_index() if desync exceeds tolerance.
+
+    Returns True if rebuild was triggered and succeeded, False if already healthy or failed.
+    """
+    health = check_fts_health()
+    if health["healthy"] and health["core_diff"] <= tolerance and health["episodic_diff"] <= tolerance:
+        return False
+
+    _get_logger().warning(
+        f"FTS index desync detected (core diff={health['core_diff']}, episodic diff={health['episodic_diff']}, "
+        f"error={health['error']}). Triggering self-healing rebuild_fts_index()..."
+    )
+    try:
+        rebuild_fts_index()
+        return True
+    except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
+        _get_logger().error(f"FTS self-healing rebuild failed: {e}")
+        return False
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 3. FTS5 SEARCH & QUERY EXPANSION
+# ═══════════════════════════════════════════════════════════════════════
+
+def fts5_search(query: str, top_k: int = 10, allow_self_heal: bool = True) -> list:
+    """Full-text search using SQLite FTS5 with BM25 ranking.
+
+    Searches across both core_memories and episodic_journal FTS tables.
+    Uses the built-in ``bm25()`` function for scoring (negated for consistency).
+    """
+    ensure_tables_exist()
+    results = []
+    need_heal = False
+
+    with get_conn() as conn:
+        try:
+            fts_rows = conn.execute(
+                "SELECT rowid, content, bm25(core_memories_fts) AS score "
+                "FROM core_memories_fts WHERE core_memories_fts MATCH ? ORDER BY score LIMIT ?",
+                (query, top_k),
+            ).fetchall()
+            for r in fts_rows:
+                results.append((r["rowid"], "core", r["content"], -r["score"]))
+        except sqlite3.OperationalError as e:
+            _get_logger().debug(f"core_memories_fts search error: {e}")
+            need_heal = True
+
+        try:
+            fts_rows = conn.execute(
+                "SELECT rowid, summary, bm25(episodic_journal_fts) AS score "
+                "FROM episodic_journal_fts WHERE episodic_journal_fts MATCH ? ORDER BY score LIMIT ?",
+                (query, top_k),
+            ).fetchall()
+            for r in fts_rows:
+                results.append((r["rowid"], "episodic", r["summary"], -r["score"]))
+        except sqlite3.OperationalError as e:
+            _get_logger().debug(f"episodic_journal_fts search error: {e}")
+            need_heal = True
+
+    cfg = _get_config()
+    if need_heal and allow_self_heal and cfg.get("vault_fts_self_heal", True):
+        _get_logger().info("Attempting self-healing FTS rebuild after search OperationalError...")
+        try:
+            rebuild_fts_index()
+            return fts5_search(query, top_k, allow_self_heal=False)
+        except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
+            _get_logger().warning(f"Self-healing retry failed: {e}")
+
+    results.sort(key=lambda x: x[3], reverse=True)
+    return results[:top_k]
+
+
+def expand_query(query: str) -> str:
+    """Expand a search query with synonyms for better FTS5 recall."""
+    synonym_map = {
+        "bug": "bug OR defect OR issue OR error OR fault",
+        "fix": "fix OR repair OR patch OR resolve",
+        "code": "code OR script OR implementation OR program",
+        "doc": "doc OR documentation OR manual OR guide",
+        "test": "test OR check OR verify OR validate",
+        "ai": "ai OR artificial OR intelligence OR llm OR model",
+        "memory": "memory OR recall OR context OR history",
+        "search": "search OR query OR find OR retrieve OR lookup",
+        "slow": "slow OR latency OR performance OR speed",
+        "error": "error OR exception OR crash OR fail",
+        "update": "update OR change OR modify OR edit OR upgrade",
+        "create": "create OR add OR build OR generate OR make",
+        "delete": "delete OR remove OR erase OR clear",
+        "config": "config OR setting OR option OR parameter",
+        "ui": "ui OR interface OR gui OR display",
+    }
+    words = query.lower().split()
+    expanded = []
+    for w in words:
+        if w in synonym_map:
+            expanded.append(f"({synonym_map[w]})")
+        else:
+            expanded.append(w)
+    return " ".join(expanded)
+
+
+def fts_snippet(text: str, query: str, max_chars: int = 200) -> str:
+    """Extract a highlighted context snippet from text around query match."""
+    if not text or not query:
+        return (text or "")[:max_chars]
+    words = query.lower().split()
+    lower_text = text.lower()
+    best_pos = -1
+    for w in words:
+        pos = lower_text.find(w)
+        if pos >= 0 and (best_pos < 0 or pos < best_pos):
+            best_pos = pos
+    if best_pos < 0:
+        return text[:max_chars]
+    half = max_chars // 2
+    start = max(0, best_pos - half)
+    end = min(len(text), best_pos + half)
+    snippet = text[start:end]
+    if start > 0:
+        snippet = "..." + snippet
+    if end < len(text):
+        snippet = snippet + "..."
+    return snippet
+
+
+def _bigram_similarity(s1: str, s2: str) -> float:
+    """Compute character bigram overlap similarity between two strings."""
+    if not s1 or not s2:
+        return 0.0
+    s1 = s1.lower()
+    s2 = s2.lower()
+    bigrams1 = {s1[i : i + 2] for i in range(len(s1) - 1)}
+    bigrams2 = {s2[i : i + 2] for i in range(len(s2) - 1)}
+    if not bigrams1 or not bigrams2:
+        return 0.0
+    intersection = bigrams1 & bigrams2
+    union = bigrams1 | bigrams2
+    return len(intersection) / len(union)
+
+
+def deduplicate_results(results: list, threshold: float = 0.85) -> list:
+    """Deduplicate search results by content hash similarity."""
+    if not results:
+        return results
+    deduped = []
+    seen = []
+    for r in results:
+        content = r[2] if len(r) > 2 else str(r)
+        is_dup = False
+        for s in seen:
+            sim = _bigram_similarity(content, s)
+            if sim >= threshold:
+                is_dup = True
+                break
+        if not is_dup:
+            seen.append(content)
+            deduped.append(r)
+    return deduped
+
+
+def adaptive_alpha(query: str) -> float:
+    """Dynamically adjust search blend weight based on query characteristics."""
+    if not query or not query.strip():
+        return 0.6
+    word_count = len(query.strip().split())
+    if word_count <= 1:
+        return 0.3
+    if '"' in query:
+        return 0.8
+    if word_count >= 5:
+        return 0.8
+    stop_words = {
+        "the", "a", "an", "is", "are", "was", "were", "be", "been",
+        "being", "have", "has", "had", "do", "does", "did", "will",
+        "would", "could", "should", "may", "might", "shall", "can",
+        "to", "of", "in", "for", "on", "with", "at", "by", "from",
+        "as", "into", "through", "during", "before", "after", "and",
+        "or", "but", "not", "no", "if", "so", "than", "that", "this",
+        "these", "those", "it", "its",
+    }
+    words = {w.lower().strip(".,;:!?\"'") for w in query.split()}
+    if not words:
+        return 0.6
+    meaningful = words - stop_words
+    keyword_ratio = len(meaningful) / len(words)
+    if keyword_ratio > 0.8:
+        return 0.4
+    else:
+        return 0.7
+
+
+def time_decay_rerank(results: list, decay_days: float = 30.0) -> list:
+    """Apply exponential time decay to search results."""
+    decayed = []
+    now = datetime.now(timezone.utc)
+    for r in results:
+        if isinstance(r, dict):
+            score = float(r.get("score", 1.0))
+            ts = r.get("timestamp") or r.get("created_at")
+            days_old = 0.0
+            if ts:
+                try:
+                    if isinstance(ts, (int, float)):
+                        dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+                    else:
+                        dt = datetime.strptime(str(ts)[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+                    days_old = max(0.0, (now - dt).total_seconds() / 86400.0)
+                except (ValueError, IndexError):
+                    pass
+            decay_factor = math.exp(-days_old / max(decay_days, 1.0))
+            r_copy = dict(r)
+            r_copy["score"] = score * decay_factor
+            decayed.append(r_copy)
+            continue
+
+        score = r[3] if len(r) > 3 else 1.0
+        ts = None
+        if len(r) > 4:
+            ts = r[4]
+        elif len(r) > 2:
+            ts = r[2]
+
+        days_old = 0.0
+        if ts:
+            try:
+                if isinstance(ts, (int, float)):
+                    dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+                    days_old = max(0.0, (now - dt).total_seconds() / 86400.0)
+                elif isinstance(ts, str):
+                    dt = datetime.strptime(ts[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+                    days_old = max(0.0, (now - dt).total_seconds() / 86400.0)
+            except (ValueError, IndexError):
+                pass
+        decay_factor = math.exp(-days_old / max(decay_days, 1.0))
+        if len(r) > 4:
+            decayed.append((r[0], r[1], r[2], score * decay_factor, *r[4:]))
+        elif len(r) == 4:
+            decayed.append((r[0], r[1], r[2], score * decay_factor))
+        elif len(r) == 3:
+            decayed.append((r[0], r[1], score * decay_factor))
+        else:
+            decayed.append(r)
+
+    decayed.sort(
+        key=lambda x: x.get("score", 0.0) if isinstance(x, dict) else (x[3] if len(x) > 3 else (x[2] if len(x) > 2 else 0.0)),
+        reverse=True,
+    )
+    return decayed
+
+
+def log_search(
+    query: str,
+    result_count: int,
+    latency_ms: float,
+    search_type: str = "hybrid",
+    metadata: dict = None,
+) -> int:
+    """Log search query + metrics to search_log table."""
+    ensure_tables_exist()
+    meta_json = json.dumps(metadata or {})
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        cursor = conn.execute(
+            "INSERT INTO search_log (timestamp, query, result_count, latency_ms, search_type, metadata) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (ts, query, result_count, latency_ms, search_type, meta_json),
+        )
+        conn.commit()
+        return cursor.lastrowid
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 4. HYBRID SEARCH (RRF FUSION)
+# ═══════════════════════════════════════════════════════════════════════
+
+def hybrid_search(
+    query: str, top_k: int = 5, alpha: float = 0.6, candidate_limit: int = 50
+) -> list:
+    """Hybrid search combining semantic (vector) and FTS5 (keyword) with RRF."""
+    ensure_tables_exist()
+    k = 60
+    rrf_scores = defaultdict(float)
+
+    query_emb = _call_get_embedding(query)
+    semantic_results = []
+    if query_emb is not None:
+        semantic_results = _search_vectors_by_embedding(query_emb, top_k)
+
+    try:
+        keyword_results = fts5_search(expand_query(query), top_k)
+    except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError) as e:
+        _get_logger().debug(f"FTS5 keyword search failed in hybrid_search (graceful fallback): {e}")
+        keyword_results = []
+
+    for rank, result in enumerate(semantic_results):
+        doc_id = f"core:{result[0]}"
+        rrf_scores[doc_id] += alpha * (1.0 / (k + rank + 1))
+        rrf_scores[f"{doc_id}_content"] = result[2]
+        rrf_scores[f"{doc_id}_type"] = result[1]
+
+    for rank, result in enumerate(keyword_results):
+        doc_id = f"{result[1]}:{result[0]}"
+        rrf_scores[doc_id] += (1.0 - alpha) * (1.0 / (k + rank + 1))
+        if f"{doc_id}_content" not in rrf_scores:
+            rrf_scores[f"{doc_id}_content"] = result[2]
+        if f"{doc_id}_type" not in rrf_scores:
+            rrf_scores[f"{doc_id}_type"] = result[1]
+
+    final = []
+    for doc_id in sorted(rrf_scores.keys()):
+        if doc_id.endswith("_content") or doc_id.endswith("_type"):
+            continue
+        score = rrf_scores[doc_id]
+        if score <= 0:
+            continue
+        content = rrf_scores.get(f"{doc_id}_content", "")
+        src = rrf_scores.get(f"{doc_id}_type", "core")
+        try:
+            _, row_id = doc_id.split(":", 1)
+            row_id = int(row_id)
+        except (ValueError, IndexError):
+            row_id = 0
+        final.append((row_id, src, content, score))
+
+    final.sort(key=lambda x: x[3], reverse=True)
+    return final[:top_k]
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 5. CROSS-ENCODER RERANKER
+# ═══════════════════════════════════════════════════════════════════════
+
+def _check_cross_encoder_config():
+    """Startup check: warn once if cross-encoder model configured but missing."""
+    if _get_warned():
+        return
+    if os.environ.get("KOKERTECH_SKIP_EMBEDDINGS"):
+        return
+    cfg = _get_config()
+    model = cfg.get("cross_encoder_model", "")
+    if not model:
+        return
+    util = _get_util()
+    if util.find_spec("sentence_transformers") is None:
+        _get_logger().warning(
+            f"cross_encoder_model '{model}' is configured but sentence-transformers is missing. "
+            "Reranking will be disabled. Run 'pip install sentence-transformers' to enable it."
+        )
+        _set_warned(True)
+
+
+_cross_encoder_lock = threading.Lock()
+
+
+def _get_cross_encoder(model_name: str):
+    """Retrieve or initialize a cached CrossEncoder instance."""
+    with _cross_encoder_lock:
+        if model_name not in _cross_encoder_cache:
+            from sentence_transformers import CrossEncoder
+
+            _cross_encoder_cache[model_name] = CrossEncoder(model_name)
+        return _cross_encoder_cache[model_name]
+
+
+def _clear_cross_encoder_cache() -> None:
+    """Clear cached CrossEncoder instances."""
+    with _cross_encoder_lock:
+        _cross_encoder_cache.clear()
+
+
+def _cross_encoder_rerank(
+    query: str, results: list, max_candidates: int = 20
+) -> list:
+    """Rerank results using a cross-encoder model."""
+    if not results:
+        return results
+    if os.environ.get("KOKERTECH_SKIP_EMBEDDINGS"):
+        return results
+    cfg = _get_config()
+    model_name = cfg.get("cross_encoder_model", "")
+    if not model_name:
+        return results
+    try:
+        from sentence_transformers import CrossEncoder  # noqa: F401
+    except (ImportError, ModuleNotFoundError):
+        if not _get_warned():
+            _get_logger().info("CrossEncoder unavailable; skipping rerank.")
+            _set_warned(True)
+        _get_logger().debug("CrossEncoder import failed (non-fatal)")
+        return results
+    try:
+        model = _get_cross_encoder(model_name)
+        candidates = results[:max_candidates]
+        pairs = [(query, r[2] if len(r) > 2 else str(r)) for r in candidates]
+        scores = model.predict(pairs)
+        for i, score in enumerate(scores):
+            score_val = float(score)
+            if len(candidates[i]) > 3:
+                candidates[i] = (
+                    candidates[i][0],
+                    candidates[i][1],
+                    candidates[i][2],
+                    score_val,
+                )
+            else:
+                candidates[i] = candidates[i] + (score_val,)
+        candidates.sort(key=lambda x: x[3] if len(x) > 3 else 0.0, reverse=True)
+        return candidates + results[max_candidates:]
+    except (OSError, ValueError, RuntimeError, TypeError) as e:
+        _get_logger().warning(f"Cross-encoder rerank failed: {e}")
+        return results
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 6. EXPLANATION & GLOBAL SEARCH
+# ═══════════════════════════════════════════════════════════════════════
+
+def search_explanation(query: str, result: tuple) -> str:
+    """Generate an explanation for why a search result matched."""
+    if not result or len(result) < 3:
+        return "No match information available."
+    row_id, source, content, score = (
+        result[0],
+        result[1],
+        result[2],
+        result[3] if len(result) > 3 else 0,
+    )
+    query_terms = query.lower().split()
+    content_lower = content.lower()
+    matched_terms = [t for t in query_terms if t in content_lower]
+    if matched_terms:
+        return (
+            f"Matched {len(matched_terms)} of {len(query_terms)} terms "
+            f"({', '.join(matched_terms)}) in {source} memory #{row_id} "
+            f"(score: {score:.3f})"
+        )
+    else:
+        return (
+            f"Semantic match from {source} memory #{row_id} "
+            f"(score: {score:.3f}, no exact term overlap)"
+        )
+
+
+def global_search(query: str, top_k: int = 5, include_keywords: bool = True) -> list:
+    """Search across all memory tiers (core + episodic + graph)."""
+    ensure_tables_exist()
+    results = []
+
+    try:
+        semantic = semantic_search(query, top_k=top_k)
+        for r in semantic:
+            results.append(
+                {"source": "core", "id": r[0], "content": r[2], "score": r[3]}
+            )
+    except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError) as e:
+        _get_logger().debug(
+            f"Semantic search failed in global search (graceful fallback): {e}"
+        )
+
+    try:
+        mv = _get_mv()
+        if mv and hasattr(mv, "search_episodic"):
+            episodic = mv.search_episodic(query, top_k=top_k)
+        else:
+            from vault.journal import search_episodic
+            episodic = search_episodic(query, top_k=top_k)
+        for r in episodic:
+            results.append(
+                {"source": "episodic", "id": r[0], "content": r[2], "score": r[3]}
+            )
+    except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError) as e:
+        _get_logger().debug(
+            f"Episodic search failed in global search (graceful fallback): {e}"
+        )
+
+    if include_keywords:
+        with get_conn() as conn:
+            core_rows = conn.execute(
+                "SELECT id, content FROM core_memories WHERE INSTR(LOWER(content), LOWER(?)) > 0 LIMIT ?",
+                (query, top_k),
+            ).fetchall()
+            for r in core_rows:
+                if not any(
+                    existing["id"] == r["id"] and existing["source"] == "core"
+                    for existing in results
+                ):
+                    results.append(
+                        {
+                            "source": "core_keyword",
+                            "id": r["id"],
+                            "content": r["content"],
+                            "score": 0.5,
+                        }
+                    )
+
+    results.sort(key=lambda x: x.get("score", 0), reverse=True)
+    return results[:top_k]

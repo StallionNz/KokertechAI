@@ -83,15 +83,16 @@ def _get_cached_rag_retrieve(question):
     if not _rag_inrun_cache_enabled():
         return None
     key = _compute_rag_retrieve_cache_key(question)
-    entry = _RAG_RETRIEVE_CACHE.get(key)
-    if entry is None:
-        return None
-    ts = entry["ts"]
-    if time.time() - ts > _RAG_RETRIEVE_CACHE_TTL:
-        del _RAG_RETRIEVE_CACHE[key]
-        return None
-    # Return shallow copies so caller mutations cannot poison the cache
-    return [dict(ctx) for ctx in entry["contexts"]]
+    with _RAG_RETRIEVE_CACHE_LOCK:
+        entry = _RAG_RETRIEVE_CACHE.get(key)
+        if entry is None:
+            return None
+        ts = entry["ts"]
+        if time.time() - ts > _RAG_RETRIEVE_CACHE_TTL:
+            del _RAG_RETRIEVE_CACHE[key]
+            return None
+        # Return shallow copies so caller mutations cannot poison the cache
+        return [dict(ctx) for ctx in entry["contexts"]]
 
 
 def _set_cached_rag_retrieve(question, contexts):
@@ -99,11 +100,12 @@ def _set_cached_rag_retrieve(question, contexts):
     if not _rag_inrun_cache_enabled():
         return
     key = _compute_rag_retrieve_cache_key(question)
-    # Evict oldest entry if at capacity
-    if len(_RAG_RETRIEVE_CACHE) >= _RAG_RETRIEVE_CACHE_MAX:
-        oldest_key = min(_RAG_RETRIEVE_CACHE, key=lambda k: _RAG_RETRIEVE_CACHE[k]["ts"])
-        del _RAG_RETRIEVE_CACHE[oldest_key]
-    _RAG_RETRIEVE_CACHE[key] = {"ts": time.time(), "contexts": [dict(c) for c in contexts]}
+    with _RAG_RETRIEVE_CACHE_LOCK:
+        # Evict oldest entry if at capacity
+        if len(_RAG_RETRIEVE_CACHE) >= _RAG_RETRIEVE_CACHE_MAX:
+            oldest_key = min(_RAG_RETRIEVE_CACHE, key=lambda k: _RAG_RETRIEVE_CACHE[k]["ts"])
+            del _RAG_RETRIEVE_CACHE[oldest_key]
+        _RAG_RETRIEVE_CACHE[key] = {"ts": time.time(), "contexts": [dict(c) for c in contexts]}
 
 
 def _compute_gap_eval_key(query, contexts):
@@ -141,9 +143,10 @@ def _set_cached_gap_eval(cache_key, result):
 
 def _clear_rag_inrun_cache():
     """Test helper: clear all module-level RAG caches."""
-    _RAG_RETRIEVE_CACHE.clear()
-    _RAG_DECOMPOSE_CACHE.clear()
-    _RAG_GAP_EVAL_CACHE.clear()
+    with _RAG_RETRIEVE_CACHE_LOCK:
+        _RAG_RETRIEVE_CACHE.clear()
+        _RAG_DECOMPOSE_CACHE.clear()
+        _RAG_GAP_EVAL_CACHE.clear()
 
 class AgenticRAGEngine:
     """Multi-hop Agentic RAG engine with decomposition, retrieval, gap analysis, and synthesis."""
@@ -540,7 +543,7 @@ class AgenticRAGEngine:
         """Run answer() in a background thread, invoking callback(result) when done."""
         log_callback = kwargs.get("log_callback", None)
         def _run():
-            result = self.answer(query, session_id=session_id)
+            result = self.answer(query, session_id=session_id, **kwargs)
             if callback:
                 callback(result)
         t = threading.Thread(target=_run, daemon=True)

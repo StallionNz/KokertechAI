@@ -8,6 +8,7 @@ from the episodic journal in a single navigable tree.
 Sprint 6 backlog (Feature suggestion #2).
 """
 
+import html
 import json
 import sqlite3
 from datetime import datetime, timezone
@@ -526,21 +527,22 @@ class ChatHistoryTabMixin:
         ]
 
         for section in data:
-            html_parts.append(f"<h2>{section['section']}</h2>")
-            for item in section["items"]:
+            sec_title = html.escape(str(section.get('section', '')), quote=True)
+            html_parts.append(f"<h2>{sec_title}</h2>")
+            for item in section.get("items", []):
                 msg_type = item.get("type", "")
                 role = item.get("role", "")
-                ts = item.get("timestamp", "")
-                content = item.get("content") or item.get("summary") or ""
-                importance = item.get("importance", "")
+                ts = html.escape(str(item.get("timestamp", "")), quote=True)
+                content = html.escape(str(item.get("content") or item.get("summary") or ""), quote=True)
+                importance = html.escape(str(item.get("importance", "")), quote=True)
                 tags = item.get("tags", [])
                 tags_str = " ".join(
-                    f'<span class="tag">{t}</span>' for t in tags
+                    f'<span class="tag">{html.escape(str(t), quote=True)}</span>' for t in tags
                 ) if tags else ""
 
                 if msg_type == "message":
                     emoji = "🤖" if role == "assistant" else "👤"
-                    role_label = role.upper() if role else "?"
+                    role_label = html.escape(role.upper() if role else "?", quote=True)
                     css_class = role if role in ("user", "assistant") else ""
                     html_parts.append(
                         f'<div class="message {css_class}">'
@@ -979,7 +981,17 @@ class ChatHistoryTabMixin:
             logger.error(f"Failed to export single chat entry as Markdown: {e}")
 
     def _clear_current_session(self):
-        """Clear the current session's chat history via the controller."""
+        """Clear the current session's chat history via the controller with confirmation."""
+        reply = QMessageBox.question(
+            self.chat_history_tree if hasattr(self, "chat_history_tree") else None,
+            "Confirm Clear Session",
+            "Are you sure you want to clear the current session's chat history? This cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
         ctrl = getattr(self.context, "controller", None) if hasattr(self, "context") else getattr(self, "controller", None)
         if ctrl is not None:
             result = ctrl.wipe_memory()

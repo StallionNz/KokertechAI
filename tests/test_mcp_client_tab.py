@@ -171,6 +171,35 @@ class TestMCPClientTabMixin(unittest.TestCase):
             obj._mcp_add_server()
         mock_mb.warning.assert_called_once()
 
+    def test_add_server_invalid_scheme_warns(self):
+        from tabs.mcp_client_tab import MCPClientTabMixin
+        obj = MCPClientTabMixin()
+        self._mk(obj)
+        obj._mcp_name_input.setText("Test")
+        obj._mcp_url_input.setText("file:///etc/passwd")
+        with patch("tabs.mcp_client_tab.QMessageBox") as mock_mb:
+            obj._mcp_add_server()
+        mock_mb.warning.assert_called_once()
+        self.assertIn("http", mock_mb.warning.call_args[0][2].lower())
+
+    def test_refresh_unverified_server_shows_not_connected(self):
+        from tabs.mcp_client_tab import MCPClientTabMixin
+        obj = MCPClientTabMixin()
+        self._mk(obj)
+        mock_conn = MagicMock()
+        mock_conn.name = "UnverifiedServer"
+        mock_conn.url = "http://localhost:9005"
+        mock_conn.tools = []
+        mock_conn.server_info = None
+        mock_conn.enabled = True
+        mock_conn.error = None
+        mock_client = MagicMock()
+        mock_client.servers = {"u": mock_conn}
+        mock_client._synced_commands = {}
+        with patch.object(obj, "_get_mcp_client", return_value=mock_client):
+            obj._mcp_refresh()
+        self.assertEqual(obj._mcp_table.item(0, 3).text(), "Not Connected")
+
     def test_remove_selected_no_selection_shows_info(self):
         from tabs.mcp_client_tab import MCPClientTabMixin
         obj = MCPClientTabMixin()

@@ -76,6 +76,11 @@ class MiniBarChart(QFrame):
 class RLHFTrainerTabMixin:
     """Mixin that adds an RLHF Alignment Trainer tab with ratings viz and dataset curation."""
 
+    def _get_db_path(self) -> str:
+        """Resolve current active DB_PATH, respecting runtime overrides."""
+        import memory_vault
+        return getattr(memory_vault, "DB_PATH", DB_PATH)
+
     @property
     def context(self) -> "DashboardContext":
         """Return the shared DashboardContext, falling back to legacy attributes if ctx is unset."""
@@ -220,7 +225,7 @@ class RLHFTrainerTabMixin:
         rows = []
         type_counts = {}
         try:
-            conn = sqlite3.connect(DB_PATH, timeout=15.0)
+            conn = sqlite3.connect(self._get_db_path(), timeout=15.0)
             try:
                 conn.row_factory = sqlite3.Row
                 cursor = conn.execute(
@@ -243,7 +248,7 @@ class RLHFTrainerTabMixin:
         # ── Interaction list ──
         self.interaction_list.clear()
         try:
-            conn = sqlite3.connect(DB_PATH, timeout=15.0)
+            conn = sqlite3.connect(self._get_db_path(), timeout=15.0)
             try:
                 cursor = conn.execute(
                     "SELECT id, content FROM core_memories "
@@ -316,7 +321,7 @@ class RLHFTrainerTabMixin:
         ctype = self.correction_type.currentText()
         ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
         try:
-            conn = sqlite3.connect(DB_PATH, timeout=15.0)
+            conn = sqlite3.connect(self._get_db_path(), timeout=15.0)
             try:
                 conn.execute(
                     "INSERT INTO bias_ledger "
@@ -412,7 +417,7 @@ class RLHFTrainerTabMixin:
 
         imported = 0
         try:
-            conn = sqlite3.connect(DB_PATH, timeout=15.0)
+            conn = sqlite3.connect(self._get_db_path(), timeout=15.0)
             try:
                 with conn:
                     for entry in entries:

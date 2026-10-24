@@ -491,8 +491,22 @@ class HealthTabMixin:
                     "QProgressBar::chunk { background-color: #8B5CF6; }"
                 )
 
-            # VRAM (try NVIDIA first)
-            vram_used, vram_total = self._get_vram()
+            # VRAM: read cached without blocking GUI thread, refresh in background
+            _now = time.time()
+            if (_now - getattr(self, "_last_vram_poll", 0.0) > 2.0) and not getattr(self, "_vram_probing", False):
+                self._vram_probing = True
+                def _bg_vram():
+                    try:
+                        self._cached_vram = self._get_vram()
+                        self._last_vram_poll = time.time()
+                    except (subprocess.SubprocessError, OSError, ValueError, IndexError, RuntimeError, Exception) as _e:  # noqa: BLE001
+                        logger.debug(f"VRAM telemetry background poll failed: {_e}")
+                    finally:
+                        self._vram_probing = False
+                import threading
+                threading.Thread(target=_bg_vram, daemon=True, name="vram-telemetry").start()
+
+            vram_used, vram_total = getattr(self, "_cached_vram", (0.0, 0.0))
             if vram_total > 0:
                 vram_pct = int((vram_used / vram_total) * 100)
                 self.health_vram_bar.setValue(vram_pct)
@@ -648,6 +662,8 @@ class HealthTabMixin:
                 return gpu.memoryUsed, gpu.memoryTotal
         except ImportError:
             pass
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"GPUtil probe failed: {e}")
 
         return 0, 0
 

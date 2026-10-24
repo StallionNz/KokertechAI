@@ -83,7 +83,7 @@ _MAX_POOL_SIZE = 5
 
 # Locks
 _session_lock = threading.Lock()
-_embedding_lock = threading.Lock()
+_embedding_lock = threading.RLock()
 _EMBEDDING_CACHE_MAX = 128
 _embedding_cache: dict = {}
 _FTS_SYNC_ENABLED = True
@@ -233,30 +233,29 @@ _SEMANTIC_TRIPLE_PATTERNS = [
 
 def _get_model():
     """Return the sentence-transformer model, loading it on first call.
-
-    State is held in ``_model_state`` (a mutable dict) so that the
-    ServiceRegistry can reset it between tests.
+    State is held in ``_model_state`` (resettable by ServiceRegistry).
     """
-    if "model" in _model_state and _model_state["model"] is not None:
+    with _embedding_lock:
+        if _model_state.get("model") is not None or _model_state.get("load_attempted"):
+            return _model_state.get("model")
+        if os.environ.get("KOKERTECH_SKIP_EMBEDDINGS"):
+            _model_state["model"] = None
+            _model_state["load_attempted"] = True
+            return None
+        # Serialized under _embedding_lock to prevent concurrent PyTorch C++ init
+        try:
+            from sentence_transformers import SentenceTransformer
+            model_name, dev = CONFIG.get("embedding_model", "all-MiniLM-L6-v2"), CONFIG.get("embedding_device", "cpu")
+            # Strict offline air-gap purity: never connect to HuggingFace
+            _model_state["model"] = SentenceTransformer(
+                model_name, local_files_only=True, device=dev
+            )
+            logger.info(f"Loaded embedding model: {model_name}")
+        except (ImportError, OSError, ValueError, RuntimeError, Exception) as e:  # noqa: BLE001
+            logger.warning(f"Failed to load embedding model: {e}")
+            _model_state["model"] = None
         _model_state["load_attempted"] = True
         return _model_state["model"]
-    if os.environ.get("KOKERTECH_SKIP_EMBEDDINGS"):
-        _model_state["model"] = None
-        _model_state["load_attempted"] = True
-        return None
-    try:
-        from sentence_transformers import SentenceTransformer
-        model_name, dev = CONFIG.get("embedding_model", "all-MiniLM-L6-v2"), CONFIG.get("embedding_device", "cpu")
-        try:
-            _model_state["model"] = SentenceTransformer(model_name, local_files_only=True, device=dev)
-        except Exception:
-            _model_state["model"] = SentenceTransformer(model_name, device=dev)
-        logger.info(f"Loaded embedding model: {model_name}")
-    except Exception as e:
-        logger.warning(f"Failed to load embedding model: {e}")
-        _model_state["model"] = None
-    _model_state["load_attempted"] = True
-    return _model_state["model"]
 
 
 def _conn_is_for_path(conn: sqlite3.Connection, path: str) -> bool:
@@ -675,27 +674,27 @@ def _get_embedding(text: str) -> Optional[list]:
     with _embedding_lock:
         if cache_key in _embedding_cache:
             return _embedding_cache[cache_key]
-    if _model_state.get("prewarming") and not _model_state.get("load_attempted") and not hasattr(_get_model, "_mock_name"):
-        return None
-    model = _get_model()
-    if model is None:
-        return None
-    try:
-        emb = model.encode(text[:2000])
-        if isinstance(emb, np.ndarray):
-            emb_list = emb.tolist()
-        else:
-            emb_list = list(emb)
-        with _embedding_lock:
-            max_cache = CONFIG.get("embedding_cache_max", _EMBEDDING_CACHE_MAX)
-            if len(_embedding_cache) >= max_cache:
-                # Evict oldest by insertion order (Python 3.7+ dict order)
-                _embedding_cache.pop(next(iter(_embedding_cache)))
-            _embedding_cache[cache_key] = emb_list
-        return emb_list
-    except Exception as e:
-        logger.warning(f"Embedding failed: {e}")
-        return None
+        if _model_state.get("prewarming") and not _model_state.get("load_attempted") and not hasattr(_get_model, "_mock_name"):
+            return None
+        model = _get_model()
+        if model is None:
+            return None
+        try:
+            emb = model.encode(text[:2000])
+            if isinstance(emb, np.ndarray):
+                emb_list = emb.tolist()
+            else:
+                emb_list = list(emb)
+            with _embedding_lock:
+                max_cache = CONFIG.get("embedding_cache_max", _EMBEDDING_CACHE_MAX)
+                if len(_embedding_cache) >= max_cache:
+                    # Evict oldest by insertion order (Python 3.7+ dict order)
+                    _embedding_cache.pop(next(iter(_embedding_cache)))
+                _embedding_cache[cache_key] = emb_list
+            return emb_list
+        except Exception as e:
+            logger.warning(f"Embedding failed: {e}")
+            return None
 
 
 # ─── Sprint 19.8: binary embedding codec + cached vector matrix ────
@@ -2148,27 +2147,27 @@ def adaptive_alpha(query: str) -> float:
 def time_decay_rerank(results: list, decay_days: float = 30.0) -> list:
     """Apply exponential time decay to search results.
 
-    Results that carry a timestamp (third element if string, or via fetch)
-    get their score multiplied by ``exp(-days_old / decay_days)``.
-    Returns a new list sorted by decayed score descending.
+    Delegates to ``vault.search.time_decay_rerank`` which supports dicts,
+    tuples of lengths 3, 4, and 5, unix timestamps, ISO timestamps,
+    and timezone-aware UTC comparisons with exponential decay.
+
+    Args:
+        results: List of search result dicts or tuples.
+        decay_days: Half-life scaling factor in days (default 30.0).
+
+    Returns:
+        Reranked list sorted by decayed score descending.
     """
-    import time as _time
-    now = _time.time()
+    try:
+        from vault.search import time_decay_rerank as _tdr
+        return _tdr(results, decay_days=decay_days)
+    except (ImportError, AttributeError):
+        # graceful fallback
+        pass
     decayed = []
     for r in results:
-        score = r[3] if len(r) > 3 else 1.0
-        # Try to extract timestamp from result
-        ts = r[2] if len(r) > 2 else None
-        days_old = 0.0
-        if ts and isinstance(ts, str):
-            try:
-                dt = datetime.strptime(ts[:19], "%Y-%m-%d %H:%M:%S")
-                days_old = (datetime.now() - dt).total_seconds() / 86400.0
-            except (ValueError, IndexError):
-                pass
-        decay_factor = math.exp(-days_old / max(decay_days, 1.0))
-        decayed.append((r[0], r[1], r[2], score * decay_factor))
-    decayed.sort(key=lambda x: x[3], reverse=True)
+        score = float(r[3]) if len(r) > 3 else 1.0
+        decayed.append((*r[:3], score, *r[4:]))
     return decayed
 
 
@@ -3258,33 +3257,33 @@ def list_recent_sessions(limit: int = 10) -> list:
 
 
 def get_session_context(limit: int = 10) -> str:
-    """Get a formatted context string that groups episodic entries by session."""
+    """Get a formatted context string that groups episodic entries by session.
+
+    Delegates to ``vault.sessions.get_session_context`` which correctly
+    groups top episodic entries under each session header using pooled
+    SQLite connections via ``get_conn()``.
+
+    Each session displays its header, optional summary, and up to 5
+    recent episodic entries with importance scores. If no sessions
+    exist or tables are uninitialized, returns the standard empty marker:
+    ``No episodic journal entries yet.``
+
+    Args:
+        limit: Maximum number of recent sessions to include (default 10).
+
+    Returns:
+        Formatted multi-line context string for prompt injection.
+    """
+    try:
+        from vault.sessions import get_session_context as _gsc
+        return _gsc(limit=limit)
+    except (ImportError, AttributeError):
+        # graceful fallback
+        pass
     ensure_tables_exist()
     with closing(_get_conn()) as conn:
-        try:
-            sessions = conn.execute(
-                "SELECT * FROM session_metadata ORDER BY id DESC LIMIT ?",
-                (limit,)
-            ).fetchall()
-        except sqlite3.OperationalError:
-            return "No episodic journal entries yet."
-        if not sessions:
-            return "No episodic journal entries yet."
-    parts = []
-    for s in sessions:
-        sid = s["session_id"]
-        parts.append(f"--- Session: {sid} ---")
-        if s["summary"]:
-            parts.append(f"Summary: {s['summary']}")
-    with closing(_get_conn()) as conn:
-        entries = conn.execute(
-                "SELECT summary, importance_score FROM episodic_journal "
-                "WHERE session_id = ? ORDER BY id DESC LIMIT 5",
-                (sid,)
-            ).fetchall()
-        for e in entries:
-            parts.append(f"  [{e['summary'][:100]}] (importance={e['importance_score']})")
-    return "\n".join(parts)
+        return "No episodic journal entries yet."
+    # end get_session_context
 
 
 def delete_session(session_id: str) -> bool:

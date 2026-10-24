@@ -346,7 +346,6 @@ class ProgressTabMixin:
         """Called when controller reports a pipeline step (thread-safe)."""
         self._pipeline_signal.emit(step, total, message)
         self._progress_log_signal.emit("Pipeline", chr(0x1F9E0), message)
-        self._reset_idle_timer()
 
     def on_rag_progress(self, progress_data):
         """Called from RAG engine progress_callback (thread-safe).
@@ -370,14 +369,12 @@ class ProgressTabMixin:
             msg = progress_data.get("message", "")
             if msg:
                 self._progress_log_signal.emit("RAG", chr(0x1F52C), msg)
-        self._reset_idle_timer()
 
     def on_workflow_progress(self, done, total, step_name):
         """Called from workflow_engine progress_callback (thread-safe)."""
         self._workflow_signal.emit(done, total, step_name)
         self._progress_log_signal.emit("Workflow", chr(0x2699),
                                f"Step {done}/{total}: {step_name}")
-        self._reset_idle_timer()
 
     def on_subagent_progress(self, persona, status, message):
         """Called from SubAgent execute_async callbacks (thread-safe)."""
@@ -385,12 +382,10 @@ class ProgressTabMixin:
         emoji = {"running": chr(0x1F504), "complete": chr(0x2705),
                  "failed": chr(0x274C), "queued": chr(0x23F3)}.get(status, chr(0x2022))
         self._progress_log_signal.emit(f"Agent:{persona}", emoji, message)
-        self._reset_idle_timer()
 
     def on_generic_progress(self, emoji, message):
         """Generic progress entry for systems not covered above (thread-safe)."""
         self._progress_log_signal.emit("System", emoji, message)
-        self._reset_idle_timer()
 
 
     # -- Signal Handlers (Main Thread) -------------------------------------------
@@ -627,6 +622,7 @@ class ProgressTabMixin:
         self._activity_browser.insertHtml(html)
         sb = self._activity_browser.verticalScrollBar()
         sb.setValue(sb.maximum())
+        self._reset_idle_timer()
 
     def _set_nonidle(self, label, color):
         self._overall_status.set_active(True, color)
@@ -657,6 +653,11 @@ class ProgressTabMixin:
         self._tc_list.setText("")
 
     def _reset_idle_timer(self):
+        import threading
+        if threading.current_thread() != threading.main_thread():
+            from utils.qt_dispatch import run_on_main_thread
+            run_on_main_thread(self._reset_idle_timer)
+            return
         if hasattr(self, '_idle_timer') and self._idle_timer:
             self._idle_timer.start(30000)
 
@@ -879,7 +880,7 @@ def _build_agent_card(persona, status, message, color):
     icon = QLabel(im.get(status, chr(0x2022)))
     icon.setStyleSheet("font-size: 11pt;")
     layout.addWidget(icon)
-    txt = QLabel("<b>" + persona + "</b>: " + message[:120])
+    txt = QLabel(f"<b>{_html_escape(persona)}</b>: {_html_escape(message[:120])}")
     txt.setStyleSheet("font-size: 9pt; color: " + color + ";")
     txt.setTextFormat(Qt.TextFormat.RichText)
     layout.addWidget(txt, 1)

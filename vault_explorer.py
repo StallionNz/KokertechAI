@@ -104,7 +104,7 @@ class VaultExplorer:
             conn = sqlite3.connect(db_path, timeout=15.0)
             try:
                 cursor = conn.cursor()
-                cursor.execute("SELECT id, type, content FROM core_memories")
+                cursor.execute("SELECT id, node_type, content FROM core_memories")
                 nodes = cursor.fetchall()
                 cursor.execute("SELECT source_id, target_id FROM memory_links")
                 edges = cursor.fetchall()

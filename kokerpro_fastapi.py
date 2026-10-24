@@ -12,6 +12,7 @@ Usage:
 
 from __future__ import annotations
 
+import html
 import json
 import sqlite3
 import time
@@ -761,29 +762,35 @@ def create_app() -> FastAPI:
         req = ChatRequest(text=user_text)
         resp = chat_endpoint(req)
 
+        user_escaped = html.escape(str(user_text), quote=True)
+        thinking_escaped = html.escape(str(resp.thinking), quote=True) if resp.thinking else ""
+        reply_escaped = html.escape(str(resp.reply), quote=True) if resp.reply else ""
+        model_escaped = html.escape(str(resp.model or 'KokertechAI'), quote=True)
+        sys_escaped = html.escape(str(resp.sys), quote=True) if resp.sys else ""
+
         # Build thinking HTML if present
         thinking_block = ""
-        if resp.thinking:
+        if thinking_escaped:
             thinking_block = f"""
             <details class="mb-3 bg-zinc-900/80 rounded-lg border border-purple-500/20 text-xs text-zinc-400 p-2.5">
                 <summary class="cursor-pointer font-semibold text-purple-400 hover:text-purple-300">
                     🧠 Cognitive Trace ({resp.duration_ms}ms)
                 </summary>
                 <div class="mt-2 whitespace-pre-wrap font-mono leading-relaxed pl-2 border-l-2 border-purple-500/40">
-                    {resp.thinking}
+                    {thinking_escaped}
                 </div>
             </details>
             """
 
         sys_badge = ""
-        if resp.sys:
-            sys_badge = f"""<span class="inline-block mt-2 px-2 py-0.5 rounded text-[11px] bg-emerald-950 text-emerald-300 border border-emerald-800">⚡ Action: {resp.sys}</span>"""
+        if sys_escaped:
+            sys_badge = f"""<span class="inline-block mt-2 px-2 py-0.5 rounded text-[11px] bg-emerald-950 text-emerald-300 border border-emerald-800">⚡ Action: {sys_escaped}</span>"""
 
         return f"""
         <!-- User Bubble -->
         <div class="flex justify-end mb-4 animate-fade-in">
             <div class="max-w-[80%] bg-blue-600/90 text-white px-4 py-3 rounded-2xl rounded-tr-sm shadow-md border border-blue-400/30">
-                <p class="whitespace-pre-wrap leading-relaxed">{user_text}</p>
+                <p class="whitespace-pre-wrap leading-relaxed">{user_escaped}</p>
             </div>
         </div>
 
@@ -792,12 +799,12 @@ def create_app() -> FastAPI:
             <div class="max-w-[85%] bg-zinc-800/90 text-zinc-100 px-5 py-4 rounded-2xl rounded-tl-sm shadow-lg border border-zinc-700/50">
                 <div class="flex items-center gap-2 mb-2 text-xs text-zinc-400 font-mono">
                     <span class="h-2 w-2 rounded-full bg-emerald-400"></span>
-                    <span>{resp.model or 'KokertechAI'}</span>
+                    <span>{model_escaped}</span>
                     <span>•</span>
                     <span>{resp.duration_ms}ms</span>
                 </div>
                 {thinking_block}
-                <div class="whitespace-pre-wrap leading-relaxed text-[15px]">{resp.reply}</div>
+                <div class="whitespace-pre-wrap leading-relaxed text-[15px]">{reply_escaped}</div>
                 {sys_badge}
             </div>
         </div>

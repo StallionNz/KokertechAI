@@ -186,9 +186,12 @@ class MCPClientTabMixin:
             elif conn.error:
                 si = QTableWidgetItem("Error")
                 si.setForeground(Qt.GlobalColor.red)
-            else:
+            elif getattr(conn, "server_info", None) is not None or getattr(conn, "tools", None):
                 si = QTableWidgetItem("Connected")
                 si.setForeground(Qt.GlobalColor.green)
+            else:
+                si = QTableWidgetItem("Not Connected")
+                si.setForeground(Qt.GlobalColor.yellow)
             self._mcp_table.setItem(i, 3, si)
             self._mcp_table.setItem(i, 4, QTableWidgetItem("Yes" if conn.enabled else "No"))
             self._mcp_table.item(i, 0).setData(Qt.ItemDataRole.UserRole, name)
@@ -253,6 +256,12 @@ class MCPClientTabMixin:
         if not url:
             QMessageBox.warning(self._mcp_table, "Missing URL",
                                 "Enter a server URL.")
+            return
+        import urllib.parse
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme.lower() not in ("http", "https"):
+            QMessageBox.warning(self._mcp_table, "Invalid URL",
+                                "MCP server URL must use http:// or https://")
             return
         client = self._get_mcp_client()
         if not client:

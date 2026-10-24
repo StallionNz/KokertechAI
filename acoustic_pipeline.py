@@ -588,6 +588,9 @@ class VoiceLoopWorker(QThread):
 
         pa = pyaudio.PyAudio()
         stream = None
+        stream_lock = threading.Lock()
+        barge_in_thread = None
+        barge_in_stop_event = threading.Event()
 
         try:
             self.status_signal.emit("🎙️ Listening... (Speak now)")
@@ -610,10 +613,13 @@ class VoiceLoopWorker(QThread):
                 if now - start_time > self.max_duration:
                     break
 
-                try:
-                    chunk = stream.read(DEFAULT_CHUNK_SIZE, exception_on_overflow=False)
-                except OSError:
-                    break
+                with stream_lock:
+                    if stream is None:
+                        break
+                    try:
+                        chunk = stream.read(DEFAULT_CHUNK_SIZE, exception_on_overflow=False)
+                    except (OSError, RuntimeError):
+                        break
 
                 frames.append(chunk)
                 rms = compute_audio_rms(chunk)
@@ -668,18 +674,18 @@ class VoiceLoopWorker(QThread):
                 duck_volume=duck_vol,
             )
 
-            barge_in_stop_event = threading.Event()
             barge_in_detected = False
 
             def _monitor_barge_in():
                 nonlocal barge_in_detected
                 while not self.cancel_event.is_set() and not barge_in_stop_event.is_set():
-                    if stream is None:
-                        break
-                    try:
-                        chunk = stream.read(DEFAULT_CHUNK_SIZE, exception_on_overflow=False)
-                    except (OSError, RuntimeError):
-                        break
+                    with stream_lock:
+                        if stream is None:
+                            break
+                        try:
+                            chunk = stream.read(DEFAULT_CHUNK_SIZE, exception_on_overflow=False)
+                        except (OSError, RuntimeError):
+                            break
 
                     is_playing = self.pipeline.is_playing()
                     was_ducked = barge_in_controller.is_ducked
@@ -756,12 +762,17 @@ class VoiceLoopWorker(QThread):
         except (RuntimeError, ValueError, OSError) as exc:
             self.error_signal.emit(f"Voice loop error: {exc}")
         finally:
-            if stream is not None:
-                try:
-                    stream.stop_stream()
-                    stream.close()
-                except (RuntimeError, OSError):
-                    pass
+            barge_in_stop_event.set()
+            if barge_in_thread and barge_in_thread.is_alive():
+                barge_in_thread.join(timeout=2.0)
+            with stream_lock:
+                if stream is not None:
+                    try:
+                        stream.stop_stream()
+                        stream.close()
+                    except (RuntimeError, OSError):
+                        pass
+                    stream = None
             try:
                 pa.terminate()
             except (RuntimeError, OSError):

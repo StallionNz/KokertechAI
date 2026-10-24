@@ -254,6 +254,42 @@ class TestPluginStoreTabMixin(unittest.TestCase):
         mock_pr.clear_execution_errors.assert_called_once_with("search_web")
         obj.log_to_audit.assert_called()
 
+    def test_select_by_command(self):
+        from tabs.plugin_store_tab import PluginStoreTabMixin
+        obj = PluginStoreTabMixin()
+        with patch.object(obj, "_ps_refresh_table"):
+            obj._tab = obj.create_plugin_store_tab()
+        mock_pr = MagicMock()
+        mock_pr.plugins = {"search_web": {}}
+        mock_pr.metadata = {"search_web": {"name": "Search Web", "description": "Search", "version": "1.0", "tags": []}}
+        mock_pr.get_execution_errors.return_value = {}
+        mock_pr.get_plugin_health_scores.return_value = {}
+        mock_pr.is_enabled.return_value = True
+        with patch.object(obj, "_ps_get_registry", return_value=mock_pr):
+            obj._ps_refresh_table()
+            obj._ps_select_by_command("search_web")
+        self.assertEqual(obj._ps_table.currentRow(), 0)
+        self.assertIn("Search Web", obj._ps_detail_text.toPlainText())
+
+    def test_toggle_selected_preserves_selection(self):
+        from tabs.plugin_store_tab import PluginStoreTabMixin
+        obj = PluginStoreTabMixin()
+        obj.log_to_audit = MagicMock()
+        with patch.object(obj, "_ps_refresh_table"):
+            obj._tab = obj.create_plugin_store_tab()
+        mock_pr = MagicMock()
+        mock_pr.plugins = {"search_web": {}}
+        mock_pr.metadata = {"search_web": {"name": "Search Web", "description": "Search", "version": "1.0", "tags": []}}
+        mock_pr.get_execution_errors.return_value = {}
+        mock_pr.get_plugin_health_scores.return_value = {}
+        mock_pr.is_enabled.return_value = True
+        mock_pr.toggle.return_value = False
+        with patch.object(obj, "_ps_get_registry", return_value=mock_pr):
+            obj._ps_refresh_table()
+            obj._ps_table.setCurrentCell(0, 0)
+            obj._ps_toggle_selected()
+        self.assertEqual(obj._ps_table.currentRow(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

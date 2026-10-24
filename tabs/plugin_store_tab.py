@@ -392,6 +392,17 @@ class PluginStoreTabMixin:
 
         self._ps_detail_text.setPlainText("\n".join(lines))
 
+    def _ps_select_by_command(self, command: str) -> None:
+        """Find the row with the given plugin command, select it, and update details."""
+        for r in range(self._ps_table.rowCount()):
+            item = self._ps_table.item(r, 0)
+            if item:
+                data = item.data(Qt.ItemDataRole.UserRole)
+                if data and data.get("command") == command:
+                    self._ps_table.setCurrentCell(r, 0)
+                    self._ps_on_selection_changed(r, 0)
+                    return
+
     # ── Actions ────────────────────────────────────────────────────
 
     def _ps_toggle_selected(self):
@@ -415,6 +426,7 @@ class PluginStoreTabMixin:
         cmd = data["command"]
         new_state = pr.toggle(cmd)
         self._ps_refresh_table()
+        self._ps_select_by_command(cmd)
 
         # Also refresh the Plugins tab if it exists
         if hasattr(self, '_refresh_plugin_list'):
@@ -461,9 +473,11 @@ class PluginStoreTabMixin:
 
         pr = self._ps_get_registry()
         if pr:
-            pr.clear_execution_errors(data["command"])
+            cmd = data["command"]
+            pr.clear_execution_errors(cmd)
             self._ps_refresh_table()
-            self.context.log(f"🧹 Errors cleared for: {data['command']}")
+            self._ps_select_by_command(cmd)
+            self.context.log(f"🧹 Errors cleared for: {cmd}")
 
     def _ps_clear_all_errors(self):
         """Clear execution errors for all plugins."""

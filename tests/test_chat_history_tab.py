@@ -245,6 +245,7 @@ class TestDecoupledContextComposition(unittest.TestCase):
         self.assertEqual(restored, ["restored prompt"])
 
     def test_clear_session_via_context_bridge(self):
+        from PyQt6.QtWidgets import QMessageBox
         from tabs.context import DashboardContext
         mock_ctrl = MagicMock()
         mock_ctrl.wipe_memory.return_value = "cleared"
@@ -255,7 +256,8 @@ class TestDecoupledContextComposition(unittest.TestCase):
         )
         self.mixin._refresh_chat_history = MagicMock()
 
-        self.mixin._clear_current_session()
+        with patch("PyQt6.QtWidgets.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+            self.mixin._clear_current_session()
         mock_ctrl.wipe_memory.assert_called_once()
         self.mixin._refresh_chat_history.assert_called_once()
         self.assertTrue(any("Current session chat cleared" in m for m in logged))

@@ -171,3 +171,13 @@ class TestHtmlSanitizerQuotePreservation(unittest.TestCase):
         self.assertIn('class="btn btn-primary"', res)
         self.assertIn('id="main-btn"', res)
         self.assertIn('style="color: red;"', res)
+
+    def test_void_elements_restricted_to_allow_tags(self):
+        raw = '<b>Hello</b><br><img src="http://evil.com/x.png"><meta http-equiv="refresh">'
+        res = sanitize_html(raw, allow_tags=["b"])
+        self.assertIn("<b>Hello</b>", res)
+        self.assertNotIn("<br>", res)
+        self.assertNotIn("<img", res)
+        self.assertNotIn("<meta", res)
+        self.assertIn("&lt;br&gt;", res)
+        self.assertIn("&lt;img", res)

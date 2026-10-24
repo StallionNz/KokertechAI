@@ -154,6 +154,15 @@ class TestProcessBatch(unittest.TestCase):
             self.assertEqual(result.results[0].status, "error")
             self.assertIn("vault down", result.results[0].error)
 
+    def test_cancellation_with_stop_event(self):
+        import threading
+        from doc_pipeline import process_batch
+        stop_event = threading.Event()
+        stop_event.set()
+        result = process_batch(self.files, stop_event=stop_event)
+        self.assertEqual(result.completed, 0)
+        self.assertEqual(len(result.results), 0)
+
 class TestProcessBatchAsync(unittest.TestCase):
 
     def test_returns_thread(self):
@@ -169,6 +178,18 @@ class TestProcessBatchAsync(unittest.TestCase):
         t = process_batch_async([], done_callback=done)
         t.join(timeout=5)
         done.assert_called_once()
+
+    def test_async_cancellation_with_stop_event(self):
+        import threading
+        from doc_pipeline import process_batch_async
+        stop_event = threading.Event()
+        stop_event.set()
+        done = MagicMock()
+        t = process_batch_async(["file1.txt", "file2.txt"], done_callback=done, stop_event=stop_event)
+        t.join(timeout=5)
+        done.assert_called_once()
+        res = done.call_args[0][0]
+        self.assertEqual(res.completed, 0)
 
 class TestPipelineProgress(unittest.TestCase):
 

@@ -14,11 +14,16 @@ import os
 import sys
 import threading
 
-from config import CONFIG, IDENTITY_CONFIG, save_settings, save_identity
+import config
+from config import (
+    CONFIG,
+    IDENTITY_CONFIG,
+    WORKSPACE_DIR,
+    SETTINGS_PATH,
+    save_settings,
+    save_identity,
+)
 from logging_config import get_logger
-
-WORKSPACE_DIR = os.path.dirname(os.path.abspath(__file__))
-SETTINGS_PATH = os.path.join(WORKSPACE_DIR, "app_settings.json")
 
 logger = get_logger(name="MemoryVault")
 
@@ -79,14 +84,19 @@ def mark_onboarding_complete():
     """Write the ``onboarding_complete: True`` flag to SETTINGS_PATH."""
     try:
         existing = {}
-        if os.path.exists(SETTINGS_PATH):
+        target_path = SETTINGS_PATH
+        if os.path.exists(target_path):
             try:
-                with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
-                    existing = json.load(f)
+                with open(target_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, dict):
+                        existing = data
             except (json.JSONDecodeError, ValueError):
                 existing = {}
+        if not isinstance(existing, dict):
+            existing = {}
         existing["onboarding_complete"] = True
-        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+        with open(target_path, "w", encoding="utf-8") as f:
             json.dump(existing, f, indent=2)
     except (OSError, PermissionError) as e:
         # Breadcrumb (silent-catch audit): a failed flag write re-triggers
@@ -255,6 +265,13 @@ class ModelSelectPage(QWizardPage):
         self.model_combo.setEditable(True)
         self.model_combo.setPlaceholderText("Select or type a model…")
         layout.addWidget(self.model_combo)
+        try:
+            self.btn_browse = QPushButton("Browse…", parent=self)
+            if hasattr(self.btn_browse, "clicked") and hasattr(self.btn_browse.clicked, "connect"):
+                self.btn_browse.clicked.connect(self._browse_model_file)
+            layout.addWidget(self.btn_browse)
+        except (TypeError, RuntimeError, AttributeError):
+            self.btn_browse = None
         self.scan_status = QLabel("", parent=self)
         self.scan_status.setWordWrap(True)
         layout.addWidget(self.scan_status)
@@ -278,6 +295,31 @@ class ModelSelectPage(QWizardPage):
         if self._scan_thread is not None and self._scan_thread.is_alive():
             self._scan_thread = None
 
+    def _browse_model_file(self):
+        """Open a file dialog to pick a .gguf model file."""
+        try:
+            from PyQt6.QtWidgets import QFileDialog
+            start_dir = CONFIG.get("models_dir", os.path.join(WORKSPACE_DIR, "models"))
+            if not os.path.isdir(start_dir):
+                start_dir = WORKSPACE_DIR
+            file_path, _ = QFileDialog.getOpenFileName(
+                self,
+                "Select GGUF Model",
+                start_dir,
+                "GGUF Models (*.gguf);;All Files (*.*)",
+            )
+            if file_path:
+                name = os.path.basename(file_path)
+                idx = self.model_combo.findData(file_path)
+                if idx >= 0:
+                    self.model_combo.setCurrentIndex(idx)
+                else:
+                    self.model_combo.addItem(name, file_path)
+                    self.model_combo.setCurrentIndex(self.model_combo.count() - 1)
+                self.scan_status.setText(f"Selected: {name}")
+        except (ImportError, RuntimeError, OSError, TypeError, ValueError) as e:
+            logger.debug(f"Browse model dialog failed: {e}")
+
     def _scan_models_bg(self):
         """Scan CONFIG['models_dir'] for .gguf files (worker thread).
 
@@ -294,7 +336,44 @@ class ModelSelectPage(QWizardPage):
         try:
             from ai_base import LocalLLMProvider, is_projector_model
             models = LocalLLMProvider.scan_models(models_dir)
-            # mmproj projector adapters are vision ADAPTERS, not chat models            # — loading one as the main model fails. Hide them from the            # wizard's main-model picker (they stay available in the            # Settings vision-model picker).
+            if not models:
+                # Candidate directory fallback scan
+                candidates = []
+                ws_models = os.path.join(WORKSPACE_DIR, "models")
+                if ws_models != models_dir and os.path.isdir(ws_models):
+                    candidates.append(ws_models)
+                parent_models = os.path.join(os.path.dirname(WORKSPACE_DIR), "models")
+                if parent_models not in candidates and os.path.isdir(parent_models):
+                    candidates.append(parent_models)
+                grandparent_models = os.path.join(
+                    os.path.dirname(os.path.dirname(WORKSPACE_DIR)), "models"
+                )
+                if grandparent_models not in candidates and os.path.isdir(grandparent_models):
+                    candidates.append(grandparent_models)
+                hardcoded = r"C:\KokertechAI\models"
+                if hardcoded not in candidates and os.path.isdir(hardcoded):
+                    candidates.append(hardcoded)
+                if getattr(sys, "frozen", False):
+                    exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+                    for d in (
+                        os.path.join(exe_dir, "models"),
+                        os.path.join(os.path.dirname(exe_dir), "models"),
+                        os.path.join(os.path.dirname(os.path.dirname(exe_dir)), "models"),
+                    ):
+                        if d not in candidates and os.path.isdir(d):
+                            candidates.append(d)
+
+                for cand in candidates:
+                    found = LocalLLMProvider.scan_models(cand)
+                    if found:
+                        models = found
+                        CONFIG["models_dir"] = cand
+                        break
+
+            # mmproj projector adapters are vision ADAPTERS, not chat models
+            # — loading one as the main model fails. Hide them from the
+            # wizard's main-model picker (they stay available in the
+            # Settings vision-model picker).
             models = [m for m in models if not is_projector_model(m.get("name", ""))]
         except Exception as e:  # noqa: BLE001 — scan must never break onboarding
             err_msg = str(e)

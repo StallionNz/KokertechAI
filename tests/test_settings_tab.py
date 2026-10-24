@@ -701,10 +701,10 @@ class TestRefreshProviderStatus(unittest.TestCase):
         with patch("os.path.isfile", return_value=True):
             with patch("os.path.getsize", return_value=2 * 1024**3):  # 2GB
                 with patch("threading.Thread", side_effect=_sync_thread):
-                    with patch("PyQt6.QtCore.QTimer.singleShot") as mock_timer:
+                    with patch("utils.qt_dispatch.run_on_main_thread") as mock_dispatch:
                         self.obj._refresh_provider_status()
 
-        mock_timer.assert_called_once()
+        mock_dispatch.assert_called_once()
 class TestDiscoveryUrlField(unittest.TestCase):
     """Tests for KOKERTECH_DISCOVERY_URL Settings field (added June 2026).
 
@@ -1499,6 +1499,12 @@ class TestOnModelChanged(unittest.TestCase):
         ctrl = _make_hotswap_controller(model_path="/models/new_model.gguf")
         self.obj.controller = ctrl
         self.obj._on_model_changed("new_model.gguf")
+        ctrl.hot_swap_model.assert_not_called()
+
+    def test_same_model_full_path_skips_swap(self):
+        ctrl = _make_hotswap_controller(model_path="C:\\models\\new_model.gguf")
+        self.obj.controller = ctrl
+        self.obj._on_model_changed("C:/models/new_model.gguf")
         ctrl.hot_swap_model.assert_not_called()
 
     def test_shows_loading_feedback(self):

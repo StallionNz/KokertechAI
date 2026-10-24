@@ -222,7 +222,7 @@ class RagTabMixin:
             # Extract query from summary (format: "[RAG] Q: ...\nA: ...")
             query_text = summary
             if summary.startswith("[RAG] Q:"):
-                q_part = summary.split("\\n")[0] if "\\n" in summary else summary
+                q_part = summary.split("\n")[0] if "\n" in summary else (summary.split("\\n")[0] if "\\n" in summary else summary)
                 query_text = q_part.replace("[RAG] Q: ", "", 1)[:120]
 
             # Build display labels
@@ -315,8 +315,8 @@ class RagTabMixin:
 
         # Parse the summary to extract answer (format: "[RAG] Q: ...\nA: ...")
         answer = ""
-        if "\\nA:" in full_summary:
-            parts = full_summary.split("\\nA:", 1)
+        if "\nA:" in full_summary or "\\nA:" in full_summary:
+            parts = full_summary.split("\nA:", 1) if "\nA:" in full_summary else full_summary.split("\\nA:", 1)
             answer = parts[1].strip() if len(parts) > 1 else ""
         elif "A: " in full_summary:
             a_idx = full_summary.index("A: ")
@@ -327,8 +327,8 @@ class RagTabMixin:
             # Estimate distribution (equal distribution when metadata lacks source breakdown)
             est_per_source = max(1, int(context_count / 3))
             source_breakdown = (
-                f"  Core Memory:  ~{est_per_source} chunk(s)\\n"
-                f"  Episodic:     ~{est_per_source} chunk(s)\\n"
+                f"  Core Memory:  ~{est_per_source} chunk(s)\n"
+                f"  Episodic:     ~{est_per_source} chunk(s)\n"
                 f"  Web:          ~{max(0, context_count - 2 * est_per_source)} chunk(s)"
             )
         else:
@@ -336,20 +336,21 @@ class RagTabMixin:
 
         sub_q_text = ""
         if sub_questions:
-            sub_q_text = "\\n".join(f"  {i+1}. {sq}" for i, sq in enumerate(sub_questions))
+            sub_q_text = "\n".join(f"  {i+1}. {sq}" for i, sq in enumerate(sub_questions))
 
+        source_clean = source_breakdown.replace(r"\n", "\n")
         preview = (
-            f"[RESEARCH QUERY] @ {ts}\\n"
-            f"{'=' * 50}\\n"
-            f"Query: {query}\\n\\n"
-            f"Synthesis:\\n{answer[:500]}{'...' if len(answer) > 500 else ''}\\n\\n"
-            f"---\\n"
-            f"Retrieval Hops: {hops}\\n"
-            f"Total Sources: {context_count}\\n\\n"
-            f"Source Breakdown:\\n{source_breakdown}\\n"
+            f"[RESEARCH QUERY] @ {ts}\n"
+            f"{'=' * 50}\n"
+            f"Query: {query}\n\n"
+            f"Synthesis:\n{answer[:500]}{'...' if len(answer) > 500 else ''}\n\n"
+            f"---\n"
+            f"Retrieval Hops: {hops}\n"
+            f"Total Sources: {context_count}\n\n"
+            f"Source Breakdown:\n{source_clean}\n"
         )
         if sub_q_text:
-            preview += f"\\nSub-Questions:\\n{sub_q_text}\\n"
+            preview += f"\nSub-Questions:\n{sub_q_text}\n"
 
         self.rag_preview.setPlainText(preview)
 

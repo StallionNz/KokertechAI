@@ -19,6 +19,7 @@ import json
 import threading
 from typing import Optional, List, Dict, Tuple, Any
 
+import urllib.parse
 import requests
 
 from logging_config import get_logger
@@ -36,6 +37,11 @@ class MCPServerConnection:
 
     def __init__(self, name: str, url: str, enabled: bool = True,
                  timeout: int = DEFAULT_TIMEOUT):
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme.lower() not in ("http", "https"):
+            raise ValueError(
+                f"Invalid MCP server URL scheme: '{parsed.scheme}'. Only 'http' and 'https' are allowed."
+            )
         self.name = name
         self.url = url.rstrip("/")
         self.enabled = enabled
@@ -57,6 +63,12 @@ class MCPServerConnection:
         }
         if params is not None:
             payload["params"] = params
+
+        parsed = urllib.parse.urlparse(self.url)
+        if parsed.scheme.lower() not in ("http", "https"):
+            raise ValueError(
+                f"Invalid MCP server URL scheme: '{parsed.scheme}'. Only 'http' and 'https' are allowed."
+            )
 
         try:
             resp = requests.post(

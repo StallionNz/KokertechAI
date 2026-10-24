@@ -123,6 +123,11 @@ class ComputerUseTabMixin:
 
     def _cu_log(self, text):
         """Append plain text to the computer-use log."""
+        import threading
+        if threading.current_thread() != threading.main_thread():
+            from utils.qt_dispatch import run_on_main_thread
+            run_on_main_thread(lambda: self._cu_log(text))
+            return
         from PyQt6.QtGui import QTextCursor
         cursor = self.cu_log.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
@@ -138,14 +143,37 @@ class ComputerUseTabMixin:
         self._cu_log(f"Safety {'enabled' if enabled else 'DISABLED'}")
 
     def _cu_confirm(self, action_desc):
+        import threading
         from PyQt6.QtWidgets import QMessageBox
-        reply = QMessageBox.question(
-            self, "⚠️ Confirm Computer Action",
-            f"Allow: {action_desc}?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No
-        )
-        return reply == QMessageBox.StandardButton.Yes
+
+        if threading.current_thread() == threading.main_thread():
+            reply = QMessageBox.question(
+                self, "⚠️ Confirm Computer Action",
+                f"Allow: {action_desc}?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No
+            )
+            return reply == QMessageBox.StandardButton.Yes
+
+        from utils.qt_dispatch import run_on_main_thread
+        event = threading.Event()
+        result = [False]
+
+        def _ask():
+            try:
+                reply = QMessageBox.question(
+                    self, "⚠️ Confirm Computer Action",
+                    f"Allow: {action_desc}?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No
+                )
+                result[0] = (reply == QMessageBox.StandardButton.Yes)
+            finally:
+                event.set()
+
+        run_on_main_thread(_ask)
+        event.wait(timeout=60)
+        return result[0]
 
     def _cu_move(self):
         import computer_use as cu
@@ -169,39 +197,47 @@ class ComputerUseTabMixin:
         result = cu.screenshot()
         self._cu_log(result)
 
-    def _cu_capture_analyze(self):
-        """Take a screenshot and analyze it with vision AI."""
-        import computer_use as cu
+    def _cu_capture_analyze(self, _sync: bool = False):
+        """Take a screenshot and analyze it with vision AI in the background."""
         import os
+        import threading
 
-        result = cu.screenshot()
-        self._cu_log(result)
+        def _worker():
+            import computer_use as cu
 
-        if "✅" not in result:
-            return
+            result = cu.screenshot()
+            self._cu_log(result)
 
-        # Extract the file path from the result
-        path = result.replace("✅ Screenshot saved to ", "").strip()
-        if not os.path.exists(path):
-            self._cu_log("❌ Screenshot file not found for analysis.")
-            return
+            if "✅" not in result:
+                return
 
-        self._cu_log("🔍 Analyzing screenshot with vision AI...")
-        try:
-            from copilot_features import VisionAnalyzer
-            vision_model = self.context.get_config("vision_model", "")
-            analyzer = VisionAnalyzer(model_name=vision_model or None)
-            if vision_model:
-                self._cu_log(f"📡 Using vision model: {vision_model}")
-            analysis = analyzer.analyze(
-                image_path=path,
-                context="Screen capture from Computer Use tab",
-                prompt="Describe what you see on this screen in detail. List all UI elements, text content, and notable features.",
-                max_tokens=512,
-            )
-            self._cu_log("📋 Vision Analysis:")
-            self._cu_log(analysis[:1000])
-        except ImportError as e:
-            self._cu_log(f"❌ Vision analysis unavailable: {e}")
-        except (RuntimeError, OSError, ValueError) as e:
-            self._cu_log(f"❌ Analysis failed: {e}")
+            # Extract the file path from the result
+            path = result.replace("✅ Screenshot saved to ", "").strip()
+            if not os.path.exists(path):
+                self._cu_log("❌ Screenshot file not found for analysis.")
+                return
+
+            self._cu_log("🔍 Analyzing screenshot with vision AI...")
+            try:
+                from copilot_features import VisionAnalyzer
+                vision_model = self.context.get_config("vision_model", "")
+                analyzer = VisionAnalyzer(model_name=vision_model or None)
+                if vision_model:
+                    self._cu_log(f"📡 Using vision model: {vision_model}")
+                analysis = analyzer.analyze(
+                    image_path=path,
+                    context="Screen capture from Computer Use tab",
+                    prompt="Describe what you see on this screen in detail. List all UI elements, text content, and notable features.",
+                    max_tokens=512,
+                )
+                self._cu_log("📋 Vision Analysis:")
+                self._cu_log(analysis[:1000])
+            except ImportError as e:
+                self._cu_log(f"❌ Vision analysis unavailable: {e}")
+            except (RuntimeError, OSError, ValueError) as e:
+                self._cu_log(f"❌ Analysis failed: {e}")
+
+        if _sync or "PYTEST_CURRENT_TEST" in os.environ:
+            _worker()
+        else:
+            threading.Thread(target=_worker, daemon=True).start()

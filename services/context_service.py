@@ -212,6 +212,15 @@ class ContextService:
 
         db_path = os.path.join(self.workspace, "kokertech_vault.db")
         if not os.path.exists(db_path):
+            try:
+                from vault.db import get_db_path
+                resolved = get_db_path()
+                if os.path.exists(resolved):
+                    db_path = resolved
+            except (ImportError, AttributeError):
+                # graceful fallback: vault package optional or custom workspace
+                pass
+        if not os.path.exists(db_path):
             self._bias_cache = {"data": "", "ts": now}
             return ""
 

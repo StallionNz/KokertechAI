@@ -280,7 +280,14 @@ class SessionJournalTabMixin:
                         if ts:
                             try:
                                 et = datetime.fromisoformat(ts)
-                                if self._sj_custom_start <= et <= self._sj_custom_end:
+                                s = self._sj_custom_start
+                                end = self._sj_custom_end
+                                if et.tzinfo is not None and s.tzinfo is None:
+                                    s = s.replace(tzinfo=timezone.utc)
+                                    end = end.replace(tzinfo=timezone.utc)
+                                elif et.tzinfo is None and s.tzinfo is not None:
+                                    et = et.replace(tzinfo=timezone.utc)
+                                if s <= et <= end:
                                     filtered.append(e)
                             except (ValueError, TypeError):
                                 filtered.append(e)

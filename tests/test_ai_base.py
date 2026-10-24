@@ -1272,7 +1272,7 @@ class Test2GBVramStabilityAndKVCacheDefense(unittest.TestCase):
                  "llm_flash_attn": True,
                  "llm_kv_cache_quant": True,
                  "llm_use_mmap": True,
-                 "llm_use_mlock": True,
+                 "llm_use_mlock": False,
                  "kv_cache_prefix_reuse": False,
              }, clear=False):
             ok = provider._load_model("/fake/Ministral-3-3B.gguf")
@@ -1282,7 +1282,7 @@ class Test2GBVramStabilityAndKVCacheDefense(unittest.TestCase):
         self.assertEqual(called_kwargs.get("type_k"), 8)
         self.assertEqual(called_kwargs.get("type_v"), 8)
         self.assertTrue(called_kwargs.get("use_mmap"))
-        self.assertTrue(called_kwargs.get("use_mlock"))
+        self.assertFalse(called_kwargs.get("use_mlock"))
 
     def test_daily_summary_skips_llm_when_disabled_by_default(self):
         import memory_vault
@@ -1304,6 +1304,81 @@ class Test2GBVramStabilityAndKVCacheDefense(unittest.TestCase):
             else:
                 memory_vault._model_state["prewarming"] = old_prewarm
             memory_vault._model_state["load_attempted"] = old_attempted
+
+    def test_get_embedding_serializes_concurrent_threads_and_deduplicates_encode(self):
+        import threading
+        import memory_vault
+        encode_calls = {"count": 0}
+        fake_model = MagicMock()
+
+        def _slow_encode(text):
+            encode_calls["count"] += 1
+            return [0.25] * 384
+
+        fake_model.encode.side_effect = _slow_encode
+        old_model = memory_vault._model_state.get("model")
+        old_attempted = memory_vault._model_state.get("load_attempted")
+        try:
+            memory_vault._model_state["model"] = fake_model
+            memory_vault._model_state["load_attempted"] = True
+            memory_vault._embedding_cache.pop("parallel_query_test", None)
+            results = []
+            threads = [
+                threading.Thread(target=lambda: results.append(memory_vault._get_embedding("parallel_query_test")))
+                for _ in range(4)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5)
+            self.assertEqual(len(results), 4)
+            self.assertEqual(encode_calls["count"], 1)
+        finally:
+            memory_vault._model_state["model"] = old_model
+            memory_vault._model_state["load_attempted"] = old_attempted
+            memory_vault._embedding_cache.pop("parallel_query_test", None)
+
+
+class TestMultimodalVisionHandler(unittest.TestCase):
+    """REGRESSION GUARD: Prevent C++ SEH access violations on multimodal/vision inputs.
+    Verifies:
+    1. Multimodal inputs without an mmproj projector return a clean error dict rather
+       than crashing in llama.cpp with NULL clip_ctx dereference.
+    2. When mmproj projector is found or configured, Llava15ChatHandler is attached
+       during inference and restored to original chat_handler in finally block.
+    """
+
+    def test_multimodal_without_projector_returns_clean_error(self):
+        from unittest.mock import MagicMock, patch
+        from ai_base import LocalLLMProvider
+        provider = LocalLLMProvider(model_file="test.gguf")
+        provider._model_instance = MagicMock()
+        provider._model_path = "/fake/model.gguf"
+        with patch.object(provider, "_get_or_load_vision_handler", return_value=None):
+            messages = [{"role": "user", "content": [{"type": "text", "text": "Hi"}, {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,123"}}]}]
+            result = provider.chat_completion(messages=messages)
+        self.assertIn("error", result)
+        self.assertIn("multimodal projector", result["error"])
+        provider._model_instance.create_chat_completion.assert_not_called()
+
+    def test_multimodal_with_projector_attaches_and_restores_handler(self):
+        from unittest.mock import MagicMock, patch
+        from ai_base import LocalLLMProvider
+        provider = LocalLLMProvider(model_file="test.gguf")
+        mock_llm = MagicMock()
+        mock_llm.chat_handler = None
+        mock_llm.create_chat_completion.return_value = {
+            "choices": [{"message": {"content": "Image description", "tool_calls": []}}],
+            "usage": {},
+        }
+        provider._model_instance = mock_llm
+        provider._model_path = "/fake/model.gguf"
+        fake_vision_handler = MagicMock()
+        with patch.object(provider, "_get_or_load_vision_handler", return_value=fake_vision_handler):
+            messages = [{"role": "user", "content": [{"type": "text", "text": "Hi"}, {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,123"}}]}]
+            result = provider.chat_completion(messages=messages)
+        self.assertEqual(result.get("content"), "Image description")
+        self.assertIsNone(mock_llm.chat_handler)
 
 
 if __name__ == "__main__":

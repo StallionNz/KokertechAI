@@ -236,6 +236,7 @@ def process_batch(
     progress_callback: Optional[Callable] = None,
     chunk_size: int = 2000,
     index_to_vault: bool = False,
+    stop_event: Optional[threading.Event] = None,
 ) -> PipelineProgress:
     """Process multiple files sequentially, with optional progress reporting.
 
@@ -246,6 +247,7 @@ def process_batch(
         chunk_size: Maximum characters per chunk (passed to ``process_file``).
         index_to_vault: If ``True``, store extracted text into ``memory_vault``
             via ``memory_vault.store_memory``.
+        stop_event: Optional threading.Event to signal early cancellation.
 
     Returns:
         A ``PipelineProgress`` aggregating results.
@@ -253,11 +255,17 @@ def process_batch(
     progress = PipelineProgress(total=len(filepaths))
 
     for fp in filepaths:
+        if stop_event is not None and stop_event.is_set():
+            logger.info("Batch processing cancelled by stop_event")
+            break
         progress.current_file = os.path.basename(fp)
         progress.current_step = "Extracting"
         result = process_file(fp, chunk_size=chunk_size)
 
         if result.status == "success" and index_to_vault:
+            if stop_event is not None and stop_event.is_set():
+                logger.info("Vault indexing cancelled by stop_event")
+                break
             progress.current_step = "Indexing"
             try:
                 import memory_vault
@@ -301,6 +309,7 @@ def process_batch_async(
     done_callback: Optional[Callable] = None,
     index_to_vault: bool = False,
     chunk_size: int = 2000,
+    stop_event: Optional[threading.Event] = None,
 ) -> threading.Thread:
     """Process files in a background thread.
 
@@ -311,6 +320,7 @@ def process_batch_async(
             files have been processed.
         index_to_vault: If ``True``, store extracted text into memory_vault.
         chunk_size: Passed to ``process_file``.
+        stop_event: Optional threading.Event to signal early cancellation.
 
     Returns:
         A daemon ``threading.Thread`` that has already been started.
@@ -322,6 +332,7 @@ def process_batch_async(
                 progress_callback=progress_callback,
                 index_to_vault=index_to_vault,
                 chunk_size=chunk_size,
+                stop_event=stop_event,
             )
             if done_callback:
                 try:

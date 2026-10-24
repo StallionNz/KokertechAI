@@ -278,6 +278,10 @@ class OrchestratorAgent(SubAgent):
         auditor = auditor or AuditorAgent()
 
         plan = planner.execute(f"Create execution plan for: {goal}")
+        if not plan or not isinstance(plan, str) or plan.strip().upper().startswith(("ERROR:", "FAILED:", "FAIL:", "[ERROR]")):
+            raise Mode2DeadlockError(
+                f"Mode 2 planner failed to produce a valid execution plan: {plan}"
+            )
 
         retries = 0
         current_feedback = ""
@@ -288,7 +292,9 @@ class OrchestratorAgent(SubAgent):
             if not audit_text or not isinstance(audit_text, str):
                 return True
             upper = audit_text.upper().strip()
-            if upper.startswith(("ERROR:", "ERROR ", "FAILED:", "FAIL:", "EXCEPTION:")):
+            if upper.startswith(("ERROR:", "ERROR ", "FAILED:", "FAIL:", "EXCEPTION:", "[ERROR]")):
+                return True
+            if "NO MODEL LOADED" in upper or "CONNECTION REFUSED" in upper or "PROVIDER OFFLINE" in upper:
                 return True
             if upper.startswith(("APPROVED", "VERDICT: APPROVED", "STATUS: APPROVED", "LGTM")):
                 if "OVERALL: REJECT" not in upper and "VERDICT: REJECT" not in upper:
@@ -335,6 +341,17 @@ class OrchestratorAgent(SubAgent):
 
             code = coder.execute(coder_task)
             last_code = code
+
+            if not code or not isinstance(code, str) or code.strip().upper().startswith(("ERROR:", "FAILED:", "FAIL:", "[ERROR]")):
+                retries += 1
+                current_feedback = f"Coder execution failed with error: {code}"
+                if retries >= max_retries:
+                    raise Mode2DeadlockError(
+                        f"Mode 2 verification loop exceeded max_retries={max_retries}: "
+                        f"Coder failed with error {retries} times.\n"
+                        f"Last Coder Error:\n{code}"
+                    )
+                continue
 
             # Context Scoping: original goal + coder raw output only
             auditor_task = f"User Goal:\n{goal}\n\nCoder Output:\n{code}"

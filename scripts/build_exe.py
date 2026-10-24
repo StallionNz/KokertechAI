@@ -33,6 +33,21 @@ def main():
         print("[..] PyInstaller not found. Installing via pip...")
         subprocess.check_call([sys.executable, "-m", "pip", "install", "pyinstaller"])  # noqa: S603
 
+    # Guard: Windows file locking prevents overwriting a running executable and its DLLs
+    try:
+        import psutil
+        running = [
+            p.info['pid'] for p in psutil.process_iter(['name', 'pid'])
+            if p.info.get('name') and p.info['name'].lower() in ('kokertechai.exe', 'kokertechai')
+        ]
+        if running:
+            print(f"[!] ERROR: KokertechAI.exe is currently running (PID {running}).")
+            print("    Windows file locking prevents overwriting active binaries.")
+            print("    Please close the running KokertechAI window and re-run this script.")
+            return 1
+    except (ImportError, OSError):
+        pass  # noqa: S110
+
     icon_path = os.path.join(WORKSPACE_DIR, "kokertech.ico")
     main_script = os.path.join(WORKSPACE_DIR, "main.py")
 
@@ -70,7 +85,19 @@ def main():
         "--hidden-import=cli",
         "--hidden-import=cli.commands",
         "--hidden-import=cli.session",
+        "--collect-all=llama_cpp",
     ]
+
+    # Explicitly bundle llama_cpp shared libraries if available
+    try:
+        import llama_cpp
+        llama_pkg = os.path.dirname(llama_cpp.__file__)
+        llama_lib = os.path.join(llama_pkg, "lib")
+        if os.path.isdir(llama_lib):
+            cmd.append(f"--add-data={llama_lib};llama_cpp/lib")
+            cmd.append(f"--add-binary={llama_lib}/*.dll;llama_cpp/lib")
+    except ImportError:
+        pass
 
     if args.__dict__.get("onefile"):
         cmd.append("--onefile")
@@ -89,6 +116,26 @@ def main():
     ret = subprocess.call(cmd, cwd=WORKSPACE_DIR)  # noqa: S603
     if ret == 0:
         dist_dir = os.path.join(WORKSPACE_DIR, "dist", "KokertechAI")
+        dist_models = os.path.join(dist_dir, "models")
+        os.makedirs(dist_models, exist_ok=True)
+        readme_path = os.path.join(dist_models, "README.txt")
+        if not os.path.exists(readme_path):
+            try:
+                with open(readme_path, "w", encoding="utf-8") as f:
+                    f.write(
+                        "Place your .gguf model files in this folder, or select a custom models directory in Settings.\n"
+                    )
+            except OSError:
+                pass
+        for cfg_file in ("app_settings.json", "user_identity.json", "kokertech.ico", "kokertech_icon.png"):
+            src = os.path.join(WORKSPACE_DIR, cfg_file)
+            dst = os.path.join(dist_dir, cfg_file)
+            if os.path.exists(src) and not os.path.exists(dst):
+                try:
+                    import shutil
+                    shutil.copy2(src, dst)
+                except OSError as e:
+                    print(f"[!] Warning: could not copy {cfg_file} to dist: {e}")
         print("\n" + "=" * 60)
         print("BUILD SUCCESSFUL!")
         print(f"Output available in: {dist_dir}")

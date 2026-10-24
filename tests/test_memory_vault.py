@@ -448,6 +448,33 @@ class TestSessionLifecycle(unittest.TestCase):
         self.assertIn("--- Session:", ctx)
         self.assertIn("Fixed the RAG pipeline", ctx)
 
+    def test_get_session_context_multi_session_interleaved(self):
+        """get_session_context correctly interleaves entries under multiple sessions."""
+        sid1 = memory_vault.get_current_session_id()
+        memory_vault.store_episodic("Alpha entry one", session_id=sid1, importance=9)
+        sid2 = memory_vault.start_new_session("Alpha summary")
+        memory_vault.store_episodic("Beta entry one", session_id=sid2, importance=8)
+
+        ctx = memory_vault.get_session_context(limit=5)
+        self.assertIn(f"--- Session: {sid1} ---", ctx)
+        self.assertIn(f"--- Session: {sid2} ---", ctx)
+        self.assertIn("Alpha entry one", ctx)
+        self.assertIn("Beta entry one", ctx)
+
+    def test_time_decay_rerank_5tuple_and_decay(self):
+        """time_decay_rerank supports 5-tuples and decays older entries."""
+        now = datetime.datetime.now(datetime.timezone.utc)
+        recent_ts = (now - datetime.timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+        old_ts = (now - datetime.timedelta(days=60)).strftime("%Y-%m-%d %H:%M:%S")
+        results = [
+            (1, "core", "older entry", 1.0, old_ts),
+            (2, "core", "newer entry", 0.9, recent_ts),
+        ]
+        reranked = memory_vault.time_decay_rerank(results, decay_days=30.0)
+        self.assertEqual(len(reranked), 2)
+        self.assertEqual(reranked[0][0], 2)
+        self.assertEqual(reranked[1][0], 1)
+
 
 class TestDailySummary(unittest.TestCase):
     def setUp(self):
@@ -627,7 +654,7 @@ class TestEmbeddingCache(unittest.TestCase):
         self._orig_cache = dict(memory_vault._embedding_cache)
         self._orig_lock = memory_vault._embedding_lock
         memory_vault._embedding_cache.clear()
-        memory_vault._embedding_lock = _threading_for_test.Lock()
+        memory_vault._embedding_lock = _threading_for_test.RLock()
 
     def tearDown(self):
         memory_vault._embedding_cache.clear()

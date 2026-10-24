@@ -1,0 +1,603 @@
+"""
+vault/core.py -- Core Memories CRUD and Embedding Matrix Cache for KokertechAI.
+
+Manages:
+    - Tier 3 core memories storage, retrieval, updates, and deletion.
+    - Embedding model loading and caching.
+    - Compact float16 binary embedding codec.
+    - Two-phase vector matrix cache with L2-normalization and drift healing.
+    - Automatic tag generation and node deletion lifecycle.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import sys
+import threading
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
+from ai_base import get_provider
+from config import CONFIG
+from logging_config import get_logger
+from vault.db import (
+    _get_conn,
+    _return_conn,
+    auto_checkpoint_wal,
+    ensure_tables_exist,
+    get_conn,
+)
+
+logger = get_logger(name="MemoryVault.Core")
+
+# ─── Module-level state ─────────────────────────────────────────────
+_model_state: dict = {"model": None, "load_attempted": False}
+_embedding_lock = threading.RLock()
+_EMBEDDING_CACHE_MAX = 128
+_embedding_cache: dict = {}
+_EMBEDDING_DIM = int(CONFIG.get("embedding_dim", 384))
+_vector_cache_lock = threading.Lock()
+
+
+def _get_mv() -> Any:
+    """Retrieve parent memory_vault module for cross-domain calls."""
+    return sys.modules.get("memory_vault")
+
+
+# ─── Embedding model & caching ──────────────────────────────────────
+
+
+def _get_model():
+    """Return the sentence-transformer model, loading it on first call.
+
+    State is held in ``_model_state`` (a mutable dict) so that the
+    ServiceRegistry can reset it between tests.
+    """
+    with _embedding_lock:
+        if _model_state.get("model") is not None or _model_state.get("load_attempted"):
+            return _model_state.get("model")
+        if os.environ.get("KOKERTECH_SKIP_EMBEDDINGS"):
+            _model_state["model"] = None
+            _model_state["load_attempted"] = True
+            return None
+        try:
+            from sentence_transformers import SentenceTransformer
+
+            model_name = CONFIG.get("embedding_model", "all-MiniLM-L6-v2")
+            dev = CONFIG.get("embedding_device", "cpu")
+            # Strict offline air-gap purity: never connect to HuggingFace
+            _model_state["model"] = SentenceTransformer(
+                model_name, local_files_only=True, device=dev
+            )
+            logger.info(f"Loaded embedding model: {model_name}")
+        except (
+            ImportError,
+            OSError,
+            ValueError,
+            RuntimeError,
+            TypeError,
+            KeyError,
+        ) as e:
+            logger.warning(f"Failed to load embedding model: {e}")
+            _model_state["model"] = None
+        _model_state["load_attempted"] = True
+        return _model_state["model"]
+
+
+def _get_embedding(text: str) -> Optional[list]:
+    """Cached, thread-safe text->embedding lookup.
+
+    Returns ``model.encode(text)`` as a list of floats, or ``None`` when
+    the model is not available. Cache key is the text sliced to 2000 chars.
+    Cache bounded to ``_EMBEDDING_CACHE_MAX`` (128) entries.
+    """
+    if np is None:
+        return None
+    cache_key = text[:2000]
+    mv = _get_mv()
+    lock = getattr(mv, "_embedding_lock", _embedding_lock) if mv else _embedding_lock
+    cache = getattr(mv, "_embedding_cache", _embedding_cache) if mv else _embedding_cache
+    get_model_fn = getattr(mv, "_get_model", _get_model) if mv else _get_model
+
+    with lock:
+        if cache_key in cache:
+            return cache[cache_key]
+
+        model = get_model_fn()
+        if model is None:
+            return None
+        try:
+            emb = model.encode(text[:2000])
+            if isinstance(emb, np.ndarray):
+                emb_list = emb.tolist()
+            else:
+                emb_list = list(emb)
+            max_cache = CONFIG.get("embedding_cache_max", _EMBEDDING_CACHE_MAX)
+            if len(cache) >= max_cache:
+                cache.pop(next(iter(cache)))
+            cache[cache_key] = emb_list
+            return emb_list
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError) as e:
+            logger.warning(f"Embedding failed: {e}")
+            return None
+
+
+def _encode_embedding(emb) -> bytes:
+    """Encode an embedding list/array as float16 bytes for compact storage.
+
+    Saves ~91% vs the legacy JSON-text format (384 dims: 768 bytes binary
+    vs ~8.4 KB JSON text, measured on production).
+    """
+    arr = np.asarray(emb, dtype=np.float16)
+    return arr.tobytes()
+
+
+def _decode_embedding(raw):
+    """Decode a stored embedding value into a float32 numpy array.
+
+    Binary-capable (Sprint 19.8): accepts BOTH storage formats:
+    - NEW: float16 raw bytes (2 bytes/dim)
+    - LEGACY: JSON float array text
+    """
+    if np is None or raw is None:
+        return None
+    try:
+        if isinstance(raw, (bytes, bytearray, memoryview)):
+            return np.frombuffer(bytes(raw), dtype=np.float16).astype(np.float32)
+        if isinstance(raw, str):
+            return np.array(json.loads(raw), dtype=np.float32)
+        return np.array(raw, dtype=np.float32)
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return None
+
+
+# ─── Vector matrix cache & drift healing ────────────────────────────
+
+
+class _VectorMatrixCache:
+    """Cached float32 embedding matrix + row-id index for two-phase search.
+
+    REGRESSION GUARD for the matrix/row alignment invariant: ``ids[i]``
+    is the core_memories row id whose embedding occupies ``matrix[i]``.
+    Rows are L2-NORMALIZED in place at rebuild.
+    """
+
+    __slots__ = ("ids", "matrix", "dims", "valid")
+
+    def __init__(self):
+        self.ids = None
+        self.matrix = None
+        self.dims = None
+        self.valid = False
+
+
+_vector_matrix_cache = _VectorMatrixCache()
+
+
+def _check_embedding_dims(embedding, context: str) -> None:
+    """Warn when an embedding's dim differs from the active ``_EMBEDDING_DIM``."""
+    if embedding is None or np is None:
+        return
+    try:
+        dim = len(embedding)
+    except TypeError:
+        return
+    if dim != _EMBEDDING_DIM:
+        logger.warning(
+            f"dims-drift: {context} produced a {dim}-dim embedding but the "
+            f"vector cache filters for {_EMBEDDING_DIM}-dim -- this memory will "
+            f"be INVISIBLE to semantic search until dims match."
+        )
+
+
+def _invalidate_vector_cache() -> None:
+    """Drop the cached embedding matrix after any core_memories write."""
+    with _vector_cache_lock:
+        _vector_matrix_cache.valid = False
+
+
+def check_vector_cache_health() -> dict:
+    """Check integrity of the cached embedding matrix against stored core memories."""
+    ensure_tables_exist()
+    res = {
+        "valid": bool(_vector_matrix_cache.valid),
+        "cached_rows": (
+            len(_vector_matrix_cache.ids)
+            if _vector_matrix_cache.ids is not None
+            else 0
+        ),
+        "db_embedded_rows": 0,
+        "drift": 0,
+    }
+    try:
+        with get_conn() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM core_memories WHERE embedding IS NOT NULL AND length(embedding) > 0"
+            ).fetchone()
+            res["db_embedded_rows"] = row[0] if row else 0
+        if res["valid"]:
+            res["drift"] = abs(res["cached_rows"] - res["db_embedded_rows"])
+        else:
+            res["drift"] = res["db_embedded_rows"]
+    except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
+        logger.debug(f"check_vector_cache_health failed: {e}")
+    return res
+
+
+def heal_vector_cache_if_needed(tolerance: int = 0) -> bool:
+    """Rebuild or invalidate vector matrix cache if drift exceeds tolerance."""
+    health = check_vector_cache_health()
+    if health["valid"] and health["drift"] <= tolerance:
+        return False
+    logger.info(
+        f"Vector cache drift detected (cached={health['cached_rows']}, "
+        f"db={health['db_embedded_rows']}, drift={health['drift']}). Invalidating..."
+    )
+    _invalidate_vector_cache()
+    return True
+
+
+def _get_vector_matrix():
+    """Return ``(ids, matrix, dims)`` for all embedded core memories."""
+    with _vector_cache_lock:
+        if _vector_matrix_cache.valid:
+            return (
+                _vector_matrix_cache.ids,
+                _vector_matrix_cache.matrix,
+                _vector_matrix_cache.dims,
+            )
+    ensure_tables_exist()
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, embedding FROM core_memories WHERE embedding IS NOT NULL"
+        ).fetchall()
+    ids, vecs = [], []
+    excluded = 0
+    for r in rows:
+        emb = _decode_embedding(r["embedding"])
+        if emb is None:
+            continue
+        if emb.ndim == 1 and emb.shape[0] == _EMBEDDING_DIM:
+            ids.append(r["id"])
+            vecs.append(emb)
+        else:
+            excluded += 1
+    if excluded:
+        logger.warning(
+            f"dims-drift: {excluded:,} embedded row(s) excluded from vector cache "
+            f"(dim != {_EMBEDDING_DIM}) -- semantic search coverage reduced"
+        )
+    if not ids:
+        return (None, None, None)
+    ids_arr = np.asarray(ids, dtype=np.int64)
+    dims_arr = np.full(len(vecs), _EMBEDDING_DIM, dtype=np.int64)
+    matrix = np.vstack(vecs).astype(np.float32, copy=False)
+    norms = np.linalg.norm(matrix, axis=1)
+    np.maximum(norms, 1e-12, out=norms)
+    matrix /= norms[:, None]
+    with _vector_cache_lock:
+        _vector_matrix_cache.ids = ids_arr
+        _vector_matrix_cache.matrix = matrix
+        _vector_matrix_cache.dims = dims_arr
+        _vector_matrix_cache.valid = True
+    return (ids_arr, matrix, dims_arr)
+
+
+# ─── Core Memories CRUD ─────────────────────────────────────────────
+
+
+def _update_tags_async(memory_id: int, content: str):
+    """Async tag extraction via AI provider."""
+    try:
+        provider = get_provider()
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "Extract 3-5 keyword tags from the text. Return ONLY a JSON array of strings."
+                ),
+            },
+            {"role": "user", "content": content[:1000]},
+        ]
+        result = provider.chat_completion(
+            messages=messages,
+            model=CONFIG.get("model_name", ""),
+            temperature=0.1,
+            max_tokens=60,
+        )
+        if not result or result.get("error"):
+            return
+        raw_tags = result.get("content", "").strip()
+        match = re.search(r"\[.*?\]", raw_tags, re.DOTALL)
+        if match:
+            tags = json.loads(match.group(0))
+            if isinstance(tags, list):
+                tags_json = json.dumps([str(t).strip().lower() for t in tags[:5]])
+                with get_conn() as conn:
+                    conn.execute(
+                        "UPDATE core_memories SET tags = ? WHERE id = ?",
+                        (tags_json, memory_id),
+                    )
+                    conn.commit()
+    except (
+        sqlite3.Error,
+        OSError,
+        ValueError,
+        RuntimeError,
+        TypeError,
+        KeyError,
+    ) as e:
+        logger.warning(f"Tag update failed for memory {memory_id}: {e}")
+
+
+def store_memory(
+    content: str,
+    node_type: str = "fact",
+    importance: int = 5,
+    triples: list = None,
+    extract_triples: bool = False,
+) -> int:
+    """Store a new memory in core_memories.
+
+    Returns the new row ID. Also spawns an async tag-extraction thread
+    and updates the FTS index. Errors raise on DB failure.
+    Optionally attaches structured RDF triples.
+    """
+    ensure_tables_exist()
+    embedding = _get_embedding(content)
+    _check_embedding_dims(embedding, "store_memory")
+    embedding_blob = (
+        _encode_embedding(embedding) if embedding is not None else None
+    )
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    conn = _get_conn()
+    try:
+        cursor = conn.execute(
+            "INSERT INTO core_memories (timestamp, content, node_type, importance_score, embedding, tags) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (ts, content, node_type, importance, embedding_blob, "[]"),
+        )
+        mem_id = cursor.lastrowid
+        conn.commit()
+        mv = _get_mv()
+        if mv and hasattr(mv, "_fts_sync_core_insert"):
+            mv._fts_sync_core_insert(conn, mem_id, content)
+    finally:
+        _return_conn(conn)
+    _invalidate_vector_cache()
+    auto_checkpoint_wal()
+
+    mv = _get_mv()
+
+    # Ingest structured semantic triples attached to this memory
+    if triples and mv:
+        for t in triples:
+            try:
+                if isinstance(t, dict):
+                    s = t.get("subject") or mem_id
+                    p = t.get("predicate") or t.get("relation_type") or "RELATES_TO"
+                    o = t.get("object")
+                    t_ts = t.get("timestamp") or ts
+                    w = float(t.get("weight") or t.get("confidence") or 1.0)
+                    if o is not None and hasattr(mv, "store_semantic_triple"):
+                        res = mv.store_semantic_triple(
+                            s, p, o, timestamp=t_ts, weight=w
+                        )
+                        if (
+                            res.get("source_id")
+                            and res["source_id"] != mem_id
+                            and hasattr(mv, "link_memories")
+                        ):
+                            mv.link_memories(
+                                mem_id,
+                                res["source_id"],
+                                "RELATES_TO",
+                                weight=w,
+                                timestamp=t_ts,
+                            )
+                elif isinstance(t, (list, tuple)):
+                    if len(t) >= 3 and hasattr(mv, "store_semantic_triple"):
+                        s, p, o = t[0], str(t[1]), t[2]
+                        res = mv.store_semantic_triple(s, p, o, timestamp=ts)
+                        if (
+                            res.get("source_id")
+                            and res["source_id"] != mem_id
+                            and hasattr(mv, "link_memories")
+                        ):
+                            mv.link_memories(
+                                mem_id,
+                                res["source_id"],
+                                "RELATES_TO",
+                                timestamp=ts,
+                            )
+                    elif len(t) == 2 and hasattr(mv, "store_semantic_triple"):
+                        p = str(t[0])
+                        o = t[1]
+                        mv.store_semantic_triple(mem_id, p, o, timestamp=ts)
+            except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as err:
+                logger.debug(
+                    f"Failed to attach triple to memory {mem_id}: {err}"
+                )
+
+    # Optionally extract triples from content if requested
+    if extract_triples and mv and hasattr(mv, "extract_semantic_triples"):
+        try:
+            extracted = mv.extract_semantic_triples(content, timestamp=ts)
+            for t in extracted:
+                if hasattr(mv, "store_semantic_triple"):
+                    res = mv.store_semantic_triple(
+                        t["subject"],
+                        t["predicate"],
+                        t["object"],
+                        timestamp=t.get("timestamp") or ts,
+                        weight=float(t.get("confidence") or 1.0),
+                    )
+                    if (
+                        res.get("source_id")
+                        and res["source_id"] != mem_id
+                        and hasattr(mv, "link_memories")
+                    ):
+                        mv.link_memories(
+                            mem_id,
+                            res["source_id"],
+                            relationship_type="RELATES_TO",
+                            relation_type="RELATES_TO",
+                            weight=float(t.get("confidence") or 1.0),
+                            timestamp=t.get("timestamp") or ts,
+                        )
+        except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as err:
+            logger.debug(f"Failed to extract triples for memory {mem_id}: {err}")
+
+    # Async tag extraction (fire-and-forget)
+    t = threading.Thread(
+        target=_update_tags_async, args=(mem_id, content), daemon=True
+    )
+    t.start()
+    return mem_id
+
+
+def retrieve_all_memories() -> str:
+    """Return a formatted string of all core memories.
+
+    Returns "No core memories yet." if none exist.
+    """
+    ensure_tables_exist()
+    try:
+        with get_conn() as conn:
+            rows = conn.execute(
+                "SELECT id, node_type, content FROM core_memories ORDER BY id DESC"
+            ).fetchall()
+    except sqlite3.Error as e:
+        logger.error(f"Vault retrieval failed: {e}")
+        return "No core memories yet."
+    if not rows:
+        return "No core memories yet."
+    parts = []
+    for r in rows:
+        parts.append(f"[{r['node_type']}] {r['content']}")
+    return "\n".join(parts)
+
+
+def get_core_memory_by_id(memory_id: int) -> Optional[dict]:
+    """Fetch a single core memory by ID."""
+    ensure_tables_exist()
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM core_memories WHERE id = ?", (memory_id,)
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def get_all_core_memories(limit: int = 100) -> list[dict]:
+    """Return all core memories as dicts, ordered by id DESC."""
+    ensure_tables_exist()
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM core_memories ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def update_entry_content(
+    entry_id: int, new_content: str, source: str = "core"
+) -> bool:
+    """Update content for a core memory or episodic entry.
+
+    source: 'core' for core_memories, 'episodic' for episodic_journal.
+    Returns True on success.
+    """
+    ensure_tables_exist()
+    with get_conn() as conn:
+        if source == "core":
+            conn.execute(
+                "UPDATE core_memories SET content = ? WHERE id = ?",
+                (new_content, entry_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE episodic_journal SET summary = ? WHERE id = ?",
+                (new_content, entry_id),
+            )
+        conn.commit()
+    return True
+
+
+def boost_entry_importance(entry_id: int, increment: int = 1) -> bool:
+    """Increment the importance score of an entry.
+
+    Works for both core_memories and episodic_journal.
+    Returns True on success.
+    """
+    ensure_tables_exist()
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE core_memories SET importance_score = MIN(10, importance_score + ?) WHERE id = ?",
+            (increment, entry_id),
+        )
+        conn.commit()
+    return True
+
+
+def delete_entry(entry_id: int, source: str = "core") -> bool:
+    """Delete an entry from core_memories or episodic_journal.
+
+    Also cleans up the corresponding FTS index.
+    Returns True on success.
+    """
+    ensure_tables_exist()
+    with get_conn() as conn:
+        if source == "core":
+            conn.execute(
+                "DELETE FROM core_memories WHERE id = ?", (entry_id,)
+            )
+        else:
+            conn.execute(
+                "DELETE FROM episodic_journal WHERE id = ?", (entry_id,)
+            )
+        conn.commit()
+        mv = _get_mv()
+        if source == "core":
+            if mv and hasattr(mv, "_fts_sync_core_delete"):
+                mv._fts_sync_core_delete(conn, entry_id)
+        else:
+            if mv and hasattr(mv, "_fts_sync_episodic_delete"):
+                mv._fts_sync_episodic_delete(conn, entry_id)
+    if source == "core":
+        _invalidate_vector_cache()
+    auto_checkpoint_wal()
+    return True
+
+
+def delete_memory_node(node_id: int) -> bool:
+    """Delete a memory node and sever all its inbound/outbound links.
+
+    Cleans up memory_links where source_id = node_id or target_id = node_id,
+    removes the row from core_memories, synchronizes the FTS5 index,
+    invalidates the vector matrix cache, and triggers an auto WAL checkpoint.
+
+    Returns:
+        True if the deletion completed successfully.
+    """
+    ensure_tables_exist()
+    with get_conn() as conn:
+        conn.execute(
+            "DELETE FROM memory_links WHERE source_id = ? OR target_id = ?",
+            (node_id, node_id),
+        )
+        conn.execute("DELETE FROM core_memories WHERE id = ?", (node_id,))
+        conn.commit()
+        mv = _get_mv()
+        if mv and hasattr(mv, "_fts_sync_core_delete"):
+            mv._fts_sync_core_delete(conn, node_id)
+        auto_checkpoint_wal(conn)
+
+    _invalidate_vector_cache()
+    return True

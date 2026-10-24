@@ -538,6 +538,7 @@ class DocumentPipelineTabMixin:
             done_callback=on_done,
             chunk_size=chunk_size,
             index_to_vault=index_to_vault,
+            stop_event=self._pipeline_stop_flag,
         )
 
     def _pipeline_stop(self):

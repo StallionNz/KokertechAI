@@ -241,7 +241,7 @@ class PromptBuilder:
             messages.append({"role": "user", "content": user_input})
 
         # Budget eviction: pop the oldest history entry until under budget
-        budget = int(CONFIG.get("prompt_size_budget_chars", 128000))
+        budget = int(CONFIG.get("prompt_size_budget_chars", 12000))
         while sum(len(m.get("content", "")) for m in messages) > budget and len(messages) > 2:
             evicted = messages.pop(1)
 

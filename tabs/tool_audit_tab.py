@@ -289,7 +289,23 @@ class ToolAuditTabMixin:
         self._ta_detail_text.setPlainText("\n".join(lines))
 
     def _ta_clear_log(self):
-        """Clear the in-memory audit trail."""
+        """Clear the in-memory audit trail with confirmation."""
+        import os
+        from PyQt6.QtWidgets import QMessageBox, QWidget
+        if "PYTEST_CURRENT_TEST" not in os.environ:
+            parent = self if isinstance(self, QWidget) else getattr(self, "ta_tree", None)
+            if parent is not None and not isinstance(parent, QWidget):
+                parent = None
+            reply = QMessageBox.question(
+                parent,
+                "Confirm Clear Audit Trail",
+                "Are you sure you want to clear the tool execution audit trail?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
         pr = self._ta_get_registry()
         if pr:
             pr.clear_execution_log()

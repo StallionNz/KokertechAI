@@ -16,10 +16,32 @@ from datetime import datetime
 # logging_config.py imports from config.py, so importing it here would cycle.
 _logger = logging.getLogger("Config")
 
-WORKSPACE_DIR = os.environ.get(
-    "KOKERTECH_WORKSPACE_DIR",
-    os.path.dirname(os.path.abspath(__file__)),
-)
+def _detect_workspace_dir() -> str:
+    env_ws = os.environ.get("KOKERTECH_WORKSPACE_DIR", "").strip()
+    if env_ws:
+        return env_ws
+
+    import sys
+    if getattr(sys, "frozen", False):
+        exe_path = os.path.abspath(sys.executable)
+        exe_dir = os.path.dirname(exe_path)
+        # Check if running inside repo's dist directory (e.g. C:\KokertechAI\dist\KokertechAI\KokertechAI.exe)
+        parent = os.path.dirname(exe_dir)
+        grandparent = os.path.dirname(parent)
+        if os.path.basename(parent).lower() == "dist":
+            for marker in ("app_settings.json", "kokertech_vault.db", "models"):
+                if os.path.exists(os.path.join(grandparent, marker)):
+                    return grandparent
+        if os.path.exists(os.path.join(exe_dir, "app_settings.json")):
+            return exe_dir
+        if os.path.exists(os.path.join(parent, "app_settings.json")):
+            return parent
+        return exe_dir
+
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+WORKSPACE_DIR = _detect_workspace_dir()
 SETTINGS_PATH = os.path.join(WORKSPACE_DIR, "app_settings.json")
 IDENTITY_PATH = os.path.join(WORKSPACE_DIR, "user_identity.json")
 DB_PATH = os.path.join(WORKSPACE_DIR, "kokertech_vault.db")
@@ -121,10 +143,10 @@ CONFIG = {
     "llm_n_ctx_auto": False,
     "llm_n_gpu_layers_auto": False,
     "llm_n_batch": 512,
-    "llm_n_threads_batch": 0,
+    "llm_n_threads_batch": 4,
     "llm_flash_attn": True,
     "llm_kv_cache_quant": True,
-    "llm_use_mlock": True,
+    "llm_use_mlock": False,
     "llm_use_mmap": True,
     "llm_prompt_lookup_decoding": False,
     "llm_prompt_lookup_num_tokens": 3,
@@ -133,6 +155,7 @@ CONFIG = {
     "kv_cache_ram_mb": 512,
     "embedding_device": "cpu",
     "agent_contract_max_chars": 2500,
+    "prompt_size_budget_chars": 12000,
     "intent_router_enabled": False,
     "vault_llm_tag_extraction": False,
     "cognitive_auditor_enabled": False,
@@ -239,7 +262,7 @@ CONFIG = {
     "model_file": "",
     "llm_n_ctx": 4096,
     "llm_n_gpu_layers": 0,
-    "llm_n_threads": None,
+    "llm_n_threads": 4,
     "model_name": "",
 }
 

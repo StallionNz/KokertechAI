@@ -271,7 +271,7 @@ class AppHotkeysMixin:
 
         def _do():
             try:
-                capture = ScreenCapture(save_dir=os.path.join(os.path.dirname(__file__), "data", "screenshots"))
+                capture = ScreenCapture(save_dir=os.path.join(WORKSPACE_DIR, "data", "screenshots"))
                 filepath, window_title = capture.capture()
                 kc.log(f"Screen captured from '{window_title}' ({kc.elapsed}s)")
                 kc.update_chat(f"<b>✅ Screen captured from:</b> {window_title} <i>({kc.elapsed}s)</i><br>")

@@ -123,7 +123,12 @@ class KokertechDashboard(
                 self.file_logger.info("[Pre-warm] Resolving model provider …")
                 self._set_model_status("🔵 Loading model…", "#3B82F6")
                 provider = get_provider(name="local_llm")
-                if not (provider.model_file or "").strip():
+                target_model = (
+                    (provider.model_file or "").strip()
+                    or (CONFIG.get("model_file", "") or "").strip()
+                    or (CONFIG.get("model_name", "") or "").strip()
+                )
+                if not target_model:
                     # No default model (config change 2026-09): startup must
                     # NOT auto-load anything. The user explicitly picks a
                     # model in Settings → ⚡ Apply; an applied selection
@@ -134,24 +139,30 @@ class KokertechDashboard(
                     )
                     self._set_model_status("⚪ No model selected", "#9CA3AF")
                     return
-                if provider._model_instance is not None:
-                    self.file_logger.info("[Pre-warm] Model already loaded — skipping")
-                    self._set_model_status("🟢 Model ready", "#10B981")
-                    return
-                model_path = provider._resolve_model_path(provider.model_file)
-                if not model_path:
-                    self.file_logger.warning(
-                        f"[Pre-warm] Model file not found: {provider.model_file} "
-                        f"(searched in {provider.models_dir})"
+                if not (provider.model_file or "").strip():
+                    provider.model_file = target_model
+                with provider._inference_lock:
+                    if provider._model_instance is not None:
+                        self.file_logger.info("[Pre-warm] Model already loaded — skipping")
+                        self._set_model_status("🟢 Model ready", "#10B981")
+                        if hasattr(self, "refresh_model_status_ui"):
+                            from utils.qt_dispatch import run_on_main_thread
+                            run_on_main_thread(self.refresh_model_status_ui)
+                        return
+                    model_path = provider._resolve_model_path(target_model)
+                    if not model_path:
+                        self.file_logger.warning(
+                            f"[Pre-warm] Model file not found: {target_model} "
+                            f"(searched in {provider.models_dir})"
+                        )
+                        self._set_model_status("❌ Model file not found", "#EF4444")
+                        return
+                    self.file_logger.info(
+                        f"[Pre-warm] Loading model: {os.path.basename(model_path)} …"
                     )
-                    self._set_model_status("❌ Model file not found", "#EF4444")
-                    return
-                self.file_logger.info(
-                    f"[Pre-warm] Loading model: {os.path.basename(model_path)} …"
-                )
-                start = time.time()
-                ok = provider._load_model(model_path)
-                elapsed = time.time() - start
+                    start = time.time()
+                    ok = provider._load_model(model_path)
+                    elapsed = time.time() - start
                 if ok:
                     self.file_logger.info(
                         f"[Pre-warm] Model loaded in {elapsed:.1f}s "
@@ -160,6 +171,9 @@ class KokertechDashboard(
                     self._set_model_status(
                         f"🟢 Model ready ({elapsed:.1f}s)", "#10B981"
                     )
+                    if hasattr(self, "refresh_model_status_ui"):
+                        from utils.qt_dispatch import run_on_main_thread
+                        run_on_main_thread(self.refresh_model_status_ui)
                 else:
                     self.file_logger.error(
                         f"[Pre-warm] Failed to load model after {elapsed:.1f}s"

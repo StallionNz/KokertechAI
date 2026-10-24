@@ -29,6 +29,14 @@ class TestMCPServerConnectionInit(unittest.TestCase):
         conn = MCPServerConnection(name="A", url="http://x:1")
         self.assertIn("A", repr(conn))
 
+    def test_rejects_unsupported_url_schemes(self):
+        with self.assertRaises(ValueError):
+            MCPServerConnection(name="Bad1", url="file:///etc/passwd")
+        with self.assertRaises(ValueError):
+            MCPServerConnection(name="Bad2", url="ftp://example.com/mcp")
+        with self.assertRaises(ValueError):
+            MCPServerConnection(name="Bad3", url="javascript:alert(1)")
+
 class TestMCPServerConnectionSendRequest(unittest.TestCase):
     def _conn(self):
         return MCPServerConnection(name="T", url="http://t:1")

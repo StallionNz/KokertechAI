@@ -157,18 +157,6 @@ class KokertechController:
         try:
             memory_vault.ensure_tables_exist()
             memory_vault.get_current_session_id()
-            if (
-                "pytest" not in sys.modules
-                and not os.environ.get("KOKERTECH_SKIP_EMBEDDINGS")
-                and not memory_vault._model_state.get("load_attempted")
-                and not memory_vault._model_state.get("prewarming")
-            ):
-                memory_vault._model_state["prewarming"] = True
-                threading.Thread(
-                    target=memory_vault._get_model,
-                    name="EmbeddingPrewarm",
-                    daemon=True,
-                ).start()
             self.logger.debug("Memory vault initialized")
         except Exception as e:
             self.logger.warning(f"Memory vault init failed (non-fatal): {e}")
@@ -1131,6 +1119,13 @@ class KokertechController:
         except (OSError, ValueError, RuntimeError, TypeError, KeyError) as e:
             self.logger.debug(f"_model_input_budget failed (using 4096 fallback): {e}")
             budget_chars = 4096
+        active_ctx = (
+            getattr(getattr(self, "provider", None), "active_n_ctx", 0)
+            or getattr(getattr(self, "provider", None), "configured_n_ctx", 0)
+            or CONFIG.get("llm_n_ctx", 0)
+        )
+        if isinstance(active_ctx, (int, float)) and active_ctx > 0:
+            budget_chars = min(budget_chars, int(active_ctx * 4 * self._SAFE_INPUT_MARGIN))
         contract_cap = int(CONFIG.get("agent_contract_max_chars", 2500) or 2500)
         max_contract = min(contract_cap, max(1000, budget_chars - len(system_prompt) - 4500))
         system_prompt = self._inject_agent_contract(system_prompt, max_chars=max_contract)
