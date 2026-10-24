@@ -233,16 +233,26 @@ def run_with_limits(
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            # Kill the process tree, then re-raise
+            # Drain OS pipes before process-tree kill and collect zombie
             if proc.pid is not None:
                 kill_process_tree(proc.pid)
-            proc.wait()  # collect zombie
+            try:
+                proc.communicate(timeout=2.0)
+            except (subprocess.SubprocessError, OSError):
+                pass
+            if proc.poll() is None:
+                proc.wait()
             raise
 
         # Check memory kill event (monitor thread may have killed the process)
         if kill_event.is_set():
-            # Process was killed by memory monitor; collect exit status
-            proc.wait()
+            # Process was killed by memory monitor; collect exit status and drain
+            try:
+                proc.communicate(timeout=2.0)
+            except (subprocess.SubprocessError, OSError):
+                pass
+            if proc.poll() is None:
+                proc.wait()
             raise MemoryLimitExceeded(cmd, memory_mb)
 
     finally:

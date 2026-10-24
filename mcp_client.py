@@ -232,7 +232,16 @@ class MCPClientManager:
 
                     def _make_handler(c=conn, t=tool_name):
                         def _handler(intent_json: dict):
-                            args = {k: v for k, v in intent_json.items() if k not in ("action", "command")}
+                            if not isinstance(intent_json, dict):
+                                intent_json = {}
+                            if isinstance(intent_json.get("arguments"), dict):
+                                args = dict(intent_json["arguments"])
+                            elif isinstance(intent_json.get("params"), dict):
+                                args = dict(intent_json["params"])
+                            elif isinstance(intent_json.get("parameters"), dict):
+                                args = dict(intent_json["parameters"])
+                            else:
+                                args = {k: v for k, v in intent_json.items() if k not in ("action", "command")}
                             res = c.call_tool(t, args)
                             if res.get("isError"):
                                 err_text = "; ".join(item.get("text", "") for item in res.get("content", []))
@@ -243,7 +252,7 @@ class MCPClientManager:
                     registry.plugins[cmd_name] = _make_handler(conn, tool_name)
                     registry.metadata[cmd_name] = {
                         "description": tool.get("description", ""),
-                        "schema": {k: v.get("description", "") for k, v in properties.items()},
+                        "schema": {k: (v.get("description", "") if isinstance(v, dict) else str(v)) for k, v in properties.items()},
                     }
 
         # Remove old commands no longer in sync

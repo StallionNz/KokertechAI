@@ -114,6 +114,24 @@ class TestCanvasBlockRenderer(unittest.TestCase):
         self.assertIn("generate_code", html)
         self.assertIn("kokertech-run-code://", html)
 
+    def test_canvas_block_types(self):
+        from tabs.canvas_renderer import CanvasBlockType
+        self.assertEqual(CanvasBlockType.OUTPUT, "output")
+        self.assertEqual(CanvasBlockType.CODE, "code")
+        self.assertEqual(CanvasBlockType.THINK, "think")
+        self.assertEqual(CanvasBlockType.TOOL_CALL, "tool_call")
+
+    def test_output_card_rendering(self):
+        registry = {}
+        raw = "<<OUTPUT:{\"title\": \"Build Output\", \"duration_ms\": 340}>>Finished successfully.<</OUTPUT>>"
+        out = CanvasBlockRenderer.render_assistant_content(raw, registry)
+        self.assertIn("Build Output", out)
+        self.assertIn("340ms", out)
+        self.assertIn("Finished successfully.", out)
+        self.assertIn("kokertech-copy-code://", out)
+        self.assertIn("cb_out_1", registry)
+        self.assertEqual(registry["cb_out_1"], "Finished successfully.")
+
 
 class TestPromptChipsBar(unittest.TestCase):
     """Test suite for PromptChipsBar component."""

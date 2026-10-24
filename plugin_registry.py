@@ -730,7 +730,7 @@ class PluginRegistry:
             entries = list(self._execution_log)
         if cmd_filter:
             entries = [e for e in entries if e["command"] == cmd_filter]
-        return list(reversed(entries))[-limit:]
+        return list(reversed(entries))[:max(0, limit)]
 
 
 # ---------------------------------------------------------------------------

@@ -253,3 +253,17 @@ def _print_usage():
     """Print usage information and exit."""
     print(__doc__)
     sys.exit(0)
+
+
+if __name__ == "__main__":
+    opts = _parse_args(sys.argv[1:])
+    if opts["http"]:
+        start_http_server(host=opts["host"], port=opts["port"])
+        print(f"MCP HTTP Server running on http://{opts['host']}:{opts['port']}/")
+        try:
+            while _http_server_running:
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            stop_http_server()
+    else:
+        start_stdio_server()

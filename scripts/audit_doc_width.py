@@ -24,7 +24,7 @@ import re
 import sys
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parent.parent
 KNOWLEDGE_MD = REPO_ROOT / "KNOWLEDGE.md"
 
 WIDE_LINE_THRESHOLD = 240  # chars per line; ~3 display lines @ 80-col wrap
@@ -115,9 +115,11 @@ def _walk_create_group_methods(text):
     method body in `text`. Returns nothing if no methods are declared."""
     method_re = re.compile(r"^    def (_create_\w+_group)\(self\):", re.MULTILINE)
     matches = list(method_re.finditer(text))
-    for idx, m in enumerate(matches):
+    any_def_re = re.compile(r"^    (?:def |class )", re.MULTILINE)
+    for m in matches:
         start = m.end()
-        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        nxt = any_def_re.search(text, pos=start)
+        end = nxt.start() if nxt else len(text)
         body = text[start:end]
         body_lines = body.splitlines(keepends=False)
         yield m.group(1), body_lines

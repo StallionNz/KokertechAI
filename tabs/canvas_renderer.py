@@ -12,6 +12,7 @@ Provides:
 
 import json
 import re
+from enum import Enum
 from typing import Dict, List, Optional
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
@@ -26,6 +27,14 @@ from html_sanitizer import escape_message_html
 EXECUTABLE_LANGUAGES = frozenset({
     "python", "py", "bash", "sh", "shell", "powershell", "ps1"
 })
+
+
+class CanvasBlockType(str, Enum):
+    """Categorized block types supported by the Conversational Canvas."""
+    THINK = "think"
+    TOOL_CALL = "tool_call"
+    CODE = "code"
+    OUTPUT = "output"
 
 
 class CanvasBlockRenderer:
@@ -97,6 +106,50 @@ class CanvasBlockRenderer:
             flags=re.DOTALL
         )
 
+        # Step 2.5: Extract and render output cards (<<OUTPUT:...>> or <output>)
+        def _replace_output(match: re.Match) -> str:
+            raw_meta = match.group(1).strip() if match.group(1) else ""
+            raw_content = match.group(2).strip()
+            title = "Execution Output"
+            duration_ms = None
+            if raw_meta:
+                try:
+                    meta = json.loads(raw_meta)
+                    if isinstance(meta, dict):
+                        title = meta.get("title", title)
+                        duration_ms = meta.get("duration_ms")
+                except (json.JSONDecodeError, ValueError, TypeError):
+                    title = raw_meta
+            block_idx = len(code_registry) + 1
+            block_id = f"{block_prefix}_out_{block_idx}"
+            code_registry[block_id] = raw_content
+            return CanvasBlockRenderer.format_output_card(
+                block_id=block_id,
+                title=title,
+                content=raw_content,
+                duration_ms=duration_ms,
+                collapsed=False,
+            )
+
+        processed = re.sub(
+            r"<<OUTPUT(?::(.*?))?>>(.*?)(?:<<|<)/OUTPUT>>",
+            _replace_output,
+            processed,
+            flags=re.DOTALL
+        )
+        processed = re.sub(
+            r"<output(?:\s+duration=['\"]?([0-9]+)m?s?['\"]?)?>(.*?)</output>",
+            lambda m: CanvasBlockRenderer.format_output_card(
+                block_id=f"{block_prefix}_out_{len(code_registry) + 1}",
+                title="Execution Output",
+                content=m.group(2).strip(),
+                duration_ms=int(m.group(1)) if m.group(1) else None,
+                collapsed=False,
+            ),
+            processed,
+            flags=re.DOTALL | re.IGNORECASE
+        )
+
         # Step 3: Parse fenced code blocks
         # Split text by code fence pattern: ```[lang]\n...\n```
         fence_pattern = re.compile(r"```([a-zA-Z0-9_\-\+#]*)\n(.*?)```", re.DOTALL)
@@ -166,6 +219,42 @@ class CanvasBlockRenderer:
             f"<pre style='margin: 0; padding: 10px 14px; font-family: Consolas, monospace; "
             f"font-size: 9.5pt; color: #E5E7EB; line-height: 1.45; overflow-x: auto;'>"
             f"{escaped_code}</pre>"
+            f"</div>"
+        )
+
+    @staticmethod
+    def format_output_card(
+        block_id: str,
+        title: str,
+        content: str,
+        duration_ms: Optional[int] = None,
+        collapsed: bool = False,
+    ) -> str:
+        """Format terminal or subagent execution output into a styled canvas card."""
+        escaped_content = escape_message_html(content)
+        duration_badge = (
+            f"<span style='float: right; color: #9CA3AF; font-size: 8pt; margin-left: 8px;'>"
+            f"⏱️ {duration_ms}ms</span>"
+            if duration_ms is not None
+            else ""
+        )
+        copy_btn = (
+            f"<a href='kokertech-copy-code://{block_id}' style='"
+            f"color: #60A5FA; font-weight: bold; text-decoration: none; margin-left: 8px;'>"
+            f"📋 Copy</a>"
+        )
+        display_style = "display: none;" if collapsed else "display: block;"
+        return (
+            f"<div style='margin: 8px 0; border: 1px solid rgba(148, 163, 184, 0.25); "
+            f"border-radius: 4px; background-color: #0A0E17;'>"
+            f"<div style='padding: 6px 12px; background-color: rgba(255, 255, 255, 0.04); "
+            f"border-bottom: 1px solid rgba(255, 255, 255, 0.08); font-size: 8.5pt; font-weight: bold; color: #CBD5E1;'>"
+            f"<span>💻 {escape_message_html(title)}</span>"
+            f"<span style='float: right;'>{copy_btn}{duration_badge}</span>"
+            f"</div>"
+            f"<pre style='margin: 0; padding: 10px 14px; font-family: Consolas, monospace; "
+            f"font-size: 9pt; color: #E2E8F0; line-height: 1.4; overflow-x: auto; {display_style}'>"
+            f"{escaped_content}</pre>"
             f"</div>"
         )
 

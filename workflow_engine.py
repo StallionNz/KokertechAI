@@ -19,6 +19,7 @@ logger = get_logger(name="WorkflowEngine")
 
 
 import json
+import concurrent.futures
 
 class WorkflowStep:
     """
@@ -280,6 +281,24 @@ def _run_single_step(step: WorkflowStep) -> StepResult:
         return StepResult(step_name=step.name, status="failed", error=str(e))
 
 
+def _run_single_step_timed(step: WorkflowStep) -> StepResult:
+    """Run a single step bounded by step.timeout if configured."""
+    timeout = getattr(step, "timeout", None)
+    if not timeout or timeout <= 0:
+        return _run_single_step(step)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(_run_single_step, step)
+        try:
+            return future.result(timeout=float(timeout))
+        except concurrent.futures.TimeoutError:
+            return StepResult(
+                step_name=getattr(step, "name", ""),
+                status="failed",
+                error=f"Step '{getattr(step, 'name', '')}' timed out after {timeout}s",
+            )
+
+
 def execute_step(step: WorkflowStep) -> StepResult:
     """
     Execute a single workflow step with automatic retry on failure.
@@ -291,7 +310,7 @@ def execute_step(step: WorkflowStep) -> StepResult:
 
     last_res = None
     for attempt in range(attempts):
-        res = _run_single_step(step)
+        res = _run_single_step_timed(step)
         if res.status == "success":
             return res
         last_res = res
