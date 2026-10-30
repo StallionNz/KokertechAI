@@ -466,14 +466,44 @@ class AcousticPipeline:
             return
 
         # Fall back to Windows SAPI
+        pythoncom = None
+        co_initialized = False
         try:
-            import win32com.client
-            speaker = win32com.client.Dispatch("SAPI.SpVoice")
-            sapi_rate = max(-10, min(10, (rate - 180) // 12))
-            speaker.Rate = sapi_rate
-            speaker.Speak(text)
-        except (RuntimeError, OSError, ValueError) as exc:
+            try:
+                import pythoncom
+                pythoncom.CoInitialize()
+                co_initialized = True
+            except (ImportError, AttributeError):
+                pythoncom = None
+            except Exception as e:
+                # Catch pywintypes.com_error (e.g. RPC_E_CHANGED_MODE = -2147417850)
+                # when the thread apartment mode is already initialized as MTA.
+                com_err_cls = getattr(pythoncom, "com_error", ()) if pythoncom is not None else ()
+                if isinstance(e, com_err_cls):
+                    pass  # COM already initialized on this thread
+                else:
+                    raise
+            try:
+                import win32com.client
+                speaker = win32com.client.Dispatch("SAPI.SpVoice")
+                sapi_rate = max(-10, min(10, (rate - 180) // 12))
+                speaker.Rate = sapi_rate
+                speaker.Speak(text)
+            finally:
+                if co_initialized and pythoncom is not None:
+                    try:
+                        pythoncom.CoUninitialize()
+                    except (RuntimeError, AttributeError, getattr(pythoncom, "com_error", ())):
+                        pass  # teardown guard
+        except (ImportError, RuntimeError, OSError, ValueError, AttributeError) as exc:
             logger.warning(f"SAPI TTS fallback error: {exc}")
+        except Exception as exc:
+            # Catch pywintypes.com_error from win32com Dispatch / Speak
+            com_err_cls = getattr(pythoncom, "com_error", ()) if pythoncom is not None else ()
+            if isinstance(exc, com_err_cls):
+                logger.warning(f"SAPI TTS fallback COM error: {exc}")
+            else:
+                raise
 
     def stop_playback(self):
         """Clear queued audio playback items and immediately silence active playback."""

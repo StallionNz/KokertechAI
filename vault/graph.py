@@ -16,7 +16,7 @@ import json
 import copy
 import re
 from datetime import datetime, timezone
-from typing import Union
+from typing import Union, Optional
 from collections import deque, defaultdict
 
 from config import CONFIG
@@ -1140,8 +1140,10 @@ def compute_entity_embedding(name: str, description: str = "") -> list:
     return _call_get_embedding(text)
 
 
-def fuzzy_merge_entities(threshold: float = 0.85) -> int:
+def fuzzy_merge_entities(threshold: Optional[float] = None) -> int:
     """Merge entities with similar names using fuzzy string matching."""
+    if threshold is None:
+        threshold = float(CONFIG.get("graphrag_fuzzy_merge_threshold", 0.92))
     ensure_tables_exist()
     with get_conn() as conn:
         entities = conn.execute(

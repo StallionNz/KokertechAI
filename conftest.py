@@ -643,6 +643,9 @@ def _default_deny_vault_isolation(request):
 
     fd, path = tempfile.mkstemp(prefix="kokertech_test_vault_", suffix=".db")
     os.close(fd)
+    sum_fd, sum_path = tempfile.mkstemp(prefix="kokertech_test_summary_", suffix=".txt")
+    os.close(sum_fd)
+    os.environ["KOKERTECH_TEST_SUMMARY_FILE"] = sum_path
     
     orig_config_db_path = getattr(config, "DB_PATH", None)
     config.DB_PATH = path
@@ -676,6 +679,12 @@ def _default_deny_vault_isolation(request):
         pass
     if orig_config_db_path is not None:
         config.DB_PATH = orig_config_db_path
+    os.environ.pop("KOKERTECH_TEST_SUMMARY_FILE", None)
+    if os.path.exists(sum_path):
+        try:
+            os.remove(sum_path)
+        except OSError:
+            pass
     for suffix in ("", "-wal", "-shm"):
         try:
             os.remove(path + suffix)

@@ -251,6 +251,7 @@ class TestProtocolPresets(unittest.TestCase):
 
     def setUp(self):
         self.obj = _make_full_settings()
+        self.obj.setup_vram_monitor = MagicMock(name="setup_vram_monitor")
         self.obj.log_to_audit = MagicMock()
 
     # -- _seed_builtin_protocol_presets --------------------------------------
@@ -1764,6 +1765,62 @@ class TestOnVisionModelChanged(unittest.TestCase):
             self.obj._on_vision_model_changed("")
             from tabs.settings_tab import CONFIG
             self.assertEqual(CONFIG.get("vision_model"), "")
+
+# ===========================================================================
+# Tests — Speculative Drafting Settings
+# ===========================================================================
+
+class TestSpeculativeDraftingSettings(unittest.TestCase):
+    """Unit tests for speculative drafting configuration in tabs/settings_tab.py."""
+
+    def setUp(self):
+        self.obj = _make_full_settings()
+        self.obj.setup_vram_monitor = MagicMock(name="setup_vram_monitor")
+        self.obj.log_to_audit = MagicMock()
+
+    @patch("tabs.settings_tab.save_settings")
+    @patch("tabs.settings_tab.save_identity")
+    @patch("tabs.settings_tab.QMessageBox")
+    def test_save_settings_persists_speculative_drafting_fields(
+        self, _qmb, _ident, _save
+    ):
+        """save_settings() reads speculative drafting controls and updates CONFIG."""
+        import tabs.settings_tab as st
+
+        self.obj.chk_speculative_drafting = MagicMock()
+        self.obj.chk_speculative_drafting.isChecked.return_value = True
+
+        self.obj.speculative_draft_model_input = MagicMock()
+        self.obj.speculative_draft_model_input.text.return_value = "qwen2.5:0.5b"
+
+        self.obj.speculative_draft_provider_combo = MagicMock()
+        self.obj.speculative_draft_provider_combo.currentData.return_value = "local_llm"
+
+        self.obj.speculative_verifier_provider_combo = MagicMock()
+        self.obj.speculative_verifier_provider_combo.currentData.return_value = "local_llm"
+
+        with patch.dict("tabs.settings_tab.CONFIG", {}, clear=False):
+            self.obj.save_settings()
+            self.assertTrue(st.CONFIG.get("speculative_drafting_enabled"))
+            self.assertEqual(st.CONFIG.get("speculative_draft_model"), "qwen2.5:0.5b")
+            self.assertEqual(st.CONFIG.get("speculative_draft_provider"), "local_llm")
+            self.assertEqual(st.CONFIG.get("speculative_verifier_provider"), "local_llm")
+
+    def test_sys_config_group_creates_speculative_controls(self):
+        """_create_sys_config_group() instantiates speculative drafting controls."""
+        with patch.dict("tabs.settings_tab.CONFIG", {
+            "speculative_drafting_enabled": True,
+            "speculative_draft_model": "test-draft-model",
+            "speculative_draft_provider": "local_llm",
+            "speculative_verifier_provider": "local_llm",
+        }, clear=False):
+            group = self.obj._create_sys_config_group()
+            self.assertIsNotNone(group)
+            self.assertTrue(self.obj.chk_speculative_drafting.isChecked())
+            self.assertEqual(self.obj.speculative_draft_model_input.text(), "test-draft-model")
+            self.assertEqual(self.obj.speculative_draft_provider_combo.currentData(), "local_llm")
+            self.assertEqual(self.obj.speculative_verifier_provider_combo.currentData(), "local_llm")
+
 
 if __name__ == "__main__":
     unittest.main()

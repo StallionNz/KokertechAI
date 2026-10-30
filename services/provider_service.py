@@ -76,6 +76,25 @@ import re
 _SENTINEL_PATTERN = re.compile(r"^\s*Example\s+\d+\b", re.IGNORECASE)
 
 
+def compute_model_input_budget(model_name: Optional[str]) -> int:
+    """Compute the safe CHARACTER budget for the model's full input.
+
+    More-specific tags (e.g. ``qwen2.5-0.5b``) come BEFORE generic
+    (``qwen``) so a small-context model is correctly sized to 1024,
+    not 8192. Unknown models get a conservative 4096-token default.
+    """
+    if not model_name:
+        max_tokens = 4096
+    else:
+        m = model_name.lower()
+        max_tokens = 4096  # safe unknown default
+        for tag, budget in _MODEL_INPUT_TOKEN_BUDGETS:
+            if tag in m:
+                max_tokens = budget
+                break
+    return int(max_tokens * 4 * _SAFE_INPUT_MARGIN)
+
+
 class ProviderService:
     """Owns AI provider + mtime-keyed JSON cache + 3-layer safety guards."""
 
@@ -197,22 +216,8 @@ class ProviderService:
     # ── Layer B: pre-flight token-budget guard (per Decision 8) ──────────
 
     def model_input_budget(self, model_name: Optional[str]) -> int:
-        """Compute the safe CHARACTER budget for the model's full input.
-
-        More-specific tags (e.g. ``qwen2.5-0.5b``) come BEFORE generic
-        (``qwen``) so a small-context model is correctly sized to 1024,
-        not 8192. Unknown models get a conservative 4096-token default.
-        """
-        if not model_name:
-            max_tokens = 4096
-        else:
-            m = model_name.lower()
-            max_tokens = 4096  # safe unknown default
-            for tag, budget in _MODEL_INPUT_TOKEN_BUDGETS:
-                if tag in m:
-                    max_tokens = budget
-                    break
-        return int(max_tokens * 4 * _SAFE_INPUT_MARGIN)
+        """Compute the safe CHARACTER budget for the model's full input."""
+        return compute_model_input_budget(model_name)
 
     # ── Layer C: post-flight sentinel detection (per Decision 8) ─────────
 
@@ -389,7 +394,7 @@ class ProviderService:
 
     # ── Sprint 15: Provider health check ──
 
-    def provider_health_check(self) -> dict:
+    def provider_health_check(self, run_benchmark: bool = True) -> dict:
         """Run a health check on the active provider and return diagnostics.
 
         Returns a dict with: ok, provider, model_loaded, model_name,
@@ -399,7 +404,10 @@ class ProviderService:
         provider = getattr(self, "provider", None)
         if provider is not None and hasattr(provider, "health_check"):
             try:
-                return provider.health_check()
+                try:
+                    return provider.health_check(run_benchmark=run_benchmark)
+                except TypeError:
+                    return provider.health_check()
             except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError) as e:
                 return {"ok": False, "error": str(e),
                         "provider": self._active_provider_name}

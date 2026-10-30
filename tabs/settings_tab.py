@@ -246,6 +246,26 @@ class SettingsTabMixin:
         btn_apply_vision.clicked.connect(lambda: self._on_vision_model_changed(self.vision_model_combo.currentText()))
         vision_model_row.addWidget(btn_apply_vision)
         layout.addRow('Vision Model:', vision_model_row)
+        self.chk_speculative_drafting = QCheckBox('Enable speculative drafting (two-stage draft + verify)')
+        self.chk_speculative_drafting.setChecked(CONFIG.get('speculative_drafting_enabled', False))
+        layout.addRow('Speculative Drafting:', self.chk_speculative_drafting)
+        self.speculative_draft_model_input = QLineEdit(CONFIG.get('speculative_draft_model', ''))
+        self.speculative_draft_model_input.setPlaceholderText('e.g. qwen2.5:0.5b')
+        layout.addRow('Speculative Draft Model:', self.speculative_draft_model_input)
+        self.speculative_draft_provider_combo = QComboBox()
+        self.speculative_draft_provider_combo.addItem('Local LLM (GGUF)', 'local_llm')
+        cur_dp = CONFIG.get('speculative_draft_provider', 'local_llm')
+        dp_idx = self.speculative_draft_provider_combo.findData(cur_dp)
+        if isinstance(dp_idx, int) and not isinstance(dp_idx, bool) and dp_idx >= 0:
+            self.speculative_draft_provider_combo.setCurrentIndex(dp_idx)
+        layout.addRow('Draft Provider:', self.speculative_draft_provider_combo)
+        self.speculative_verifier_provider_combo = QComboBox()
+        self.speculative_verifier_provider_combo.addItem('Local LLM (GGUF)', 'local_llm')
+        cur_vp = CONFIG.get('speculative_verifier_provider', 'local_llm')
+        vp_idx = self.speculative_verifier_provider_combo.findData(cur_vp)
+        if isinstance(vp_idx, int) and not isinstance(vp_idx, bool) and vp_idx >= 0:
+            self.speculative_verifier_provider_combo.setCurrentIndex(vp_idx)
+        layout.addRow('Verifier Provider:', self.speculative_verifier_provider_combo)
         self.setting_theme_combo = QComboBox()
         all_themes = get_all_themes()
         for name in sorted(all_themes.keys()):
@@ -2661,6 +2681,14 @@ class SettingsTabMixin:
         CONFIG["desire_model_name"] = self.desire_model_input.text().strip()
         CONFIG["auditor_model_name"] = self.auditor_model_input.text().strip()
         CONFIG["vision_model"] = self.vision_model_combo.currentText().strip()
+        if hasattr(self, 'chk_speculative_drafting'):
+            CONFIG["speculative_drafting_enabled"] = self.chk_speculative_drafting.isChecked()
+        if hasattr(self, 'speculative_draft_model_input'):
+            CONFIG["speculative_draft_model"] = self.speculative_draft_model_input.text().strip()
+        if hasattr(self, 'speculative_draft_provider_combo'):
+            CONFIG["speculative_draft_provider"] = self.speculative_draft_provider_combo.currentData() or "local_llm"
+        if hasattr(self, 'speculative_verifier_provider_combo'):
+            CONFIG["speculative_verifier_provider"] = self.speculative_verifier_provider_combo.currentData() or "local_llm"
         if hasattr(self, "discovery_url_input"):
             url = self.discovery_url_input.text().strip()
             if url:

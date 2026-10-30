@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -119,6 +120,53 @@ class TestFastAPIChatEndpoints(unittest.TestCase):
         self.assertIn("Chunk 1", resp.text)
         self.assertIn("[DONE]", resp.text)
 
+    def test_chat_stream_get_endpoint(self):
+        """GET /api/v2/chat/stream?text=... supports SSE EventSource clients."""
+        mock_provider = MagicMock()
+        mock_provider.chat_completion_stream.return_value = [
+            {"content": "Get Chunk A "},
+            {"content": "Get Chunk B"},
+        ]
+
+        with patch("kokerpro_fastapi.get_provider", return_value=mock_provider):
+            resp = self.client.get("/api/v2/chat/stream?text=Get+Stream+Test")
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("text/event-stream", resp.headers.get("content-type", ""))
+        self.assertIn("Get Chunk A", resp.text)
+        self.assertIn("[DONE]", resp.text)
+
+    def test_concurrent_health_during_chat_stream(self):
+        """Verify GET /api/v2/health responds while /api/v2/chat/stream is actively streaming."""
+        stream_started = threading.Event()
+        proceed_event = threading.Event()
+
+        def slow_generator(messages):
+            stream_started.set()
+            proceed_event.wait(timeout=2.0)
+            yield {"content": "Delayed token"}
+
+        mock_provider = MagicMock()
+        mock_provider.chat_completion_stream.side_effect = slow_generator
+
+        with patch("kokerpro_fastapi.get_provider", return_value=mock_provider):
+            with self.client.stream("POST", "/api/v2/chat/stream", json={"text": "Test"}) as stream_resp:
+                self.assertEqual(stream_resp.status_code, 200)
+                self.assertTrue(stream_started.wait(timeout=2.0))
+                health_resp = self.client.get("/api/v2/health")
+                self.assertEqual(health_resp.status_code, 200)
+                proceed_event.set()
+                lines = list(stream_resp.iter_lines())
+                self.assertTrue(any("Delayed token" in line for line in lines))
+
+    def test_dashboard_renders_streaming_chat_app(self):
+        """GET / returns HTML dashboard wired with Alpine streaming client."""
+        resp = self.client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("dashboardApp()", resp.text)
+        self.assertIn("sendChat()", resp.text)
+        self.assertIn("/api/v2/chat/stream", resp.text)
+
 
 class TestFastAPIClassificationAndSettings(unittest.TestCase):
     """Test intent classification and configuration endpoints."""
@@ -164,6 +212,23 @@ class TestFastAPIClassificationAndSettings(unittest.TestCase):
         self.assertIn("active_theme", updated)
         self.assertNotIn("malicious_injected_key", updated)
         mock_save.assert_called_once()
+
+    def test_settings_post_type_guard_rejects_corrupted_types(self):
+        """POST /api/v2/settings rejects mismatched types per Invariant 4."""
+        from config import CONFIG
+        original_limit = CONFIG.get("vram_limit_mb")
+        try:
+            with patch("kokerpro_fastapi.save_settings") as mock_save:
+                resp = self.client.post("/api/v2/settings", json={
+                    "settings": {"vram_limit_mb": "not_an_int"}
+                })
+            self.assertEqual(resp.status_code, 200)
+            # vram_limit_mb should NOT be updated because type is str instead of int
+            self.assertNotIn("vram_limit_mb", resp.json()["settings"])
+            mock_save.assert_not_called()
+        finally:
+            if original_limit is not None:
+                CONFIG["vram_limit_mb"] = original_limit
 
 
 class TestFastAPIMemoryAndHTMX(unittest.TestCase):
@@ -267,6 +332,24 @@ class TestFastAPIPluginEndpoints(unittest.TestCase):
         resp = self.client.post("/api/v2/plugins/NON_EXISTENT_XYZ/execute", json={"params": {}})
         self.assertEqual(resp.status_code, 404)
 
+    def test_plugin_execute_requires_auth_when_token_configured(self):
+        """POST /api/v2/plugins/{name}/execute enforces auth token if web_api_token is set."""
+        from config import CONFIG
+        with patch.dict(CONFIG, {"web_api_token": "secret_vault_token_42"}):
+            # Unauthorized call fails with 401
+            resp_no_auth = self.client.post("/api/v2/plugins/SYSTEM_STATUS/execute", json={"params": {}})
+            self.assertEqual(resp_no_auth.status_code, 401)
+
+            # Authorized call with Bearer token passes
+            with patch("kokerpro_fastapi.plugin_registry.execute", return_value="Result: OK"):
+                resp_auth = self.client.post(
+                    "/api/v2/plugins/SYSTEM_STATUS/execute",
+                    json={"params": {}},
+                    headers={"Authorization": "Bearer secret_vault_token_42"},
+                )
+            self.assertEqual(resp_auth.status_code, 200)
+            self.assertEqual(resp_auth.json()["result"], "Result: OK")
+
 
 class TestFastAPIGraphEndpoints(unittest.TestCase):
     """Test /api/v2/graph endpoints."""
@@ -339,6 +422,22 @@ class TestFastAPIGraphEndpoints(unittest.TestCase):
         self.assertEqual(data["start_node_id"], 1)
         self.assertEqual(len(data["nodes"]), 1)
 
+    def test_graph_export_nodes_csv(self):
+        """GET /api/v2/graph/export/nodes.csv returns text/csv with node headers."""
+        resp = self.client.get("/api/v2/graph/export/nodes.csv")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("text/csv", resp.headers.get("content-type", ""))
+        self.assertIn('attachment; filename="knowledge_graph_nodes.csv"', resp.headers.get("content-disposition", ""))
+        self.assertTrue(resp.text.startswith("id,type,importance,content"))
+
+    def test_graph_export_edges_csv(self):
+        """GET /api/v2/graph/export/edges.csv returns text/csv with edge headers."""
+        resp = self.client.get("/api/v2/graph/export/edges.csv")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("text/csv", resp.headers.get("content-type", ""))
+        self.assertIn('attachment; filename="knowledge_graph_edges.csv"', resp.headers.get("content-disposition", ""))
+        self.assertTrue(resp.text.startswith("id,source_id,target_id,relation_type,weight"))
+
 
 class TestFastAPILogsAndHTMX(unittest.TestCase):
     """Test logs endpoints and additional HTMX partial views."""
@@ -379,6 +478,8 @@ class TestFastAPILogsAndHTMX(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertIn("Core Nodes", resp.text)
         self.assertIn("Memory Links", resp.text)
+        self.assertIn("/api/v2/graph/export/nodes.csv", resp.text)
+        self.assertIn("/api/v2/graph/export/edges.csv", resp.text)
 
     def test_htmx_logs_summary(self):
         """GET /htmx/logs returns log stream HTML fragment."""
@@ -389,6 +490,28 @@ class TestFastAPILogsAndHTMX(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertIn("Live Session Logs", resp.text)
         self.assertIn("Log test event", resp.text)
+
+    def test_dashboard_offline_vendor_assets(self):
+        """GET / returns dashboard referencing local /static/vendor assets."""
+        resp = self.client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("/static/vendor/htmx.min.js", resp.text)
+        self.assertIn("/static/vendor/alpine.min.js", resp.text)
+        self.assertIn("/static/vendor/tailwind.min.js", resp.text)
+
+    def test_static_vendor_assets_served_locally(self):
+        """Static vendor assets (htmx, alpine, tailwind) return 200 OK from local mount."""
+        resp_htmx = self.client.get("/static/vendor/htmx.min.js")
+        self.assertEqual(resp_htmx.status_code, 200)
+        self.assertGreater(len(resp_htmx.content), 1000)
+
+        resp_alpine = self.client.get("/static/vendor/alpine.min.js")
+        self.assertEqual(resp_alpine.status_code, 200)
+        self.assertGreater(len(resp_alpine.content), 1000)
+
+        resp_tailwind = self.client.get("/static/vendor/tailwind.min.js")
+        self.assertEqual(resp_tailwind.status_code, 200)
+        self.assertGreater(len(resp_tailwind.content), 1000)
 
 
 if __name__ == "__main__":

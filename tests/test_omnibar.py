@@ -11,6 +11,7 @@ Tests:
 - Key navigation (Arrow Up/Down, Enter, Escape).
 """
 
+import subprocess
 import sys
 import unittest
 from unittest.mock import MagicMock
@@ -19,7 +20,8 @@ from PyQt6.QtGui import QKeyEvent
 from PyQt6.QtWidgets import QApplication, QWidget
 
 from config import CONFIG
-from tabs.mini_hud import MiniHudDialog, OmniAction, fuzzy_score, score_action
+from scripts.safe_subprocess import MemoryLimitExceeded, kill_process_tree, run_with_limits
+from tabs.mini_hud import CommandWorker, MiniHudDialog, OmniAction, fuzzy_score, score_action
 
 app = QApplication.instance()
 if app is None:
@@ -175,3 +177,70 @@ class TestOmniRegistryAndActions(unittest.TestCase):
         self.dialog.set_palette_mode()
         self.assertEqual(self.dialog.input_edit.text(), ">")
         self.assertTrue(self.dialog.action_list.isVisible())
+
+
+class TestCommandWorkerSubprocessHardening(unittest.TestCase):
+    """REGRESSION GUARD for CommandWorker process lifecycle and timeout hardening.
+
+    Invariant: CommandWorker in tabs/mini_hud.py must execute shell commands
+    via scripts.safe_subprocess.run_with_limits to guarantee process tree cleanup
+    and prevent orphaned zombie processes on Windows per Invariant 9.
+    """
+
+    def test_command_worker_success(self):
+        worker = CommandWorker("echo omnibar_test_ok", timeout=5)
+        outputs = []
+        worker.output_signal.connect(lambda out, code: outputs.append((out, code)))
+        worker.run()
+        self.assertEqual(len(outputs), 1)
+        self.assertIn("omnibar_test_ok", outputs[0][0])
+        self.assertEqual(outputs[0][1], 0)
+
+    def test_command_worker_timeout_signal(self):
+        errors = []
+        worker = CommandWorker("echo slow", timeout=1)
+        worker.error_signal.connect(lambda err: errors.append(err))
+
+        fake_timeout = subprocess.TimeoutExpired(cmd="echo slow", timeout=1)
+        with unittest.mock.patch("scripts.safe_subprocess.run_with_limits", side_effect=fake_timeout):
+            worker.run()
+
+        self.assertEqual(len(errors), 1)
+        self.assertIn("timed out after 1s", errors[0])
+
+    def test_command_worker_memory_limit_signal(self):
+        errors = []
+        worker = CommandWorker("big_mem", timeout=5)
+        worker.error_signal.connect(lambda err: errors.append(err))
+
+        fake_mem = MemoryLimitExceeded(cmd="big_mem", memory_mb=256, rss_mb=300)
+        with unittest.mock.patch("scripts.safe_subprocess.run_with_limits", side_effect=fake_mem):
+            worker.run()
+
+        self.assertEqual(len(errors), 1)
+        self.assertIn("Memory limit exceeded", errors[0])
+
+    def test_kill_process_tree_protects_current_pid(self):
+        """ANTI-FRAGILITY: Invariant 9 prohibits terminating os.getpid()."""
+        import os
+        result = kill_process_tree(os.getpid())
+        self.assertFalse(result)
+
+    def test_run_with_limits_shell_support(self):
+        """Verify run_with_limits correctly supports shell=True execution."""
+        proc = run_with_limits("echo shell_test_success", shell=True, timeout=5)  # noqa: S604
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("shell_test_success", proc.stdout)
+
+    def test_execute_command_blocks_destructive_via_guard(self):
+        """ANTI-FRAGILITY: MiniHUD omnibar screens commands through CommandPolicyGuard."""
+        from tabs.mini_hud import MiniHudDialog
+        dialog = MiniHudDialog()
+        completed = []
+        dialog._on_action_completed = lambda act, msg, is_success=True: completed.append((act, msg, is_success))
+        dialog._execute_command("format C:")
+        self.assertEqual(len(completed), 1)
+        self.assertEqual(completed[0][0], "cmd")
+        self.assertIn("Blocked by CommandPolicyGuard", completed[0][1])
+        self.assertFalse(completed[0][2])
+

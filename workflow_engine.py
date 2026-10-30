@@ -19,7 +19,6 @@ logger = get_logger(name="WorkflowEngine")
 
 
 import json
-import concurrent.futures
 
 class WorkflowStep:
     """
@@ -287,16 +286,31 @@ def _run_single_step_timed(step: WorkflowStep) -> StepResult:
     if not timeout or timeout <= 0:
         return _run_single_step(step)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(_run_single_step, step)
-        try:
-            return future.result(timeout=float(timeout))
-        except concurrent.futures.TimeoutError:
-            return StepResult(
-                step_name=getattr(step, "name", ""),
-                status="failed",
-                error=f"Step '{getattr(step, 'name', '')}' timed out after {timeout}s",
-            )
+    holder: Dict[str, StepResult] = {}
+
+    def _target():
+        holder["result"] = _run_single_step(step)
+
+    worker = threading.Thread(
+        target=_target,
+        daemon=True,
+        name=f"wf-step-{getattr(step, 'name', '')}",
+    )
+    worker.start()
+    worker.join(timeout=float(timeout))
+    if worker.is_alive():
+        res = StepResult(
+            step_name=getattr(step, "name", ""),
+            status="failed",
+            error=f"Step '{getattr(step, 'name', '')}' timed out after {timeout}s",
+        )
+        res.timed_out = True
+        return res
+    return holder.get("result") or StepResult(
+        step_name=getattr(step, "name", ""),
+        status="failed",
+        error="Step exited without result",
+    )
 
 
 def execute_step(step: WorkflowStep) -> StepResult:
@@ -311,7 +325,7 @@ def execute_step(step: WorkflowStep) -> StepResult:
     last_res = None
     for attempt in range(attempts):
         res = _run_single_step_timed(step)
-        if res.status == "success":
+        if res.status == "success" or getattr(res, "timed_out", False):
             return res
         last_res = res
         if attempt < attempts - 1 and retry_delay > 0:
@@ -371,26 +385,33 @@ def execute_workflow(workflow, progress_callback=None, stop_event=None):
         threads = []
         lock = threading.Lock()
         completed_names = set()
+        timed_out_names = set()
 
         def _run_step(s):
             sr = execute_step(s)
             with lock:
-                step_results.append(sr)
-                completed_names.add(s.name)
+                if s.name not in timed_out_names:
+                    step_results.append(sr)
+                    completed_names.add(s.name)
 
         for s in workflow.steps:
             t = threading.Thread(target=_run_step, args=(s,), daemon=True)
             threads.append((t, s))
             t.start()
 
-        for t, s in threads:
-            step_timeout = getattr(s, "timeout", None) or 30
-            t.join(timeout=step_timeout)
+        # Wall-clock deadline bounding: do not sum timeouts sequentially
+        max_timeout = max((getattr(s, "timeout", None) or 30) for s in workflow.steps) if workflow.steps else 30
+        deadline = time.time() + max_timeout
+        for t, _ in threads:
+            remaining = max(0.0, deadline - time.time())
+            t.join(timeout=remaining)
 
         # Fill in any missing/timed-out results with failure status under lock
         with lock:
             for s in workflow.steps:
                 if s.name not in completed_names:
+                    timed_out_names.add(s.name)
+                    completed_names.add(s.name)
                     timeout_val = getattr(s, "timeout", None) or 30
                     step_results.append(
                         StepResult(

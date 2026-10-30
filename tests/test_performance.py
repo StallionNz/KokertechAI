@@ -71,13 +71,16 @@ class TestDynamicNCtx(unittest.TestCase):
         self.assertLessEqual(_resolve_n_ctx("models/command-r-plus.gguf", 0), 131072)
 
     def test_gpu_layers_auto(self):
-        self.skipTest("_resolve_n_gpu_layers not implemented in ai_base.py")
+        from ai_base import _resolve_n_gpu_layers
+        self.assertEqual(_resolve_n_gpu_layers("models/qwen2.5-0.5b.gguf", 0, auto=True), 24)
 
     def test_gpu_layers_respects_explicit(self):
-        self.skipTest("_resolve_n_gpu_layers not implemented in ai_base.py")
+        from ai_base import _resolve_n_gpu_layers
+        self.assertEqual(_resolve_n_gpu_layers("models/qwen2.5-0.5b.gguf", 13, auto=False), 13)
 
     def test_gpu_layers_auto_disabled(self):
-        self.skipTest("_resolve_n_gpu_layers not implemented in ai_base.py")
+        from ai_base import _resolve_n_gpu_layers
+        self.assertEqual(_resolve_n_gpu_layers("models/qwen2.5-0.5b.gguf", 0, auto=False), 0)
 
 
 class TestKVCachePrefixReuse(unittest.TestCase):

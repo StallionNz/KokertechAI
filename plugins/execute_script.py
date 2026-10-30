@@ -60,7 +60,8 @@ def execute(intent_json):
         or intent_json.get("python")
         or ""
     )
-    use_sandbox = intent_json.get("sandbox", False)
+    default_sandbox = bool(CONFIG.get("sandbox_prefer_docker", False)) if isinstance(CONFIG, dict) else False
+    use_sandbox = intent_json.get("sandbox", default_sandbox)
     timeout = intent_json.get("timeout", 30)
     image = intent_json.get("image", "python:3.11-slim")
 

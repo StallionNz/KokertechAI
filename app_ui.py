@@ -1452,6 +1452,11 @@ class AppUIMixin:
         card_layout.addWidget(btn_approve)
         self.suggestions_content_layout.insertWidget(self.suggestions_content_layout.count() - 1, card)
         card.show()
+        if hasattr(self, "prompt_chips_bar") and self.prompt_chips_bar and pred_text:
+            current_chips = getattr(self.prompt_chips_bar, "_active_chips", [])
+            if pred_text not in current_chips:
+                new_chips = [pred_text] + [c for c in current_chips if c != pred_text][:3]
+                self.prompt_chips_bar.set_chips(new_chips)
 
     def _apply_default_window_geometry(self):
         """Size and position the window optimally based on available screen geometry.

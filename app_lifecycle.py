@@ -1076,10 +1076,8 @@ class AppLifecycleMixin:
                 if not args:
                     self._safe_emit_audit("No API daemon command configured. Skipping daemon boot.")
                     return
-                if os.name == 'nt':
-                    self.controller.api_process = subprocess.Popen(args, creationflags=0x08000000, env=env)
-                else:
-                    self.controller.api_process = subprocess.Popen(args, env=env)
+                cf = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == 'nt' else 0
+                self.controller.api_process = subprocess.Popen(args, creationflags=cf, env=env)
             except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, IndexError) as e:
                 self._safe_emit_audit(f"Daemon boot fault: {e}")
 
@@ -1197,9 +1195,9 @@ class AppLifecycleMixin:
         self.worker.start()
 
     def _on_stream_token(self, token):
-        """Handle an incoming stream token — strip protocol XML tags, buffer
+        """Handle an incoming stream token -- strip protocol XML tags, buffer
         the cleaned text, and show progressively in the thinking display.
-        The “Show raw stream” toggle only affects what’s shown *after*
+        The "Show raw stream" toggle only affects what's shown *after*
         completion; during streaming we always show tokens so the user sees
         live progress.
         """
@@ -1736,6 +1734,12 @@ class AppLifecycleMixin:
                 self.log_to_audit(f"Dispatched action: {action_name}")
                 res = kokertech_bridge.handle_ai_intent(cmd)
                 self.chat_display.append(f"<b>Result:</b><br>{res}<br><hr>")
+                if CONFIG.get("autonomous_tool_continuation", False) and not getattr(self, "_in_tool_continuation", False):
+                    self._trigger_tool_continuation(action_name, res)
+                else:
+                    self._in_tool_continuation = False
+        else:
+            self._in_tool_continuation = False
 
         has_error = bool(ai_data.get("error"))
         if not has_error and self.chk_desire_engine.isChecked():
@@ -1766,6 +1770,63 @@ class AppLifecycleMixin:
         # restarts. Done last so all post-processing (auditor, desire engine,
         # TTS, command dispatch) has had a chance to append to chat_display.
         self._schedule_chat_history_save()
+
+    def _trigger_tool_continuation(self, action_name: str, result: str):
+        """Trigger an autonomous single-step continuation turn to formulate a response from tool observations."""
+        self._in_tool_continuation = True
+        orig_req = getattr(self, "last_user_text", "")
+        continuation_prompt = (
+            f"[SYSTEM TOOL OBSERVATION ({action_name})]\n{str(result)[:2000]}\n\n"
+            f"Based on the tool output above and the conversation context, please provide the final response to the user's request: {orig_req}"
+        )
+        self._response_start_time = time.time()
+        self._cancel_event = threading.Event()
+        self._raw_stream_buffer = ""
+        self._last_parsed_thinking = ""
+        self._stream_token_count = 0
+        self._gen_token_count = 0
+        self._gen_first_token_time = None
+        self._gen_last_token_time = None
+        if hasattr(self, "thinking_display") and self.thinking_display:
+            self.thinking_display.clear()
+        if hasattr(self, "_begin_streaming_response"):
+            self._begin_streaming_response()
+
+        prev_kc = getattr(self, "_active_keepalive", None)
+        if prev_kc is not None and hasattr(prev_kc, "done"):
+            prev_kc.done()
+        from keepalive_helper import KeepaliveContext
+        kc = KeepaliveContext(
+            button=getattr(self, "btn_send", None),
+            log_callback=self.log_to_audit,
+        )
+        self._active_keepalive = kc
+        kc.set_btn_text("⏳ Processing tool output...")
+        kc.start_keepalive("processing", 30000)
+
+        from workers import AIWorker
+        self.worker = AIWorker(self.controller, continuation_prompt, cancel_event=self._cancel_event)
+        self.worker.reply_signal.connect(self.handle_ai_response)
+        self.worker.log_signal.connect(self.log_to_audit)
+        if hasattr(self, "_update_progress_step"):
+            self.worker.log_signal.connect(self._update_progress_step)
+        if hasattr(self, "_connect_log_signal"):
+            self._connect_log_signal()
+        self.worker.stream_signal.connect(self._on_stream_token)
+
+        def _drop_slot_when_done():
+            kc.done()
+            if self._active_keepalive is kc:
+                self._active_keepalive = None
+            self._in_tool_continuation = False
+
+        self.worker.finished.connect(kc.done)
+        self.worker.finished.connect(_drop_slot_when_done)
+        if hasattr(self, "_show_typing_indicator"):
+            self._show_typing_indicator()
+        if hasattr(self, "btn_stop") and self.btn_stop:
+            self.btn_stop.show()
+        self.worker.start()
 
     def _save_window_geometry(self):
         """Save window geometry (position, size, maximized state) to CONFIG.

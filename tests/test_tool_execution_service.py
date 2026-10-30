@@ -145,18 +145,57 @@ class TestCommandPolicyGuard:
         code1 = "import os\nos.system('dir')"
         risk, reason = guard.screen_python_code(code1)
         assert risk == RiskLevel.DESTRUCTIVE
-        assert "os.system" in reason
+        assert "system" in reason
 
         # shutil.rmtree
         code2 = "import shutil\nshutil.rmtree('/tmp')"
         risk, reason = guard.screen_python_code(code2)
         assert risk == RiskLevel.DESTRUCTIVE
-        assert "shutil.rmtree" in reason
+        assert "rmtree" in reason
+
+        # Direct import: from shutil import rmtree
+        code3 = "from shutil import rmtree\nrmtree('/tmp')"
+        risk, reason = guard.screen_python_code(code3)
+        assert risk == RiskLevel.DESTRUCTIVE
+        assert "rmtree" in reason
+
+        # Aliased direct import: from shutil import rmtree as wipe
+        code4 = "from shutil import rmtree as wipe\nwipe('/tmp')"
+        risk, reason = guard.screen_python_code(code4)
+        assert risk == RiskLevel.DESTRUCTIVE
+        assert "rmtree" in reason
+
+        # Aliased module import: import shutil as sh
+        code5 = "import shutil as sh\nsh.rmtree('/tmp')"
+        risk, reason = guard.screen_python_code(code5)
+        assert risk == RiskLevel.DESTRUCTIVE
+        assert "rmtree" in reason
+
+        # Direct import from os: from os import system
+        code6 = "from os import system\nsystem('calc')"
+        risk, reason = guard.screen_python_code(code6)
+        assert risk == RiskLevel.DESTRUCTIVE
+        assert "system" in reason
+
+        # exec / eval
+        code7 = "exec('import os; os.system(1)')"
+        risk, reason = guard.screen_python_code(code7)
+        assert risk == RiskLevel.DESTRUCTIVE
+        assert "exec" in reason
 
     def test_screen_python_code_ast_safe(self):
         guard = CommandPolicyGuard()
         code = "print('Hello world!')\nx = [i**2 for i in range(10)]\nprint(sum(x))"
         risk, _ = guard.screen_python_code(code)
+        assert risk == RiskLevel.SAFE
+
+        # REGRESSION GUARD: List/set remove and platform.system must not be falsely flagged
+        code_remove = "items = [1, 2, 3]\nitems.remove(2)"
+        risk, _ = guard.screen_python_code(code_remove)
+        assert risk == RiskLevel.SAFE
+
+        code_platform = "import platform\nsys_name = platform.system()"
+        risk, _ = guard.screen_python_code(code_platform)
         assert risk == RiskLevel.SAFE
 
     def test_screen_python_syntax_error(self):
@@ -206,6 +245,12 @@ class TestPathContainment:
     def test_path_containment_empty(self, tmp_path):
         service = ToolExecutionService(workspace=str(tmp_path))
         assert service.check_path_containment("") is False
+
+    def test_path_containment_root_rejected_by_default(self, tmp_path):
+        service = ToolExecutionService(workspace=str(tmp_path))
+        # Root equality forbidden by default per Invariant 7
+        assert service.check_path_containment(str(tmp_path)) is False
+        assert service.check_path_containment(str(tmp_path), allow_root=True) is True
 
 
 class TestExecuteSandboxedCommand:

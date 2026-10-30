@@ -21,13 +21,16 @@ Keyboard shortcuts:
     kill -HUP <pid> — Unix: same graceful shutdown path (SIGHUP handler)
 """
 
+import hmac
 import json
 import sys
 import threading
 import time
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
+from urllib.parse import urlparse
 
+from config import CONFIG
 from logging_config import get_logger
 from plugin_registry import registry
 
@@ -38,6 +41,9 @@ logger = get_logger(name="MCPServer")
 _http_server = None
 _http_server_thread = None
 _http_server_running = False
+
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+_MAX_CONTENT_LENGTH = 10 * 1024 * 1024  # 10 MB cap
 
 
 def _plugin_to_mcp_tool(cmd, meta):
@@ -123,11 +129,67 @@ def handle_jsonrpc(request_body):
 
 
 class _MCPHandler(BaseHTTPRequestHandler):
-    """HTTP request handler that dispatches JSON-RPC requests."""
+    """HTTP request handler that dispatches JSON-RPC requests with DNS-rebinding & Origin defense."""
+
+    def _authenticate(self):
+        """Validate Host, Origin, and optional mcp_api_key before processing requests.
+
+        Returns (allowed: bool, status_code: int, message: str).
+        """
+        raw_host = (self.headers.get("Host") or "").strip().lower()
+        if raw_host:
+            if raw_host.startswith("["):
+                host_only = raw_host.split("]")[0] + "]"
+            else:
+                host_only = raw_host.split(":")[0]
+            if host_only not in _LOOPBACK_HOSTS:
+                logger.warning(f"MCP HTTP request rejected: untrusted Host header '{raw_host}'")
+                return False, 403, "Forbidden: untrusted Host header"
+
+        raw_origin = (self.headers.get("Origin") or "").strip().lower()
+        if raw_origin and raw_origin != "null":
+            parsed = urlparse(raw_origin)
+            origin_host = (parsed.hostname or "").lower()
+            if origin_host not in _LOOPBACK_HOSTS:
+                logger.warning(f"MCP HTTP request rejected: cross-origin '{raw_origin}'")
+                return False, 403, "Forbidden: cross-origin request rejected"
+
+        expected_key = str(CONFIG.get("mcp_api_key", "") or "").strip() if isinstance(CONFIG, dict) else ""
+        if expected_key:
+            auth_header = (self.headers.get("Authorization") or "").strip()
+            token = ""
+            if auth_header.lower().startswith("bearer "):
+                token = auth_header[7:].strip()
+            else:
+                token = (self.headers.get("X-API-Key") or "").strip()
+            if not token or not hmac.compare_digest(token, expected_key):
+                return False, 401, "Unauthorized: invalid or missing API key"
+
+        return True, 200, "OK"
 
     def do_POST(self):
-        content_length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(content_length).decode("utf-8")
+        allowed, status_code, reason = self._authenticate()
+        if not allowed:
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            err = json.dumps({"jsonrpc": "2.0", "error": {"code": -32001, "message": reason}, "id": None})
+            self.wfile.write(err.encode("utf-8"))
+            return
+
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+        except (ValueError, TypeError):
+            content_length = 0
+        if content_length < 0 or content_length > _MAX_CONTENT_LENGTH:
+            self.send_response(413)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            err = json.dumps({"jsonrpc": "2.0", "error": {"code": -32600, "message": "Payload too large"}, "id": None})
+            self.wfile.write(err.encode("utf-8"))
+            return
+
+        body = self.rfile.read(content_length).decode("utf-8", errors="replace")
         response = handle_jsonrpc(body)
         if response is None:
             self.send_response(204)
@@ -140,6 +202,9 @@ class _MCPHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format, *args):
         pass  # Suppress HTTP server log output
+
+
+_MCPHTTPHandler = _MCPHandler
 
 
 class _ThreadedHTTPServer(ThreadingMixIn, HTTPServer):

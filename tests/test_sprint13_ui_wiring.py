@@ -281,6 +281,48 @@ class TestExportGraphJson(unittest.TestCase):
             os.unlink(tmp_path)
 
 
+class TestExportGraphCsv(unittest.TestCase):
+    """Test _export_graph_csv writing nodes and edges CSV files."""
+
+    def setUp(self):
+        self.tab = _GraphTabHarness()
+
+    def test_writes_nodes_and_edges_csv(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            nodes_path = os.path.join(tmp_dir, "knowledge_graph_nodes.csv")
+            edges_path = os.path.join(tmp_dir, "knowledge_graph_edges.csv")
+
+            mock_conn = MagicMock()
+            mock_conn.execute.side_effect = [
+                MagicMock(fetchall=lambda: [(1, "concept", 8, "Node A"), (2, "fact", 5, "Node B")]),
+                MagicMock(fetchall=lambda: [(1, 1, 2, "RELATES_TO", 0.9)]),
+            ]
+
+            with patch("memory_vault._get_conn", return_value=mock_conn):
+                with patch("tabs.neural_graph_tab.QFileDialog.getSaveFileName", return_value=(nodes_path, "CSV (*.csv)")):
+                    self.tab._export_graph_csv()
+
+            self.assertTrue(os.path.exists(nodes_path))
+            self.assertTrue(os.path.exists(edges_path))
+
+            with open(nodes_path, "r", encoding="utf-8") as f:
+                content = f.read()
+                self.assertIn("Node A", content)
+                self.assertIn("concept", content)
+
+            with open(edges_path, "r", encoding="utf-8") as f:
+                content = f.read()
+                self.assertIn("RELATES_TO", content)
+
+            self.assertIn("Exported KG to CSV", self.tab._last_audit)
+
+    def test_user_cancels_dialog(self):
+        with patch("memory_vault._get_conn", return_value=MagicMock()):
+            with patch("tabs.neural_graph_tab.QFileDialog.getSaveFileName", return_value=("", "")):
+                self.tab._export_graph_csv()
+        self.assertFalse(getattr(self.tab, "_last_audit", None))
+
+
 class TestImportGraphJson(unittest.TestCase):
     """Test _import_graph_json wiring to memory_vault.import_graph."""
 

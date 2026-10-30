@@ -29,9 +29,8 @@ logger = None  # lazy-imported in methods that need it
 
 FREEFORM_SYSTEM_PROMPT = (
     "You are KokertechAI, the Executive Core for the user.\n"
-    "Respond naturally and conversationally. No special formatting is required.\n"
-    "You can execute actions by responding with JSON inside the conversation "
-    "when appropriate (e.g., {\"action\": \"SEARCH_WEB\", \"query\": \"...\"})."
+    "Respond naturally in plain text. No special formatting is required.\n"
+    "To execute a tool action, respond with JSON specifying the action: {\"action\": \"TOOL_NAME\"}."
 )
 
 STRUCTURED_SYSTEM_PROMPT = (
@@ -212,6 +211,8 @@ class PromptBuilder:
         user_input: str,
         truncate_fn=None,
         msg_cap: int = 1500,
+        model_name: Optional[str] = None,
+        budget: Optional[int] = None,
     ) -> list:
         """Assemble the full messages list for a chat completion.
 
@@ -222,6 +223,8 @@ class PromptBuilder:
             user_input: The latest user message.
             truncate_fn: Optional callable (text, cap) -> text.
             msg_cap: Character cap passed to truncate_fn.
+            model_name: Target model name for dynamic context budget resolution.
+            budget: Explicit character budget override.
 
         Returns:
             List of message dicts ready for the AI provider.
@@ -241,9 +244,33 @@ class PromptBuilder:
             messages.append({"role": "user", "content": user_input})
 
         # Budget eviction: pop the oldest history entry until under budget
-        budget = int(CONFIG.get("prompt_size_budget_chars", 12000))
+        if budget is None:
+            cfg_override = CONFIG.get("prompt_size_budget_chars")
+            if cfg_override is not None:
+                try:
+                    cfg_val = int(cfg_override)
+                    if cfg_val != 12000:
+                        budget = cfg_val
+                except (ValueError, TypeError):
+                    pass  # graceful fallback
+
+            if budget is None:
+                target_model = model_name or CONFIG.get("model_name")
+                if target_model:
+                    try:
+                        from services.provider_service import compute_model_input_budget
+                        budget = compute_model_input_budget(target_model)
+                    except (ImportError, AttributeError):
+                        budget = int(CONFIG.get("prompt_size_budget_chars", 12000))
+                else:
+                    budget = int(CONFIG.get("prompt_size_budget_chars", 12000))
+
         while sum(len(m.get("content", "")) for m in messages) > budget and len(messages) > 2:
-            evicted = messages.pop(1)
+            messages.pop(1)
+            # Keep user/assistant alternation: never leave an orphaned
+            # assistant turn directly after the system message.
+            if len(messages) > 2 and messages[1].get("role") == "assistant":
+                messages.pop(1)
 
         return messages
 

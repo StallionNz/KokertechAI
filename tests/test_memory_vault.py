@@ -1520,6 +1520,99 @@ class TestDeleteMemoryNode(unittest.TestCase):
             self.assertEqual(len(ac_links), 1)
 
 
+class TestUpdateEntryContent(unittest.TestCase):
+    """REGRESSION GUARD for update_entry_content encapsulation in
+    ``memory_vault.update_entry_content`` (FTS5 sync & cache invalidation).
+    """
+
+    def setUp(self):
+        self.test_db_fd, self.test_db_path = tempfile.mkstemp(suffix='.db')
+        os.close(self.test_db_fd)
+        self.original_db_path = memory_vault.DB_PATH
+        memory_vault.DB_PATH = self.test_db_path
+        memory_vault._db_initialized = False
+        memory_vault._clear_connection_pool()
+        memory_vault.ensure_tables_exist()
+
+    def tearDown(self):
+        memory_vault.DB_PATH = self.original_db_path
+        memory_vault._db_initialized = False
+        memory_vault._clear_connection_pool()
+        _cleanup_db(self.test_db_path)
+
+    # pragma: anti-fragility-orphan-ok
+    def test_update_entry_content_core_syncs_fts_and_invalidates_cache_regression(self):
+        """REGRESSION GUARD for update_entry_content core memory updates in
+        ``memory_vault.update_entry_content`` (vault/core.py).
+
+        Locks down:
+            1. Row content is updated in core_memories.
+            2. FTS5 index core_memories_fts old tokens are purged and new tokens indexed.
+            3. Vector matrix cache is invalidated (_vector_matrix_cache.valid == False).
+        """
+        nid = memory_vault.store_memory("apple original concept text", node_type="concept")
+        self.assertGreater(nid, 0)
+
+        # Confirm FTS5 index finds apple
+        self.assertTrue(any(r[0] == nid for r in memory_vault.fts5_search("apple")))
+        self.assertFalse(any(r[0] == nid for r in memory_vault.fts5_search("banana")))
+
+        # Prime vector cache
+        memory_vault._vector_matrix_cache.valid = True
+
+        # Perform update
+        success = memory_vault.update_entry_content(nid, "banana updated concept text", source="core")
+        self.assertTrue(success)
+
+        # FTS5: apple should be gone, banana should be present
+        self.assertFalse(any(r[0] == nid for r in memory_vault.fts5_search("apple")))
+        self.assertTrue(any(r[0] == nid for r in memory_vault.fts5_search("banana")))
+
+        # Vector cache must be invalidated
+        self.assertFalse(memory_vault._vector_matrix_cache.valid)
+
+        # DB row content must match new content
+        with closing(memory_vault._get_conn()) as conn:
+            row = conn.execute("SELECT content FROM core_memories WHERE id = ?", (nid,)).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row[0], "banana updated concept text")
+
+    def test_update_entry_content_episodic_syncs_fts(self):
+        """Verify episodic_journal content update syncs episodic FTS."""
+        eid = memory_vault.store_episodic("alpha episodic summary note")
+        self.assertGreater(eid, 0)
+
+        self.assertTrue(any(r[0] == eid for r in memory_vault.fts5_search("alpha")))
+        self.assertFalse(any(r[0] == eid for r in memory_vault.fts5_search("beta")))
+
+        success = memory_vault.update_entry_content(eid, "beta episodic summary note", source="episodic")
+        self.assertTrue(success)
+
+        self.assertFalse(any(r[0] == eid for r in memory_vault.fts5_search("alpha")))
+        self.assertTrue(any(r[0] == eid for r in memory_vault.fts5_search("beta")))
+
+        with closing(memory_vault._get_conn()) as conn:
+            row = conn.execute("SELECT summary FROM episodic_journal WHERE id = ?", (eid,)).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row[0], "beta episodic summary note")
+
+    def test_update_entry_content_validation(self):
+        """Verify input validation guards on update_entry_content."""
+        self.assertFalse(memory_vault.update_entry_content(0, "valid text", source="core"))
+        self.assertFalse(memory_vault.update_entry_content(-1, "valid text", source="core"))
+        self.assertFalse(memory_vault.update_entry_content("1", "valid text", source="core"))
+
+        with self.assertRaises(ValueError):
+            memory_vault.update_entry_content(1, "", source="core")
+        with self.assertRaises(ValueError):
+            memory_vault.update_entry_content(1, "   ", source="core")
+
+        with self.assertRaises(ValueError):
+            memory_vault.update_entry_content(1, "valid text", source="invalid_source")
+
+        self.assertFalse(memory_vault.update_entry_content(999999, "valid text", source="core"))
+
+
 class TestNeuralMemoryGraphTemporal(unittest.TestCase):
     """REGRESSION GUARD and unit tests for Realm 2: Neural Memory Graph 2.0 (Temporal GraphRAG).
 

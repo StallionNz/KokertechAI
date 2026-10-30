@@ -149,7 +149,7 @@ def _history_svc_factory():
     import os as _os
     inst = HistoryService()
     inst.workspace = _os.getenv("KOKERTECH_WORKSPACE", DEFAULT_WORKSPACE)
-    inst.summary_file = _os.path.join(inst.workspace, "context_summary.txt")
+    inst.summary_file = _os.environ.get("KOKERTECH_TEST_SUMMARY_FILE") or _os.path.join(inst.workspace, "context_summary.txt")
     return inst
 
 

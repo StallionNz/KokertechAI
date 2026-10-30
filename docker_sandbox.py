@@ -265,9 +265,48 @@ def _execute_in_docker(code, config):
         raise RuntimeError(f"Docker execution failed: {e}")
 
 
+def _scrubbed_env() -> dict[str, str]:
+    """Return a copy of os.environ with API keys, tokens, and secrets removed."""
+    sensitive_markers = ("API_KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "PRIVATE_KEY")
+    return {
+        k: v for k, v in os.environ.items()
+        if not any(m in k.upper() for m in sensitive_markers)
+    }
+
+
+class DockerSandbox:
+    """High-level wrapper around execute_code and is_docker_available."""
+
+    def __init__(self, image: str = DEFAULT_IMAGE, memory_limit: str = DEFAULT_MEMORY_LIMIT,
+                 timeout: int = DEFAULT_TIMEOUT, network_disabled: bool = True):
+        self.config = SandboxConfig(
+            image=image,
+            memory_limit=memory_limit,
+            timeout=timeout,
+            network_disabled=network_disabled,
+        )
+
+    @staticmethod
+    def is_available() -> bool:
+        return is_docker_available()
+
+    def run(self, code: str, timeout: int | None = None, image: str | None = None) -> ExecutionResult:
+        cfg = SandboxConfig(
+            image=image or self.config.image,
+            memory_limit=self.config.memory_limit,
+            cpu_period=self.config.cpu_period,
+            cpu_quota=self.config.cpu_quota,
+            timeout=timeout if timeout is not None else self.config.timeout,
+            network_disabled=self.config.network_disabled,
+            max_output_chars=self.config.max_output_chars,
+            allow_local_fallback=self.config.allow_local_fallback,
+        )
+        return execute_code(code, config=cfg)
+
+
 def _execute_local(code, config):
     """
-    Execute code locally using subprocess (fallback).
+    Execute code locally using subprocess (fallback) with isolated temp cwd and scrubbed env.
     """
     import tempfile
 
@@ -282,6 +321,8 @@ def _execute_local(code, config):
             capture_output=True,
             text=True,
             errors="replace",
+            cwd=os.path.dirname(fpath),
+            env=_scrubbed_env(),
             timeout=config.timeout if config.timeout and config.timeout > 0 else None,
         )
         duration_ms = int((time.time() - start) * 1000)

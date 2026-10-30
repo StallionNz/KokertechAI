@@ -4,6 +4,7 @@ Sprint 6.7: CPU, RAM, VRAM, disk, uptime, error rate monitoring.
 """
 import os
 import subprocess
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
@@ -337,6 +338,7 @@ class HealthTabMixin:
         # ── Start polling ──
         self._health_events = []  # list of (timestamp, event_type, message)
         self._health_error_timestamps = []  # timestamps of errors for rate calc
+        self._health_lock = threading.Lock()
         self.health_timer = QTimer(self)
         self.health_timer.timeout.connect(self._update_health)
         self.health_timer.start(2000)  # Poll every 2 seconds
@@ -369,7 +371,7 @@ class HealthTabMixin:
         # Controller available — run real health check in background thread
         def _check():
             try:
-                health = ctrl.provider_health_check()
+                health = ctrl.provider_health_check(run_benchmark=False)
                 if health.get("ok"):
                     model = health.get("model_name", "unknown")
                     vram = health.get("vram_used_mb", 0)
@@ -407,19 +409,25 @@ class HealthTabMixin:
             pass
 
     def log_health_event(self, event_type: str, message: str):
-        """Log a health event (thread-safe via QTimer callback on main thread)."""
+        """Log a health event (thread-safe via mutex)."""
+        lock = getattr(self, "_health_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._health_lock = lock
+
         ts = datetime.now(timezone.utc)
-        self._health_events.append((ts, event_type, message))
-        # Keep last 200 events
-        if len(self._health_events) > 200:
-            self._health_events = self._health_events[-200:]
-        if event_type == "error":
-            self._health_error_timestamps.append(ts)
-            # Keep last hour of errors
-            cutoff = datetime.now(timezone.utc) - timedelta(hours=1)
-            self._health_error_timestamps = [
-                t for t in self._health_error_timestamps if _to_utc(t) > cutoff
-            ]
+        with lock:
+            self._health_events.append((ts, event_type, message))
+            # Keep last 200 events
+            if len(self._health_events) > 200:
+                self._health_events = self._health_events[-200:]
+            if event_type == "error":
+                self._health_error_timestamps.append(ts)
+                # Keep last hour of errors
+                cutoff = datetime.now(timezone.utc) - timedelta(hours=1)
+                self._health_error_timestamps = [
+                    t for t in self._health_error_timestamps if _to_utc(t) > cutoff
+                ]
 
     def _update_health(self):
         """Poll system resources and update all gauges/tables."""
@@ -645,7 +653,7 @@ class HealthTabMixin:
                     "--format=csv,noheader,nounits",
                 ],
                 capture_output=True, text=True, timeout=5,
-                creationflags=0x08000000 if os.name == "nt" else 0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
             )
             if result.returncode == 0 and result.stdout.strip():
                 parts = result.stdout.strip().split(",")
@@ -714,7 +722,12 @@ class HealthTabMixin:
 
     def _update_events_table(self):
         """Update the recent events table with the last 50 events."""
-        events = self._health_events[-50:]
+        lock = getattr(self, "_health_lock", None)
+        if lock:
+            with lock:
+                events = list(self._health_events[-50:])
+        else:
+            events = self._health_events[-50:]
         self.health_events_table.setRowCount(len(events))
         for i, (ts, event_type, message) in enumerate(reversed(events)):
             time_str = ts.strftime("%H:%M:%S")

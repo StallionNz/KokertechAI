@@ -652,11 +652,15 @@ def cmd_graph(args: str, context: dict) -> bool:
         print_error("memory_vault not available")
         return True
 
-    sub = args.strip().lower()
+    raw_query = args.strip()
+    sub = raw_query.lower()
 
-    if sub == "stats":
+    if not sub or sub == "stats":
         try:
             stats = memory_vault.get_graph_stats()
+            ent_count = (stats or {}).get("entity_count", 0)
+            rel_count = (stats or {}).get("relationship_count", 0)
+            print_system(f"Knowledge Graph Summary: {ent_count} entities, {rel_count} relationships")
             from rich.table import Table
             table = Table(title="Knowledge Graph Stats", border_style="dim")
             table.add_column("Metric", style="highlight")
@@ -668,26 +672,40 @@ def cmd_graph(args: str, context: dict) -> bool:
             print_error(f"Graph stats failed: {e}")
         return True
 
-    if sub:
-        try:
-            results = memory_vault.graph_rag_search(sub)
-            if results:
-                console.print(f"[system]{len(results)} graph results for '{sub}':[/system]")
-                for i, r in enumerate(results[:10], 1):
-                    preview = str(r)[:200]
-                    console.print(f"  [highlight]{i}.[/highlight] [system]{preview}[/system]")
-            else:
-                print_system("No graph nodes found.")
-        except Exception as e:
-            print_error(f"Graph search failed: {e}")
-        return True
-
     try:
-        stats = memory_vault.get_graph_stats()
-        console.print(f"[system]Graph: {stats or 'no stats available'}[/system]")
-        console.print("[system]Use /graph <query> to search, /graph stats for details.[/system]")
-    except Exception:
-        print_error("Graph unavailable")
+        from vault.graph import get_entity_relationships, search_entities
+        q = raw_query[len("neighbors "):].strip() if sub.startswith("neighbors ") else raw_query
+        matches = search_entities(q, top_k=5)
+        if matches:
+            print_system(f"Knowledge Graph matches for '{q}' ({len(matches)}):")
+            for ent in matches:
+                eid = ent.get("id")
+                ename = ent.get("name", "?")
+                etype = ent.get("entity_type", "concept")
+                mentions = ent.get("mention_count", 1)
+                console.print(f"  [highlight]• {ename}[/highlight] ({etype}, mentions={mentions})")
+                if eid is not None:
+                    rels = get_entity_relationships(eid, direction="both", top_k=10)
+                    for r in rels[:10]:
+                        rtype = r.get("relationship_type", "RELATED_TO")
+                        if r.get("direction") == "outgoing":
+                            tname = r.get("target_name", f"#{r.get('target_entity_id')}")
+                            console.print(f"      ──[{rtype}]──> {tname}")
+                        else:
+                            sname = r.get("source_name", f"#{r.get('source_entity_id')}")
+                            console.print(f"      <──[{rtype}]── {sname}")
+            return True
+
+        results = memory_vault.graph_rag_search(raw_query)
+        if results:
+            console.print(f"[system]{len(results)} graph results for '{raw_query}':[/system]")
+            for i, r in enumerate(results[:10], 1):
+                preview = str(r)[:200]
+                console.print(f"  [highlight]{i}.[/highlight] [system]{preview}[/system]")
+        else:
+            print_system("No graph nodes found.")
+    except Exception as e:
+        print_error(f"Graph search failed: {e}")
     return True
 
 
@@ -1468,6 +1486,7 @@ def cmd_multi(args: str, context: dict) -> bool:
 
 @register("/export")
 def cmd_export(args: str, context: dict) -> bool:
+    from config import WORKSPACE_DIR, is_within_workspace
     parts = args.strip().split()
     fmt = "md"
     path = None
@@ -1493,10 +1512,18 @@ def cmd_export(args: str, context: dict) -> bool:
             lines.append("")
         content = "\n".join(lines)
         ext = ".md"
-    if not path:
-        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    workspace_root = os.path.abspath(context.get("workspace") or WORKSPACE_DIR)
+    if path:
+        resolved = os.path.abspath(path) if os.path.isabs(path) else os.path.abspath(os.path.join(workspace_root, path))
+        if not is_within_workspace(resolved, workspace_root) or os.path.normcase(resolved) == os.path.normcase(workspace_root):
+            print_error("Security Exception: Export path must be inside the workspace directory.")
+            return True
+        path = resolved
+    else:
+        path = os.path.join(workspace_root,
                            f"export_{datetime.now().strftime('%Y%m%d_%H%M%S')}{ext}")
     try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
             f.write(content)
         print_export_done(path, fmt, len(history))
@@ -1564,6 +1591,9 @@ def cmd_save(args: str, context: dict) -> bool:
     name = " ".join(name_parts).strip()
     if not name:
         name = datetime.now().strftime("session_%Y%m%d_%H%M%S")
+    if ".." in name or "/" in name or "\\" in name:
+        print_error("Security Exception: Session name cannot contain path traversal or directory separators.")
+        return True
     try:
         path = save_session(name=name, chat_history=context.get("chat_history", []),
                            context_summary=context.get("compressed_summary", ""),
@@ -1582,6 +1612,9 @@ def cmd_load(args: str, context: dict) -> bool:
     name = args.replace("--merge", "").strip()
     if not name:
         print_error("Usage: /load [--merge] <session_name>")
+        return True
+    if ".." in name or "/" in name or "\\" in name:
+        print_error("Security Exception: Session name cannot contain path traversal or directory separators.")
         return True
     if merge:
         merged = merge_session(context.get("session_name", "current"), name)

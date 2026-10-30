@@ -221,6 +221,21 @@ class TestMemoryVaultFTS5:
         assert memory_vault.fts5_search("", top_k=5) == []
         assert memory_vault.fts5_search(None, top_k=5) == []
 
+    def test_fts5_search_punctuation_resilient(self):
+        import memory_vault
+        memory_vault.ensure_tables_exist()
+        token = f"ZZPUNCT_{int(time.time() * 1000)}"
+        content = f"{token} testing punctuation sanitization"
+        mid = memory_vault.store_memory(content, importance=7)
+        try:
+            assert mid > 0
+            results = memory_vault.fts5_search(f"What is {token}?", top_k=5)
+            assert len(results) >= 1
+            ids = [r[0] for r in results]
+            assert mid in ids
+        finally:
+            self._cleanup_row(mid)
+
     def test_fts5_search_no_match(self):
         import memory_vault
         memory_vault.ensure_tables_exist()

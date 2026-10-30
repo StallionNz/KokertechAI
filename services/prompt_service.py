@@ -64,6 +64,8 @@ class PromptService:
         user_input: str,
         truncate_fn=None,
         msg_cap: int = 1500,
+        model_name: Optional[str] = None,
+        budget: Optional[int] = None,
     ) -> list:
         return self._pb.build_messages(
             system_prompt=system_prompt,
@@ -72,6 +74,8 @@ class PromptService:
             user_input=user_input,
             truncate_fn=truncate_fn,
             msg_cap=msg_cap,
+            model_name=model_name,
+            budget=budget,
         )
 
     # -- Progressive disclosure --------------------------------------------
@@ -121,7 +125,7 @@ class PromptService:
         return cats
 
     def inject_progressive_disclosure(
-        self, system_prompt: str, plugin_registry, log=None
+        self, system_prompt: str, plugin_registry, log=None, user_query: Optional[str] = None
     ) -> str:
         """Append category summary + loaded schemas to system_prompt.
 
@@ -134,12 +138,24 @@ class PromptService:
         except (AttributeError, TypeError):
             prompt_addon = ""
 
+        if user_query:
+            try:
+                q_lower = user_query.lower()
+                for cat in ("system", "diagnostics", "web", "filesystem", "code", "memory"):
+                    if re.search(rf"\b{cat}\b", q_lower):
+                        self._pending_tool_loads.add(cat)
+                if re.search(r"\b(?:health|hardware|cpu|ram|uptime)\b", q_lower):
+                    self._pending_tool_loads.add("system")
+            except (AttributeError, TypeError):
+                # Deliberate fail-soft fallback: user_query scan is best-effort
+                pass
+
         self.decay_pending_tool_loads(log=log)
         categories_to_load = self.categories_to_load()
 
         if categories_to_load:
             try:
-                tools = plugin_registry.get_tools_for_llm(list(categories_to_load))
+                tools = plugin_registry.get_tools_for_llm(sorted(categories_to_load))
             except (AttributeError, TypeError):
                 tools = []
             if tools:
@@ -178,12 +194,32 @@ class PromptService:
         """
         if freeform:
             command = None
+            final_content = content.strip()
             json_match = re.search(r"(\{.*\})", content, re.DOTALL)
             if json_match:
                 try:
                     parsed = json.loads(json_match.group(1))
-                    if parsed.get("action"):
-                        command = parsed
+                    if isinstance(parsed, dict):
+                        if parsed.get("action"):
+                            command = parsed
+                        else:
+                            unwrapped_src = re.sub(
+                                r"^```(?:json)?\s*|\s*```$",
+                                "",
+                                final_content,
+                                flags=re.IGNORECASE,
+                            ).strip()
+                            wrapper_keys = {"response", "message", "text", "reply", "content"}
+                            if (
+                                unwrapped_src == json_match.group(1).strip()
+                                and parsed
+                                and set(parsed.keys()).issubset(wrapper_keys)
+                            ):
+                                for key in ("response", "message", "text", "reply", "content"):
+                                    val = parsed.get(key)
+                                    if isinstance(val, str) and val.strip():
+                                        final_content = val.strip()
+                                        break
                 except json.JSONDecodeError:
                     # Deliberate typed fallback (NOT a silent broad catch):
                     # malformed <command> JSON keeps the previous command value;
@@ -191,7 +227,7 @@ class PromptService:
                     pass
             result = {
                 "thinking": "",
-                "final": content.strip(),
+                "final": final_content,
                 "command": command,
                 "ts": datetime.now().strftime("%H:%M:%S"),
             }

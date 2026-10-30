@@ -1381,5 +1381,27 @@ class TestMultimodalVisionHandler(unittest.TestCase):
         self.assertIsNone(mock_llm.chat_handler)
 
 
+class TestLlamaGpuBackendDeferredLoad(unittest.TestCase):
+    """REGRESSION GUARD for deferred Vulkan/CUDA DLL hardware binding in ai_base.py.
+
+    Verifies:
+    1. Importing ai_base configures LLAMA_CPP_LIB_PATH and DLL search paths without
+       forcing immediate dynamic backend hardware probes.
+    2. Calling ensure_vulkan_backend_loaded() registers dynamic backends idempotently.
+    """
+
+    def test_init_llama_gpu_backend_deferred_by_default(self):
+        import ai_base
+        self.assertTrue(callable(ai_base.ensure_vulkan_backend_loaded))
+        self.assertTrue(callable(ai_base._init_llama_gpu_backend))
+
+    def test_ensure_vulkan_backend_loaded_idempotent(self):
+        import ai_base
+        ai_base.ensure_vulkan_backend_loaded()
+        self.assertTrue(ai_base._BACKENDS_LOADED)
+        ai_base.ensure_vulkan_backend_loaded()
+        self.assertTrue(ai_base._BACKENDS_LOADED)
+
+
 if __name__ == "__main__":
     unittest.main()

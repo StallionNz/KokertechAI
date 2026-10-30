@@ -28,7 +28,7 @@ logger = get_logger(name="utils.gpu")
 # Windows-only flag: suppress the console window that a naive
 # subprocess call would flash during every periodic VRAM poll.
 # (MEMORY.md invariant: list args + CREATE_NO_WINDOW, never shell=True.)
-_CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 
 _CMD = ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"]
 

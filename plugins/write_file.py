@@ -23,18 +23,23 @@ def execute(intent_json):
     raw_path = intent_json.get("path") or intent_json.get("filename")
     content = intent_json.get("content", "")
     
-    if not raw_path: 
+    if not raw_path or not str(raw_path).strip(): 
         return "❌ Missing 'path' parameter."
     if not content:
         return "⚠️ Warning: 'content' parameter is empty. Writing a blank file."
     
+    clean_path = str(raw_path).strip().lstrip("\\/")
+    if not clean_path or clean_path == ".":
+        return "❌ Security Exception: Target path is the workspace root itself; root write is forbidden."
+
     # Strip leading slashes to prevent absolute path override hacks
-    full_path = os.path.abspath(os.path.join(WORKSPACE_DIR, raw_path.lstrip("\\/")))
+    full_path = os.path.abspath(os.path.join(WORKSPACE_DIR, clean_path))
     
     # Critical Security Gate: containment, not a string prefix. A sibling
     # directory whose name merely starts with the workspace name used to pass.
-    if not is_within_workspace(full_path, WORKSPACE_DIR): 
-        return "❌ Security Exception: Target path is outside the strictly enforced workspace."
+    norm_root = os.path.normcase(os.path.abspath(WORKSPACE_DIR))
+    if not is_within_workspace(full_path, WORKSPACE_DIR) or os.path.normcase(full_path) == norm_root: 
+        return "❌ Security Exception: Target path is outside the strictly enforced workspace or is the workspace root."
         
     try:
         # Automatically create parent directories if they don't exist
@@ -44,5 +49,5 @@ def execute(intent_json):
             f.write(content)
             
         return f"✅ Successfully wrote to {full_path}"
-    except Exception as e:
+    except (OSError, ValueError, RuntimeError, TypeError) as e:
         return f"❌ Write error: {str(e)}"

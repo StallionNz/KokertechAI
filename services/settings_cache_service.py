@@ -144,13 +144,39 @@ class SettingsCacheService:
         returned so the facade keeps its mirrored attribute authoritative
         (tests set ``ctrl._last_loaded_model`` directly).
         """
+        import config
         base = workspace if workspace is not None else self.workspace
-        settings_path = os.path.join(base, "app_settings.json")
+        # config.SETTINGS_PATH is the canonical settings file ONLY for the
+        # default workspace; any custom workspace resolves to its own file.
+        try:
+            is_default_ws = (
+                os.path.normcase(os.path.abspath(base))
+                == os.path.normcase(os.path.abspath(config.WORKSPACE_DIR))
+            )
+        except (AttributeError, TypeError, ValueError):
+            is_default_ws = False
+        if is_default_ws:
+            settings_path = getattr(config, "SETTINGS_PATH", os.path.join(base, "app_settings.json"))
+        else:
+            settings_path = os.path.join(base, "app_settings.json")
         data = cached_json_reader(settings_path)
         if not data:
             return _DEFAULT_MODEL, last_loaded_model
         new_model = data.get("model_name", _DEFAULT_MODEL)
-        # Invalidate stale provider cache if the model has changed.
+        self.invalidate_if_model_changed(new_model, last_loaded_model)
+        return new_model, new_model
+
+    def invalidate_if_model_changed(
+        self,
+        new_model: Optional[str],
+        last_loaded_model: Optional[str],
+    ) -> None:
+        """Invalidate the ai_base provider cache when the model name changed.
+
+        Shared by ``load_target_model`` (settings-file path) and the
+        facade's CONFIG-first path so a live model swap always drops the
+        stale cached provider.
+        """
         # Late import so tests patching ``ai_base.invalidate_provider``
         # observe the mock (module-level import would bind the real fn).
         if last_loaded_model is not None and new_model != last_loaded_model:
@@ -162,7 +188,6 @@ class SettingsCacheService:
                     f"invalidate_provider failed in load_target_model "
                     f"(non-fatal): {e}"
                 )
-        return new_model, new_model
 
 
 # Module-level lazy singleton + init lock (matches SkillService /

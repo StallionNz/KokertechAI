@@ -23,6 +23,10 @@ class TestSpeculativeDraftEngine(unittest.TestCase):
             default_draft_model="tiny-draft",
             default_verifier_model="large-verifier",
         )
+        self._vm_patch = patch("psutil.virtual_memory")
+        mock_vm = self._vm_patch.start()
+        mock_vm.return_value.percent = 45.0
+        self.addCleanup(self._vm_patch.stop)
 
     @patch("services.speculative_service.CONFIG", {
         "speculative_drafting_enabled": False,

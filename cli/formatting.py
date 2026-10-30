@@ -281,7 +281,7 @@ def print_model_info(result: dict) -> None:
 def print_vram_only() -> None:
     try:
         cmd = ["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"]
-        cf = 0x08000000 if os.name == "nt" else 0
+        cf = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
         output = subprocess.check_output(cmd, timeout=5, text=True, creationflags=cf)
         parts = output.strip().split(",")
         if len(parts) >= 2:

@@ -83,6 +83,9 @@ def _make_controller():
     ctrl._history_svc.compressed_context_summary = ""
 
 
+    ctrl._load_target_model = lambda: "mock-model"
+
+
     return ctrl
 
 
@@ -6761,15 +6764,65 @@ class TestIsSentinelResponse(unittest.TestCase):
 
 
     def test_parsed_final_extracted_from_xml_wrapper_is_sentinel(self):
-
-
         ctrl = _make_controller()
-
-
         inner = "Example 1 (Using a Tool):"
-
-
         self.assertTrue(ctrl._is_sentinel_response(inner))
+
+    def test_metadata_echo_importance_score_matches(self):
+        ctrl = _make_controller()
+        bad_response = "[TOOL_USE] (importance=3, score=0.45)\nCheck system health (importance=5, score=0.41)"
+        self.assertTrue(ctrl._is_sentinel_response(bad_response))
+
+    def test_metadata_echo_importance_only_matches(self):
+        ctrl = _make_controller()
+        bad_response = "Check system health (importance=5)"
+        self.assertTrue(ctrl._is_sentinel_response(bad_response))
+
+    def test_metadata_echo_top_relevant_entries_matches(self):
+        ctrl = _make_controller()
+        bad_response = "[TOP RELEVANT ENTRIES]\nSome task"
+        self.assertTrue(ctrl._is_sentinel_response(bad_response))
+
+    def test_metadata_echo_internal_context_matches(self):
+        ctrl = _make_controller()
+        bad_response = "[INTERNAL CONTEXT - DO NOT REPEAT IN OUTPUT]"
+        self.assertTrue(ctrl._is_sentinel_response(bad_response))
+
+
+class TestDynamicContextAndMemoryCleansing(unittest.TestCase):
+    """REGRESSION GUARD: Ensure memory metrics are stripped and context is prepended before user query."""
+
+    def test_clean_memory_metrics_strips_importance_and_score(self):
+        raw = "user: hi\nassistant: [action: TOOL_USE] (importance=3, score=0.45)\nCheck system health (importance=5, score=0.41)"
+        cleaned = KokertechController._clean_memory_metrics(raw)
+        self.assertNotIn("importance=", cleaned)
+        self.assertNotIn("score=", cleaned)
+        self.assertIn("user: hi", cleaned)
+        self.assertIn("Check system health", cleaned)
+
+    def test_clean_memory_metrics_handles_empty_and_clean_text(self):
+        self.assertEqual(KokertechController._clean_memory_metrics(""), "")
+        clean_text = "Clean factual entry without metrics"
+        self.assertEqual(KokertechController._clean_memory_metrics(clean_text), clean_text)
+
+    def test_build_dynamic_context_text_cleans_metrics(self):
+        ctrl = _make_controller()
+        dyn = ctrl._build_dynamic_context_text(
+            weighted_episodic="Task A (importance=5, score=0.50)",
+            context="Fact B (importance=7)",
+        )
+        self.assertNotIn("importance=", dyn)
+        self.assertNotIn("score=", dyn)
+        self.assertIn("[TOP RELEVANT ENTRIES]\nTask A", dyn)
+        self.assertIn("[LONG-TERM MEMORY]\nFact B", dyn)
+
+    def test_dynamic_context_prepended_before_user_query(self):
+        ctrl = _make_controller()
+        dyn = ctrl._build_dynamic_context_text("Task A", "Fact B")
+        user_query = "why"
+        combined = f"{dyn}\n\n{user_query}".strip()
+        self.assertTrue(combined.startswith("[INTERNAL CONTEXT"))
+        self.assertTrue(combined.endswith("why"))
 
 
 # =============================================================================

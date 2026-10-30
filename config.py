@@ -46,7 +46,12 @@ SETTINGS_PATH = os.path.join(WORKSPACE_DIR, "app_settings.json")
 IDENTITY_PATH = os.path.join(WORKSPACE_DIR, "user_identity.json")
 DB_PATH = os.path.join(WORKSPACE_DIR, "kokertech_vault.db")
 PLUGIN_DIR = os.path.join(WORKSPACE_DIR, "plugins")
-SUMMARY_FILE = os.path.join(WORKSPACE_DIR, "context_summary.txt")
+SUMMARY_FILE = os.environ.get("KOKERTECH_TEST_SUMMARY_FILE") or os.path.join(WORKSPACE_DIR, "context_summary.txt")
+
+
+def get_summary_file_path() -> str:
+    """Return active context summary file path, evaluating test isolation dynamically."""
+    return os.environ.get("KOKERTECH_TEST_SUMMARY_FILE") or SUMMARY_FILE
 LOG_FILE = os.path.join(WORKSPACE_DIR, "execution_log.txt")
 PERSONAS_PATH = os.path.join(WORKSPACE_DIR, "personas.json")
 LOG_DIR = os.path.join(WORKSPACE_DIR, "data", "logs")
@@ -118,6 +123,8 @@ CONFIG = {
     "hive_max_retries": 2,
     "speculative_drafting_enabled": False,
     "speculative_draft_model": "",
+    "speculative_draft_provider": "local_llm",
+    "speculative_verifier_provider": "local_llm",
     "sensory_mesh_enabled": False,
     "sensory_capture_target": "active_window",
     "sensory_max_dimension": 1024,
@@ -150,7 +157,7 @@ CONFIG = {
     "llm_use_mmap": True,
     "llm_prompt_lookup_decoding": False,
     "llm_prompt_lookup_num_tokens": 3,
-    "kv_cache_prefix_reuse": False,
+    "kv_cache_prefix_reuse": True,
     "kv_cache_static_prefix": True,
     "kv_cache_ram_mb": 512,
     "embedding_device": "cpu",
@@ -194,6 +201,7 @@ CONFIG = {
     "tool_sandbox_timeout_s": 30,
     "tool_require_hitl_for_destructive": True,
     "tool_execution_audit_log": True,
+    "autonomous_tool_continuation": False,
     "stream_buffer_size": 4,
     "grammar_hot_reload": True,
     "hybrid_search_enabled": True,
@@ -224,6 +232,7 @@ CONFIG = {
     "chat_history_debounce_ms": 500,
     "max_thinking_tokens": 512,
     "max_final_tokens": 2048,
+    "llm_max_tokens_cap": 2560,
     "trigger_hotkey": "ctrl+alt+a",
     "read_hotkey": "ctrl+alt+s",
     "voice_hotkey": "ctrl+alt+v",
@@ -319,11 +328,9 @@ def _load_settings() -> None:
     except OSError as e:
         _logger.debug(f"Could not stat {SETTINGS_PATH} for mtime: {e}")
         current_mtime = 0.0
-
     # Layer 2 — mtime short-circuit (file hasn't changed since last read)
     if _settings_mtime_cache["mtime"] > 0 and current_mtime == _settings_mtime_cache["mtime"]:
         return
-
     try:
         with open(SETTINGS_PATH, encoding="utf-8") as f:
             data = json.load(f)

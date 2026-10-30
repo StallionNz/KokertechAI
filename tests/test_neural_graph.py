@@ -1100,8 +1100,13 @@ class TestForceDirectedLayoutEngine(unittest.TestCase):
             self.assertAlmostEqual(weight, 2.5)
             self.assertAlmostEqual(conf, 0.95)
         finally:
+            import memory_vault
+            memory_vault._clear_connection_pool()
             if os.path.exists(temp_db):
-                os.remove(temp_db)
+                try:
+                    os.remove(temp_db)
+                except OSError:
+                    pass
 
 
 class TestLevelOfDetailViewportScaling(unittest.TestCase):

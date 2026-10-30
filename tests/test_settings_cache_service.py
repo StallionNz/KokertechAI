@@ -214,6 +214,18 @@ class TestLoadTargetModel(unittest.TestCase):
         self.assertTrue(seen[0].startswith(r"C:\ws2"))
         self.assertTrue(seen[0].endswith("app_settings.json"))
 
+    def test_custom_instance_workspace_resolves_own_settings(self):
+        """Custom workspace passed to SettingsCacheService must not read config.SETTINGS_PATH."""
+        svc = SettingsCacheService(workspace=r"C:\custom_ws")
+        seen = []
+        def reader(path):
+            seen.append(path)
+            return {"model_name": "custom-model"}
+        model, _ = svc.load_target_model(reader, last_loaded_model=None)
+        self.assertEqual(model, "custom-model")
+        self.assertTrue(seen[0].startswith(r"C:\custom_ws"))
+        self.assertTrue(seen[0].endswith("app_settings.json"))
+
 
 class TestSingletonPattern(unittest.TestCase):
     """Lazy singleton + reset helper (Sprint 17 R12 convention)."""

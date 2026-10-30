@@ -108,7 +108,7 @@ class KokertechController:
         self.workspace = WORKSPACE_DIR
         self.api_url = os.getenv("KOKERTECH_API_URL", "http://127.0.0.1:1234/v1/chat/completions")
         self.api_key = os.getenv("KOKERTECH_API_KEY", "")
-        self.summary_file = os.path.join(self.workspace, "context_summary.txt")
+        self.summary_file = os.environ.get("KOKERTECH_TEST_SUMMARY_FILE") or os.path.join(self.workspace, "context_summary.txt")
         self.memory_limit = 2
 
         # Sync workspace into the 4 services BEFORE any service-read happens.
@@ -174,7 +174,7 @@ class KokertechController:
         patches.
         """
         self._history_svc.workspace = self.workspace
-        self._history_svc.summary_file = os.path.join(self.workspace, "context_summary.txt")
+        self._history_svc.summary_file = os.environ.get("KOKERTECH_TEST_SUMMARY_FILE") or os.path.join(self.workspace, "context_summary.txt")
         self._context_svc.workspace = self.workspace
         self._provider_svc.workspace = self.workspace
         self._settings_cache_svc.workspace = self.workspace
@@ -253,6 +253,15 @@ class KokertechController:
         ``_last_loaded_model``). The updated model is mirrored back so
         ``ctrl._last_loaded_model`` stays authoritative for tests.
         """
+        cfg_model = CONFIG.get("model_name")
+        if cfg_model:
+            # CONFIG is authoritative when populated, but a live model swap
+            # must still drop the stale cached provider.
+            self._settings_cache_svc.invalidate_if_model_changed(
+                cfg_model, self._last_loaded_model,
+            )
+            self._last_loaded_model = cfg_model
+            return cfg_model
         model, last_loaded = self._settings_cache_svc.load_target_model(
             self._read_cached_json, self._last_loaded_model, self.workspace,
         )
@@ -363,15 +372,24 @@ class KokertechController:
     # text like "An example query?" or "Example: foo" mid-response won't false-positive.
     _SENTINEL_PATTERN = re.compile(r'^\s*Example\s+\d+\b', re.IGNORECASE)
 
+    # Metadata echo pattern: catches models echoing internal retrieval context or SQLite metrics
+    # like '(importance=3, score=0.45)' or prompt section headers like '[TOP RELEVANT ENTRIES]'.
+    _METADATA_ECHO_PATTERN = re.compile(
+        r'(?<!\w)\((?:importance=\d+(?:\.\d+)?(?:,\s*score=[\d\.]+)?|score=[\d\.]+,\s*importance=\d+(?:\.\d+)?)\)|'
+        r'\[TOP RELEVANT ENTRIES\]|'
+        r'\[INTERNAL CONTEXT',
+        re.IGNORECASE,
+    )
+
     def _is_sentinel_response(self, ai_text):
-        """Detect 'model echoed its example template' responses (Fix 3).
+        """Detect 'model echoed its example template or context metadata' responses (Fix 3).
 
         Returns True if ``ai_text`` matches a known sentinel (case-insensitive
-        exact match) or starts with the structured-template's "Example N" /
-        "Example N (Title):" marker that the model was supposed to use as
-        guidance, not as the actual response. Useful as a post-flight safety
-        net when the pre-flight check passed but the response is still
-        sentinel content.
+        exact match), starts with the structured-template's "Example N" /
+        "Example N (Title):" marker, or echoes internal retrieval metadata
+        (e.g. importance/score markers, prompt section headers). Useful as a
+        post-flight safety net when the pre-flight check passed but the
+        response is still sentinel/leaked context content.
         """
         if not ai_text:
             return False
@@ -380,6 +398,8 @@ class KokertechController:
             if stripped.lower() == sentinel.lower():
                 return True
         if self._SENTINEL_PATTERN.match(stripped):
+            return True
+        if self._METADATA_ECHO_PATTERN.search(stripped):
             return True
         return False
 
@@ -404,7 +424,17 @@ class KokertechController:
         def _semantic():
             try:
                 docs = memory_vault.semantic_search(text, top_k=1)
-                return ("context", docs[0][2] if docs else "No prior history found.")
+                if not docs or not docs[0] or len(docs[0]) < 3:
+                    return ("context", "No prior history found.")
+                raw_c = str(docs[0][2] or "").strip()
+                if not raw_c:
+                    return ("context", "No prior history found.")
+                max_c = int(CONFIG.get("snippet_max_chars", 500) or 500)
+                if len(raw_c) > max_c and "no prior" not in raw_c.lower():
+                    snip = memory_vault.fts_snippet(raw_c, text, max_chars=max_c)
+                    if isinstance(snip, str) and snip:
+                        raw_c = snip
+                return ("context", raw_c)
             except Exception as e:
                 self.logger.debug(f"semantic_search failed (graceful fallback): {e}")
                 return ("context", "No prior history found.")
@@ -511,12 +541,15 @@ class KokertechController:
             self._strip_thinking_blocks(self.compressed_context_summary).strip()
             if freeform else self.compressed_context_summary.strip()
         )
+        clean_episodic_ctx = self._clean_memory_metrics(episodic_context)
+        clean_weighted = self._clean_memory_metrics(weighted_episodic)
+        clean_context = self._clean_memory_metrics(context)
         if not include_dynamic:
             return (
                 f"[AGENT INITIALIZATION]\n{persona}\n\n"
                 f"[PERSONAL IDENTITY LAYER (PIL)]\n{user_profile}\n\n"
                 f"[PAST CONTEXT SUMMARY]\n{past_summary}\n\n"
-                f"[EPISODIC JOURNAL (Recent Session Summaries)]\n{episodic_context}\n\n"
+                f"[EPISODIC JOURNAL (Recent Session Summaries)]\n{clean_episodic_ctx}\n\n"
                 f"[SELF-CONSISTENT BIAS ENGINE (SCBE)]\n{scbe_text}\n\n"
                 f"[GROWTH ARC TIMELINE]\n{growth_text}"
             )
@@ -524,19 +557,45 @@ class KokertechController:
             f"[AGENT INITIALIZATION]\n{persona}\n\n"
             f"[PERSONAL IDENTITY LAYER (PIL)]\n{user_profile}\n\n"
             f"[PAST CONTEXT SUMMARY]\n{past_summary}\n\n"
-            f"[EPISODIC JOURNAL (Recent Session Summaries)]\n{episodic_context}\n\n"
-            f"[TOP RELEVANT ENTRIES (weighted by importance + topic match)]\n{weighted_episodic}\n\n"
-            f"[LONG-TERM MEMORY]\n{context}\n\n"
+            f"[EPISODIC JOURNAL (Recent Session Summaries)]\n{clean_episodic_ctx}\n\n"
+            f"[TOP RELEVANT ENTRIES (weighted by importance + topic match)]\n{clean_weighted}\n\n"
+            f"[LONG-TERM MEMORY]\n{clean_context}\n\n"
             f"[SELF-CONSISTENT BIAS ENGINE (SCBE)]\n{scbe_text}\n\n"
             f"[GROWTH ARC TIMELINE]\n{growth_text}"
         )
 
-    def _build_dynamic_context_text(self, weighted_episodic, context):
-        """Build the per-turn dynamic retrieval block appended to the latest user turn."""
-        return (
-            f"[TOP RELEVANT ENTRIES (weighted by importance + topic match)]\n{weighted_episodic}\n\n"
-            f"[LONG-TERM MEMORY]\n{context}"
-        )
+    @staticmethod
+    def _clean_memory_metrics(text: str) -> str:
+        """Strip raw database importance/score metrics from memory context before LLM injection."""
+        if not text:
+            return ""
+        return re.sub(
+            r'\s*\((?:importance=\d+(?:\.\d+)?(?:,\s*score=[\d\.]+)?|score=[\d\.]+(?:,\s*importance=\d+(?:\.\d+)?)?)\)',
+            '',
+            text,
+            flags=re.IGNORECASE,
+        ).strip()
+
+    def _build_dynamic_context_text(self, weighted_episodic, context, bias_feedback=""):
+        """Build the per-turn dynamic retrieval block placed before the latest user query."""
+        clean_episodic = self._clean_memory_metrics(weighted_episodic)
+        clean_context = self._clean_memory_metrics(context)
+        episodic_empty = {
+            "no episodic journal available.",
+            "no episodic journal entries yet.",
+            "no actionable data in response",
+            "no actionable data (empty arrays)",
+        }
+        context_empty = {
+            "no prior history found.",
+            "no relevant memories found.",
+        }
+        parts = [f"[TOP RELEVANT ENTRIES]\n{clean_episodic}"] if (clean_episodic and clean_episodic.strip().lower() not in episodic_empty) else []
+        if clean_context and clean_context.strip().lower() not in context_empty:
+            parts.append(f"[LONG-TERM MEMORY]\n{clean_context}")
+        if bias_feedback and bias_feedback.strip():
+            parts.append(bias_feedback.strip())
+        return ("[INTERNAL CONTEXT - DO NOT REPEAT IN OUTPUT]\n" + "\n\n".join(parts)) if parts else ""
 
     def _build_freeform_system_prompt(self, custom_protocol):
         """Return the freeform-mode system prompt, honoring a custom override.
@@ -745,7 +804,7 @@ class KokertechController:
                 pass
         return "Short-term history wiped."
 
-    def _execute_with_fallback(self, messages, model, temperature, max_tokens, timeout, log, cancel_event=None, response_format=None):
+    def _execute_with_fallback(self, messages, model, temperature, max_tokens, timeout, log, cancel_event=None, response_format=None, cache_prompt=None):
         """Execute chat completion via the local LLM provider (no fallback chain).
         Returns (result_dict, "local_llm").
         """
@@ -758,7 +817,7 @@ class KokertechController:
             timeout=timeout,
             request_id=None,
             cancel_event=cancel_event,
-            response_format=response_format,
+            response_format=response_format, cache_prompt=cache_prompt,
         )
         return result, "local_llm"
 
@@ -1023,7 +1082,7 @@ class KokertechController:
         log("STEP 1/5: Fetching context from Long-Term Vault (parallel)...")
         components = self._stage_fetch_context(text, agent_type)
         msg_cap = self._message_cap(1500)
-        context = self._truncate(components["context"], msg_cap)
+        context = self._truncate(components["context"], min(msg_cap, int(CONFIG.get("snippet_max_chars", 500) or 500)))
         context += self._router_dispatch_block(text, log)
         extra_sys_ctx = ""
 
@@ -1119,31 +1178,35 @@ class KokertechController:
         except (OSError, ValueError, RuntimeError, TypeError, KeyError) as e:
             self.logger.debug(f"_model_input_budget failed (using 4096 fallback): {e}")
             budget_chars = 4096
-        active_ctx = (
-            getattr(getattr(self, "provider", None), "active_n_ctx", 0)
-            or getattr(getattr(self, "provider", None), "configured_n_ctx", 0)
-            or CONFIG.get("llm_n_ctx", 0)
-        )
-        if isinstance(active_ctx, (int, float)) and active_ctx > 0:
-            budget_chars = min(budget_chars, int(active_ctx * 4 * self._SAFE_INPUT_MARGIN))
+        prov = getattr(self, "provider", None)
+        raw_active = getattr(prov, "active_n_ctx", 0)
+        p_ctx = raw_active if (isinstance(raw_active, (int, float)) and not isinstance(raw_active, bool) and raw_active > 0) else 0
+        if not p_ctx:
+            raw_cfg = getattr(prov, "configured_n_ctx", 0)
+            p_ctx = raw_cfg if (isinstance(raw_cfg, (int, float)) and not isinstance(raw_cfg, bool) and raw_cfg > 0) else 0
+        if p_ctx > 0:
+            budget_chars = int(p_ctx * 4 * self._SAFE_INPUT_MARGIN)
         contract_cap = int(CONFIG.get("agent_contract_max_chars", 2500) or 2500)
-        max_contract = min(contract_cap, max(1000, budget_chars - len(system_prompt) - 4500))
-        system_prompt = self._inject_agent_contract(system_prompt, max_chars=max_contract)
+        avail_contract = budget_chars - len(system_prompt) - 1500
+        if avail_contract > 0:
+            max_contract = min(contract_cap, avail_contract)
+            system_prompt = self._inject_agent_contract(system_prompt, max_chars=max_contract)
 
+        static_prefix = bool(CONFIG.get("kv_cache_static_prefix", True))
         bias_feedback = self._get_recent_biases()
-        if bias_feedback:
+        if bias_feedback and not static_prefix:
             system_prompt += bias_feedback
             log("Injected recent biases (cognitive loop)")
 
         try:
             import plugin_registry
-            system_prompt = self._prompt_svc.inject_progressive_disclosure(system_prompt, plugin_registry.registry, log=lambda msg: log(f"   {msg}"))
+            system_prompt = self._prompt_svc.inject_progressive_disclosure(system_prompt, plugin_registry.registry, log=lambda msg: log(f"   {msg}"), user_query=text)
         except ImportError:
             pass
 
         episodic_context = components["episodic_context"]
         weighted_episodic = components["weighted_episodic"]
-        static_prefix = bool(CONFIG.get("kv_cache_static_prefix", True))
+        # static_prefix resolved earlier to guard system prompt prefix
 
         context_text = self._build_context_text(
             persona, user_profile, episodic_context, weighted_episodic,
@@ -1157,8 +1220,10 @@ class KokertechController:
         messages = [{"role": "system", "content": f"{system_prompt}\n\n{context_text}"}]
         messages += self._stage_assemble_history_messages(history_copy, msg_cap)
         if static_prefix and messages and messages[-1].get("role") == "user":
-            dyn_block = self._build_dynamic_context_text(weighted_episodic, context)
-            messages[-1]["content"] = f"{messages[-1]['content']}\n\n{dyn_block}"
+            dyn_block = self._build_dynamic_context_text(weighted_episodic, context, bias_feedback=bias_feedback)
+            if dyn_block:
+                user_query = messages[-1]["content"]
+                messages[-1]["content"] = f"{dyn_block}\n\n{user_query}".strip()
 
         log("STEP 3/5: Transmitting to AI provider...")
 
@@ -1172,6 +1237,11 @@ class KokertechController:
             return self.parse_ai(ai_text, freeform=True)
 
         total_input_chars = sum(len(m.get("content", "")) for m in messages)
+        while len(messages) > 2 and total_input_chars > budget_chars:
+            messages.pop(1)
+            if len(messages) > 2 and messages[1].get("role") == "assistant":
+                messages.pop(1)
+            total_input_chars = sum(len(m.get("content", "")) for m in messages)
         if total_input_chars > budget_chars:
             err = f"Context overflow: {total_input_chars} chars exceeds safe budget {budget_chars} chars for model {target_model}."
             return self._reject_with_error(
@@ -1179,11 +1249,8 @@ class KokertechController:
                 final=f"❌ Context overflow ({total_input_chars} > {budget_chars}). Try shorter input or wipe chat history.",
             )
 
-        # Sprint 12: GBNF grammar-constrained structured output.
-        # JSON mode: uses llama-cpp-python's built-in json_object response_format
-        # when structured_format="json". XML mode: uses GBNF grammar.
-        # "auto" mode: chooses JSON for data-extraction queries, XML for
-        # thinking-heavy tasks based on keyword heuristics.
+        # Sprint 12: GBNF grammar-constrained structured output (json/xml/auto).
+        # JSON uses llama-cpp response_format; XML mode uses GBNF grammar.
         grammar_rf = None
         if not freeform:
             structured_format = CONFIG.get("structured_format", "xml")
@@ -1205,7 +1272,7 @@ class KokertechController:
                 messages=messages, model=target_model, temperature=0.1,
                 max_tokens=-1, timeout=600, log=log,
                 cancel_event=cancel_event, stream_callback=stream_callback,
-                response_format=grammar_rf,
+                response_format=grammar_rf, cache_prompt=True,
             )
             if ai_text is None:
                 # Streaming failed — fall back to non-streaming path
@@ -1213,7 +1280,7 @@ class KokertechController:
                 result, fallback_name = self._execute_with_fallback(
                     messages=messages, model=target_model, temperature=0.1,
                     max_tokens=-1, timeout=600, log=log, cancel_event=cancel_event,
-                    response_format=grammar_rf,
+                    response_format=grammar_rf, cache_prompt=True,
                 )
                 if result.get("error"):
                     log(f"Engine Sync Error: {result['error']}")
@@ -1230,7 +1297,7 @@ class KokertechController:
             result, fallback_name = self._execute_with_fallback(
                 messages=messages, model=target_model, temperature=0.1,
                 max_tokens=-1, timeout=600, log=log, cancel_event=cancel_event,
-                response_format=grammar_rf,
+                response_format=grammar_rf, cache_prompt=True,
             )
             if result.get("error"):
                 log(f"Engine Sync Error: {result['error']}")
@@ -1251,14 +1318,14 @@ class KokertechController:
         with self._lock:
             self.history.append({"role": "assistant", "content": ai_text})
 
-        log("STEP 4.5: Committing interaction to Long-Term Vault...")
+        parsed = self.parse_ai(ai_text, freeform=freeform)
+        cmd_info = parsed.get("command")
+        m_txt = f"[Action: {cmd_info.get('action')}]" if (isinstance(cmd_info, dict) and cmd_info.get("action")) else ai_text
         try:
-            memory_vault.store_memory(f"User: {text}\nAgent ({agent_type}): {ai_text}", node_type="interaction")
+            memory_vault.store_memory(f"User: {text}\nAgent ({agent_type}): {m_txt}", node_type="interaction")
         except Exception as e:
             log(f"Memory storage failed: {e}")
-
         self.logger.ok(f"AI response processed for agent_type={agent_type}")
-        parsed = self.parse_ai(ai_text, freeform=freeform)
         if self._is_sentinel_response(parsed.get("final", "")):
             return self._reject_with_error(
                 "Engine returned sentinel in parsed final",
@@ -1267,7 +1334,7 @@ class KokertechController:
             )
         return parsed
 
-    def _execute_stream(self, messages, model, temperature, max_tokens, timeout, log, cancel_event=None, stream_callback=None, response_format=None):
+    def _execute_stream(self, messages, model, temperature, max_tokens, timeout, log, cancel_event=None, stream_callback=None, response_format=None, cache_prompt=None):
         """Execute a streaming chat completion using the local LLM provider.
 
         Sprint 19.3: delegates to ``ProviderStreamService.execute_stream``,
@@ -1279,7 +1346,7 @@ class KokertechController:
             self.provider, messages, model, temperature, max_tokens, timeout,
             cancel_event=cancel_event,
             stream_callback=stream_callback,
-            response_format=response_format,
+            response_format=response_format, cache_prompt=cache_prompt,
         )
 
     def process_input_multi(self, text, model_specs, agent_type="Executive", log_callback=None, cancel_event=None):
@@ -1301,7 +1368,7 @@ class KokertechController:
         log("MULTI-MODEL: Fetching context components in parallel...")
         components = self._stage_fetch_context(text, agent_type)
         msg_cap = self._message_cap(1500)
-        context = self._truncate(components["context"], msg_cap)
+        context = self._truncate(components["context"], min(msg_cap, int(CONFIG.get("snippet_max_chars", 500) or 500)))
 
         if len(self.compressed_context_summary) > 2000:
             self.compressed_context_summary = "..." + self.compressed_context_summary[-2000:]
@@ -1325,18 +1392,18 @@ class KokertechController:
         max_contract = min(contract_cap, max(1000, min_budget - len(system_prompt) - 4500))
         system_prompt = self._inject_agent_contract(system_prompt, max_chars=max_contract)
 
+        static_prefix = bool(CONFIG.get("kv_cache_static_prefix", True))
         bias_feedback = self._get_recent_biases()
-        if bias_feedback:
-            system_prompt += bias_feedback
+        if bias_feedback and not static_prefix: system_prompt += bias_feedback
 
         try:
             import plugin_registry
-            system_prompt = self._prompt_svc.inject_progressive_disclosure(system_prompt, plugin_registry.registry, log=lambda msg: log(f"   {msg}"))
+            system_prompt = self._prompt_svc.inject_progressive_disclosure(system_prompt, plugin_registry.registry, log=lambda msg: log(f"   {msg}"), user_query=text)
         except ImportError:
             pass
 
         user_profile = self._load_user_profile()
-        static_prefix = bool(CONFIG.get("kv_cache_static_prefix", True))
+        # static_prefix resolved above to protect KV cache prefix
         context_text = self._build_context_text(
             persona, user_profile, components["episodic_context"],
             components["weighted_episodic"], context,
@@ -1348,8 +1415,10 @@ class KokertechController:
         messages = [{"role": "system", "content": f"{system_prompt}\n\n{context_text}"}]
         messages += self._stage_assemble_history_messages(history_copy, msg_cap)
         if static_prefix and messages and messages[-1].get("role") == "user":
-            dyn_block = self._build_dynamic_context_text(components["weighted_episodic"], context)
-            messages[-1]["content"] = f"{messages[-1]['content']}\n\n{dyn_block}"
+            dyn_block = self._build_dynamic_context_text(components["weighted_episodic"], context, bias_feedback=bias_feedback)
+            if dyn_block:
+                user_query = messages[-1]["content"]
+                messages[-1]["content"] = f"{dyn_block}\n\n{user_query}".strip()
 
         log(f"MULTI-MODEL: Dispatching to {len(model_specs)} model(s)...")
 
@@ -1422,7 +1491,7 @@ class KokertechController:
             text, agent_type, episodic_limit=2, episodic_placeholder="",
         )
         msg_cap = self._message_cap(1500)
-        context = self._truncate(components["context"], msg_cap)
+        context = self._truncate(components["context"], min(msg_cap, int(CONFIG.get("snippet_max_chars", 500) or 500)))
         scbe_text = components["scbe_text"]
         episodic_context = components["episodic_context"]
         weighted_episodic = components["weighted_episodic"]
@@ -1434,7 +1503,10 @@ class KokertechController:
         target_model = self._load_target_model()
 
         def _query_with_persona(persona_text, label, ce=None):
-            system_prompt = (f"[AGENT INITIALIZATION]\n{persona_text}\n\n[LONG-TERM MEMORY]\n{context}\n\n[RECENT BIASES TO AVOID]\n{scbe_text}\n\n[EPISODIC JOURNAL]\n{episodic_context}\n\n[TOP RELEVANT ENTRIES]\n{weighted_episodic}\n\nYou are in A/B test mode.")
+            clean_ctx = self._clean_memory_metrics(context)
+            clean_epi = self._clean_memory_metrics(episodic_context)
+            clean_wgt = self._clean_memory_metrics(weighted_episodic)
+            system_prompt = (f"[AGENT INITIALIZATION]\n{persona_text}\n\n[LONG-TERM MEMORY]\n{clean_ctx}\n\n[RECENT BIASES TO AVOID]\n{scbe_text}\n\n[EPISODIC JOURNAL]\n{clean_epi}\n\n[TOP RELEVANT ENTRIES]\n{clean_wgt}\n\nYou are in A/B test mode.")
             messages = [{"role": "system", "content": system_prompt}] + base_messages
             try:
                 if stream_callback:
@@ -1491,9 +1563,9 @@ class KokertechController:
 
     # ── Provider health-check and model swap delegation ──
 
-    def provider_health_check(self) -> dict:
+    def provider_health_check(self, run_benchmark: bool = True) -> dict:
         """Delegate health check to the provider service."""
-        return self._provider_svc.provider_health_check()
+        return self._provider_svc.provider_health_check(run_benchmark=run_benchmark)
 
     def hot_swap_model(self, model_file: str, **kwargs) -> dict:
         """Delegate model swap to the provider service and sync local provider.

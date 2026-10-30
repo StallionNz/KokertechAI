@@ -28,6 +28,7 @@ Design:
 
 from __future__ import annotations
 
+import os
 import subprocess
 import threading
 from typing import Optional, List, Union
@@ -79,8 +80,9 @@ def kill_process_tree(pid: int, timeout: float = _PROCESS_TREE_KILL_TIMEOUT_S) -
 
     Returns True if all processes were terminated, False if some survived.
     Gracefully handles psutil not being available (no-op).
+    Protects the current running process (os.getpid()) per Invariant 9.
     """
-    if not _PSUTIL_AVAILABLE:
+    if not _PSUTIL_AVAILABLE or pid == os.getpid():
         return False
     try:
         parent = psutil.Process(pid)
@@ -89,7 +91,8 @@ def kill_process_tree(pid: int, timeout: float = _PROCESS_TREE_KILL_TIMEOUT_S) -
 
     procs = [parent]
     try:
-        procs.extend(parent.children(recursive=True))
+        current_pid = os.getpid()
+        procs.extend(p for p in parent.children(recursive=True) if p.pid != current_pid)
     except psutil.NoSuchProcess:
         pass
 
@@ -165,6 +168,7 @@ def run_with_limits(
     text: bool = True,
     check: bool = False,
     creationflags: int = 0,
+    shell: bool = False,
 ) -> subprocess.CompletedProcess:
     """Run a subprocess with strict timeout and memory ceiling enforcement.
 
@@ -183,6 +187,7 @@ def run_with_limits(
         check: Raise CalledProcessError on non-zero exit.
         creationflags: Platform-specific creation flags (e.g. 0x08000000 for
                        CREATE_NO_WINDOW on Windows).
+        shell: Whether to execute command through the system shell.
 
     Returns:
         subprocess.CompletedProcess with .returncode, .stdout, .stderr.
@@ -204,6 +209,8 @@ def run_with_limits(
         kwargs["env"] = env
     if creationflags:
         kwargs["creationflags"] = creationflags
+    if shell:
+        kwargs["shell"] = True
 
     # Launch the process
     proc = subprocess.Popen(cmd, **kwargs)
@@ -241,7 +248,10 @@ def run_with_limits(
             except (subprocess.SubprocessError, OSError):
                 pass
             if proc.poll() is None:
-                proc.wait()
+                try:
+                    proc.wait(timeout=2.0)
+                except (subprocess.TimeoutExpired, subprocess.SubprocessError, OSError):
+                    pass
             raise
 
         # Check memory kill event (monitor thread may have killed the process)
@@ -252,7 +262,10 @@ def run_with_limits(
             except (subprocess.SubprocessError, OSError):
                 pass
             if proc.poll() is None:
-                proc.wait()
+                try:
+                    proc.wait(timeout=2.0)
+                except (subprocess.TimeoutExpired, subprocess.SubprocessError, OSError):
+                    pass
             raise MemoryLimitExceeded(cmd, memory_mb)
 
     finally:

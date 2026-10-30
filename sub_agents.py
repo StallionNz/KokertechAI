@@ -218,10 +218,21 @@ class SynthesizerAgent(SubAgent):
 
 
 class ToolUserAgent(SubAgent):
-    """ToolUser — invoke plugins and execute system tools."""
+    """ToolUser — invoke plugins and execute system tools with multi-turn ReAct loop."""
 
     def __init__(self, **kwargs):
         super().__init__(persona="ToolUser", **kwargs)
+
+    def execute(self, task: str, temperature: Optional[float] = None, timeout: Optional[int] = None, stream_callback: Optional[Callable[[str], None]] = None) -> str:
+        """Execute task via ToolUseAgent with multi-turn tool chaining and observation feedback."""
+        try:
+            from services.tool_use_agent import ToolUseAgent
+            agent = ToolUseAgent(provider_name=self._provider_name, model=self._model)
+            return agent.execute(task, timeout=timeout or 300, stream_callback=stream_callback)
+        except (ImportError, OSError, RuntimeError, ValueError, TypeError, KeyError) as e:
+            # Fallback to single-turn persona execution if tool service is unavailable
+            logger.debug(f"ToolUseAgent fallback to SubAgent.execute: {e}")
+            return super().execute(task, temperature=temperature, timeout=timeout)
 
 
 class OrchestratorAgent(SubAgent):
@@ -459,14 +470,91 @@ def run_agent_team(
 # ---------------------------------------------------------------------------
 
 
-def _detect_intent(text: str) -> str:
-    """Classify user input into a routing bucket for the orchestrator.
+_INTENT_EXEMPLARS = {
+    "code": [
+        "write code to solve a problem",
+        "implement a feature or function",
+        "fix a bug or syntax error in the script",
+        "refactor this module or class",
+        "patch the codebase",
+        "develop a python program",
+    ],
+    "research": [
+        "research this topic or concept",
+        "search for information and documentation",
+        "explain what something is and how it works",
+        "summarize the findings and literature",
+        "gather details about a subject",
+    ],
+    "audit": [
+        "review code for bugs and security vulnerabilities",
+        "audit quality and check edge cases",
+        "verify correctness and run diagnostics",
+        "critique the architecture and test coverage",
+        "inspect implementation for flaws",
+    ],
+    "plan": [
+        "plan the architecture and milestones",
+        "design a technical solution or roadmap",
+        "break down a complex task into steps",
+        "draft an implementation strategy",
+        "outline project requirements and schedule",
+    ],
+    "tool": [
+        "execute system command or run bash script",
+        "fetch web page or download url contents",
+        "read or write file to disk",
+        "use tools to complete action",
+        "check system status or list directory files",
+    ],
+}
 
-    Heads-up: this is a deliberately simple keyword heuristic that exists
-    for the purpose of exercising the new dispatch path. It is not a
-    production classifier and should be swapped for a trained/semantic
-    classifier before any shipping code relies on it.
-    """
+_EXEMPLAR_EMBEDDINGS: Dict[str, List[List[float]]] = {}
+_EXEMPLAR_LOCK = threading.Lock()
+
+
+def _vector_cosine_similarity(vec1: List[float], vec2: List[float]) -> float:
+    """Compute cosine similarity between two numeric vectors."""
+    dot = sum(a * b for a, b in zip(vec1, vec2, strict=False))
+    norm1 = sum(a * a for a in vec1) ** 0.5
+    norm2 = sum(b * b for b in vec2) ** 0.5
+    if norm1 == 0.0 or norm2 == 0.0:
+        return 0.0
+    return float(dot / (norm1 * norm2))
+
+
+def _get_exemplar_embeddings() -> Dict[str, List[List[float]]]:
+    """Lazy-load and cache exemplar embeddings for semantic routing."""
+    global _EXEMPLAR_EMBEDDINGS
+    if _EXEMPLAR_EMBEDDINGS:
+        return _EXEMPLAR_EMBEDDINGS
+    with _EXEMPLAR_LOCK:
+        if _EXEMPLAR_EMBEDDINGS:
+            return _EXEMPLAR_EMBEDDINGS
+        try:
+            from vault.core import _get_embedding
+        except ImportError:
+            # Intentional fallback: use legacy memory_vault when modular vault is not yet imported
+            try:
+                from memory_vault import _get_embedding
+            except ImportError:
+                # Intentional fallback: memory_vault not importable
+                return {}
+        result: Dict[str, List[List[float]]] = {}
+        for intent, phrases in _INTENT_EXEMPLARS.items():
+            embeddings = []
+            for phrase in phrases:
+                emb = _get_embedding(phrase)
+                if emb:
+                    embeddings.append(emb)
+            if embeddings:
+                result[intent] = embeddings
+        _EXEMPLAR_EMBEDDINGS = result
+        return _EXEMPLAR_EMBEDDINGS
+
+
+def _keyword_detect_intent(text: str) -> str:
+    """Fast keyword heuristic classification."""
     lower = text.lower().strip()
 
     # Code / editing tasks -> Coder
@@ -503,7 +591,74 @@ def _detect_intent(text: str) -> str:
     if any(re.search(p, lower) for p in plan_markers):
         return "plan"
 
-    # Fallthrough: synthesize a direct answer
+    # Tool / execution tasks -> ToolUser
+    tool_markers = [
+        r"\btool\b", r"\brun\s+command\b", r"\bexecute\s+script\b",
+        r"\bfetch\s+url\b", r"\bdownload\b", r"\blist\s+files\b",
+    ]
+    if any(re.search(p, lower) for p in tool_markers):
+        return "tool"
+
+    return "synthesize"
+
+
+def _semantic_detect_intent(text: str, threshold: float = 0.55) -> Optional[str]:
+    """Classify user intent via vector cosine similarity against exemplar embeddings.
+
+    Returns the highest-scoring intent if similarity exceeds ``threshold``,
+    or None if embeddings are unavailable or confidence is below threshold.
+    """
+    if not text or not text.strip():
+        return None
+    try:
+        try:
+            from vault.core import _get_embedding
+        except ImportError:
+            # Intentional fallback: use legacy memory_vault when modular vault is not yet imported
+            from memory_vault import _get_embedding
+        query_emb = _get_embedding(text)
+        if not query_emb:
+            return None
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+        return None
+
+    exemplars = _get_exemplar_embeddings()
+    if not exemplars:
+        return None
+
+    best_intent = None
+    best_score = -1.0
+
+    for intent, emb_list in exemplars.items():
+        for exemplar_emb in emb_list:
+            score = _vector_cosine_similarity(query_emb, exemplar_emb)
+            if score > best_score:
+                best_score = score
+                best_intent = intent
+
+    if best_intent and best_score >= threshold:
+        return best_intent
+    return None
+
+
+def _detect_intent(text: str, use_embeddings: bool = True) -> str:
+    """Classify user input into a routing bucket for the orchestrator.
+
+    Uses a two-tier hybrid classification pipeline:
+    1. Keyword heuristic for high-precision, immediate matching.
+    2. Vector embedding cosine similarity against persona exemplars for
+       semantic understanding of natural language prompts.
+    3. Fallback to 'synthesize' when no specific persona matches.
+    """
+    keyword_intent = _keyword_detect_intent(text)
+    if keyword_intent != "synthesize":
+        return keyword_intent
+
+    if use_embeddings:
+        semantic_intent = _semantic_detect_intent(text)
+        if semantic_intent:
+            return semantic_intent
+
     return "synthesize"
 
 
@@ -529,11 +684,15 @@ def router(text: str, *, model: str = None) -> str:
         "research": "Researcher",
         "audit": "Auditor",
         "plan": "Planner",
+        "tool": "ToolUser",
         "synthesize": "Orchestrator",
     }.get(intent, "Synthesizer")
 
     # When the user just wants a synthesis, use the Orchestrator/Synthesizer.
-    agent = SubAgent(persona=persona, model=model)
+    if persona == "ToolUser":
+        agent = ToolUserAgent(model=model)
+    else:
+        agent = SubAgent(persona=persona, model=model)
     raw = agent.execute(text)
 
     # 2) Synthesize the result into a coherent response (always, unless it

@@ -17,6 +17,9 @@ SCHEMA = {
     "action": "READ_PDF",
     "path": "<absolute or relative path to PDF>"
 }
+MAX_FILE_BYTES = 50 * 1024 * 1024  # 50 MB cap
+MAX_PAGES = 100
+
 
 def execute(intent_json):
     try:
@@ -25,27 +28,36 @@ def execute(intent_json):
         return "❌ pypdf not installed. Run: pip install pypdf"
 
     raw_path = intent_json.get("path")
-    if not raw_path: return "❌ Missing 'path'."
-    
+    if not raw_path:
+        return "❌ Missing 'path'."
+
     full_path = os.path.abspath(os.path.join(WORKSPACE_DIR, raw_path.lstrip("\\/")))
-    
+
     if not is_within_workspace(full_path, WORKSPACE_DIR):
         return "❌ Security Exception: Target path is outside the strictly enforced workspace."
-        
+
     if not os.path.exists(full_path):
         return f"❌ File not found: {full_path}"
-        
+
     try:
+        file_size = os.path.getsize(full_path)
+        if file_size > MAX_FILE_BYTES:
+            return f"❌ PDF file too large ({file_size} bytes exceeds {MAX_FILE_BYTES} byte limit)."
+
+        try:
+            page_limit = max(1, min(int(intent_json.get("max_pages", 10)), MAX_PAGES))
+        except (ValueError, TypeError):
+            page_limit = 10
+
         text = ""
         with open(full_path, "rb") as f:
             reader = pypdf.PdfReader(f)
-            # Limit to first 10 pages to prevent instant VRAM overflow
-            for page in reader.pages[:10]: 
-                text += page.extract_text() + "\n"
-        
+            for page in reader.pages[:page_limit]:
+                text += (page.extract_text() or "") + "\n"
+
         if len(text) > 3000:
             text = text[:3000] + "\n...[TRUNCATED TO PROTECT VRAM]"
-            
+
         return f"✅ Read PDF ({full_path}):\n{text}"
     except Exception as e:
         return f"❌ PDF read error: {str(e)}"

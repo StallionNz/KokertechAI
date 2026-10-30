@@ -241,6 +241,11 @@ class NeuralGraphTabMixin:
         export_json_btn.clicked.connect(self._export_graph_json)
         top_bar.addWidget(export_json_btn)
 
+        export_csv_btn = QPushButton("📊 Export CSV")
+        export_csv_btn.setToolTip("Export knowledge graph nodes and edges as CSV files")
+        export_csv_btn.clicked.connect(self._export_graph_csv)
+        top_bar.addWidget(export_csv_btn)
+
         import_json_btn = QPushButton("📥 Import JSON")
         import_json_btn.setToolTip("Import a knowledge graph from a JSON file")
         import_json_btn.clicked.connect(self._import_graph_json)
@@ -1049,22 +1054,20 @@ class NeuralGraphTabMixin:
             self.current_node_content,
         )
         if ok and new_content.strip():
-            db_path = _get_positions_db_path()
-            conn = None
             try:
-                conn = sqlite3.connect(db_path, timeout=15.0)
-                conn.execute(
-                    "UPDATE core_memories SET content = ? WHERE id = ?",
-                    (new_content.strip(), self.current_node_id),
+                import memory_vault
+                node_id_int = int(self.current_node_id) if isinstance(self.current_node_id, str) and self.current_node_id.isdigit() else self.current_node_id
+                updated = memory_vault.update_entry_content(
+                    node_id_int, new_content.strip(), source="core"
                 )
-                conn.commit()
+                if updated is False:
+                    self.context.log(f"⚠️ Edit failed: Node {self.current_node_id} not found.")
+                    return
+                self.current_node_content = new_content.strip()
                 self.context.log(f"✏️ Node {self.current_node_id} successfully updated.")
                 self.render_knowledge_graph()
             except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
                 self.context.log(f"⚠️ Edit failed: {e}")
-            finally:
-                if conn:
-                    conn.close()
 
     def action_delete_node(self):
         if not self.current_node_id:
@@ -1596,23 +1599,18 @@ class NeuralGraphTabMixin:
         nodes = getattr(self, "_cached_nodes", None)
         if not nodes:
             import memory_vault
-            db_path = getattr(memory_vault, "DB_PATH", os.path.join(WORKSPACE_DIR, "kokertech_vault.db"))
-            conn = None
             try:
-                conn = sqlite3.connect(db_path, timeout=15.0)
-                cursor = conn.execute(
-                    "SELECT id, node_type, content FROM core_memories ORDER BY id"
-                )
-                nodes = {
-                    row[0]: {"type": str(row[1]) if row[1] else "fact", "content": str(row[2])}
-                    for row in cursor.fetchall()
-                }
+                with memory_vault.get_conn() as conn:
+                    cursor = conn.execute(
+                        "SELECT id, node_type, content FROM core_memories ORDER BY id"
+                    )
+                    nodes = {
+                        row[0]: {"type": str(row[1]) if row[1] else "fact", "content": str(row[2])}
+                        for row in cursor.fetchall()
+                    }
             except (sqlite3.Error, OSError) as e:
                 QMessageBox.critical(self, "Error", f"Could not load nodes: {e}")
                 return
-            finally:
-                if conn:
-                    conn.close()
 
         if not nodes or len(nodes) < 2:
             QMessageBox.information(
@@ -1820,6 +1818,59 @@ class NeuralGraphTabMixin:
             self.context.log(f'Exported KG to {os.path.basename(path)} ({entity_count} entities, {rel_count} relationships)')
         except (OSError, ValueError, RuntimeError) as e:
             QMessageBox.critical(self, 'Export Failed', f'Could not write file: {e}')
+
+    def _export_graph_csv(self):
+        """Export the knowledge graph nodes and edges as CSV files."""
+        import csv
+        import memory_vault
+        try:
+            with memory_vault.get_conn() as conn:
+                nodes_rows = conn.execute(
+                    "SELECT id, node_type, importance_score, content FROM core_memories ORDER BY id"
+                ).fetchall()
+                edges_rows = conn.execute(
+                    "SELECT rowid AS id, source_id, target_id, "
+                    "COALESCE(NULLIF(relation_type, ''), NULLIF(relationship_type, ''), 'RELATES_TO') AS relation_type, "
+                    "COALESCE(weight, 1.0) AS weight FROM memory_links ORDER BY rowid"
+                ).fetchall()
+        except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
+            QMessageBox.critical(self, "Export Failed", f"Could not query vault: {e}")
+            return
+
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Knowledge Graph Nodes (CSV)",
+            os.path.join(WORKSPACE_DIR, "knowledge_graph_nodes.csv"),
+            "CSV Files (*.csv)"
+        )
+        if not path:
+            return
+
+        try:
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(["id", "type", "importance", "content"])
+                for r in nodes_rows:
+                    writer.writerow([r[0], r[1] or "fact", r[2] if r[2] is not None else 5, r[3] or ""])
+
+            base_dir = os.path.dirname(path)
+            edges_filename = os.path.basename(path).replace("nodes", "edges")
+            if edges_filename == os.path.basename(path):
+                name, ext = os.path.splitext(os.path.basename(path))
+                edges_filename = f"{name}_edges{ext}"
+            edges_path = os.path.join(base_dir, edges_filename)
+
+            with open(edges_path, "w", encoding="utf-8", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(["id", "source_id", "target_id", "relation_type", "weight"])
+                for r in edges_rows:
+                    writer.writerow([r[0], r[1], r[2], r[3] or "RELATES_TO", r[4] if r[4] is not None else 1.0])
+
+            self.context.log(
+                f"Exported KG to CSV: {len(nodes_rows)} nodes ({os.path.basename(path)}) "
+                f"and {len(edges_rows)} edges ({edges_filename})"
+            )
+        except (OSError, ValueError, RuntimeError) as e:
+            QMessageBox.critical(self, "Export Failed", f"Could not write CSV: {e}")
 
     # -- Sprint 13 #25: Import knowledge graph from JSON --
     def _import_graph_json(self):

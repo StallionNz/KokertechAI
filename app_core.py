@@ -183,8 +183,17 @@ class KokertechDashboard(
                 self.file_logger.error(f"[Pre-warm] Unexpected error: {e}")
                 self._set_model_status(f"❌ {e}"[:60], "#EF4444")
 
+        def _prewarm_embeddings():
+            try:
+                from memory_vault import _get_model
+                _get_model()
+                self.file_logger.info("[Pre-warm] Embedding model pre-warmed successfully")
+            except (ImportError, RuntimeError, OSError, ValueError) as emb_err:
+                self.file_logger.debug(f"[Pre-warm] Embedding pre-warm non-fatal: {emb_err}")
+
         import os, time, threading
         threading.Thread(target=_load_in_background, daemon=True, name="prewarm-model").start()
+        threading.Thread(target=_prewarm_embeddings, daemon=True, name="prewarm-embeddings").start()
 
     def _init_ui_and_state(self):
         """Initialize UI, window geometry, theme, and other UI-related state."""

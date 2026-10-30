@@ -32,7 +32,7 @@ from scripts import safe_subprocess
 logger = get_logger(name="ToolExecutionService")
 
 # Windows process creation flag to prevent console window popup
-_CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
 
 # psutil availability
 _PSUTIL_AVAILABLE = False
@@ -150,22 +150,54 @@ class CommandPolicyGuard:
         except SyntaxError as e:
             return RiskLevel.DESTRUCTIVE, f"Python SyntaxError: {e}"
 
+        # Track imported names and aliases to resolve direct/aliased calls
+        import_map: Dict[str, str] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    asname = alias.asname or alias.name
+                    import_map[asname] = alias.name
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                for alias in node.names:
+                    asname = alias.asname or alias.name
+                    import_map[asname] = f"{mod}.{alias.name}" if mod else alias.name
+
+        dangerous_names = {
+            "rmtree", "system", "unlink", "remove", "rmdir",
+            "shutil.rmtree", "os.system", "posix.system",
+            "os.unlink", "os.remove", "os.rmdir",
+            "subprocess.Popen", "subprocess.call", "subprocess.run",
+            "eval", "exec", "__import__",
+        }
+
         for node in ast.walk(tree):
             # Check for direct calls to dangerous functions
             if isinstance(node, ast.Call):
-                func_name = ""
+                resolved_names = set()
                 if isinstance(node.func, ast.Name):
-                    func_name = node.func.id
+                    raw_id = node.func.id
+                    resolved_names.add(raw_id)
+                    if raw_id in import_map:
+                        resolved_names.add(import_map[raw_id])
                 elif isinstance(node.func, ast.Attribute):
-                    # e.g., os.system, shutil.rmtree
+                    attr = node.func.attr
+                    # Unambiguous filesystem wipe methods are dangerous even without prefix
+                    if attr in {"rmtree", "rmdir"}:
+                        resolved_names.add(attr)
                     val = node.func.value
-                    prefix = getattr(val, "id", "") if isinstance(val, ast.Name) else ""
-                    func_name = f"{prefix}.{node.func.attr}" if prefix else node.func.attr
+                    if isinstance(val, ast.Name):
+                        mod_alias = val.id
+                        mod_real = import_map.get(mod_alias, mod_alias)
+                        resolved_names.add(f"{mod_alias}.{attr}")
+                        resolved_names.add(f"{mod_real}.{attr}")
 
-                if func_name in {"os.system", "shutil.rmtree", "posix.system"}:
+                matched = resolved_names & dangerous_names
+                if matched:
+                    call_label = sorted(matched, key=len, reverse=True)[0]
                     return (
                         RiskLevel.DESTRUCTIVE,
-                        f"Prohibited call '{func_name}' detected in Python AST",
+                        f"Prohibited call '{call_label}' detected in Python AST",
                     )
 
         # Also run regex screen over raw code for shell commands embedded in strings
@@ -226,8 +258,13 @@ class ToolExecutionService:
         self,
         target_path: str,
         allowed_dirs: Optional[List[str]] = None,
+        allow_root: bool = False,
     ) -> bool:
-        """Verify that target_path resides within one of the allowed directories."""
+        """Verify that target_path resides within one of the allowed directories.
+
+        When allow_root is False (default), targeting the root directory itself is
+        rejected per Zero-Trust Invariant 7.
+        """
         if not target_path:
             return False
         try:
@@ -235,7 +272,9 @@ class ToolExecutionService:
             search_roots = allowed_dirs or [self.workspace]
             for root in search_roots:
                 resolved_root = Path(root).resolve()
-                if resolved_target == resolved_root or resolved_target.is_relative_to(resolved_root):
+                if resolved_target == resolved_root:
+                    return allow_root
+                if resolved_target.is_relative_to(resolved_root):
                     return True
             return False
         except (OSError, ValueError):
@@ -275,7 +314,7 @@ class ToolExecutionService:
 
         # 2. Path containment check
         work_dir = os.path.abspath(cwd or self.workspace)
-        if enforce_containment and not self.check_path_containment(work_dir):
+        if enforce_containment and not self.check_path_containment(work_dir, allow_root=True):
             err_msg = f"Path containment violation: '{work_dir}' is outside allowed directories."
             self.audit_log("containment_violation", {"command": cmd_str, "cwd": work_dir})
             return ToolExecutionResult(

@@ -25,6 +25,7 @@ def _ctrl():
         from kokertechController import KokertechController
         c = KokertechController()
     c.history = []
+    c._load_target_model = lambda: "mock-model"
     # Also reset the Sprint 3 service's internal history so facade mirrors
     # stay in sync after _refresh_history_mirror() calls.
     try:

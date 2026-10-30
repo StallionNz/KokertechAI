@@ -512,21 +512,72 @@ def update_entry_content(
     """Update content for a core memory or episodic entry.
 
     source: 'core' for core_memories, 'episodic' for episodic_journal.
-    Returns True on success.
+    Synchronizes the FTS5 full-text index, updates vector embeddings,
+    and invalidates the in-memory vector cache.
+    Returns True on success, False if entry does not exist or invalid ID.
     """
+    if not isinstance(entry_id, int) or isinstance(entry_id, bool) or entry_id <= 0:
+        return False
+    if not isinstance(new_content, str) or not new_content.strip():
+        raise ValueError("new_content must be a non-empty string")
+    if source not in ("core", "episodic"):
+        raise ValueError(f"source must be 'core' or 'episodic', got: {source}")
+
     ensure_tables_exist()
     with get_conn() as conn:
         if source == "core":
-            conn.execute(
-                "UPDATE core_memories SET content = ? WHERE id = ?",
-                (new_content, entry_id),
-            )
+            row = conn.execute(
+                "SELECT content FROM core_memories WHERE id = ?", (entry_id,)
+            ).fetchone()
+            if not row:
+                return False
+            old_content = row[0]
+
+            embedding = _get_embedding(new_content)
+            if embedding is not None:
+                _check_embedding_dims(embedding, "update_entry_content")
+                embedding_blob = _encode_embedding(embedding)
+                conn.execute(
+                    "UPDATE core_memories SET content = ?, embedding = ? WHERE id = ?",
+                    (new_content, embedding_blob, entry_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE core_memories SET content = ? WHERE id = ?",
+                    (new_content, entry_id),
+                )
+            conn.commit()
+
+            mv = _get_mv()
+            if mv and hasattr(mv, "_fts_sync_core_update"):
+                mv._fts_sync_core_update(conn, entry_id, old_content, new_content)
+            else:
+                from vault.search import _fts_sync_core_update
+                _fts_sync_core_update(conn, entry_id, old_content, new_content)
         else:
+            row = conn.execute(
+                "SELECT summary FROM episodic_journal WHERE id = ?", (entry_id,)
+            ).fetchone()
+            if not row:
+                return False
+            old_summary = row[0]
+
             conn.execute(
                 "UPDATE episodic_journal SET summary = ? WHERE id = ?",
                 (new_content, entry_id),
             )
-        conn.commit()
+            conn.commit()
+
+            mv = _get_mv()
+            if mv and hasattr(mv, "_fts_sync_episodic_update"):
+                mv._fts_sync_episodic_update(conn, entry_id, old_summary, new_content)
+            else:
+                from vault.search import _fts_sync_episodic_update
+                _fts_sync_episodic_update(conn, entry_id, old_summary, new_content)
+
+    if source == "core":
+        _invalidate_vector_cache()
+    auto_checkpoint_wal()
     return True
 
 

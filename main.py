@@ -5,6 +5,9 @@ Launches the PyQt6 desktop GUI dashboard (app_core.py).
 import sys
 import os
 
+# Prevent OpenMP runtime conflict between PyTorch (Intel OpenMP) and llama.dll (LLVM OpenMP)
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
 # Ensure workspace root is in sys.path
 WORKSPACE = os.path.dirname(os.path.abspath(__file__))
 if WORKSPACE not in sys.path:

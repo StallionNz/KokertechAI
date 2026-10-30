@@ -109,7 +109,19 @@ class ContextService:
         def _semantic():
             try:
                 docs = semantic_search_fn(text, top_k=1)
-                return ("context", docs[0][2] if docs else "No prior history found.")
+                if not docs or not docs[0] or len(docs[0]) < 3:
+                    return ("context", "No prior history found.")
+                raw_c = str(docs[0][2] or "").strip()
+                if not raw_c:
+                    return ("context", "No prior history found.")
+                from config import CONFIG
+                max_c = int(CONFIG.get("snippet_max_chars", 500) or 500)
+                if len(raw_c) > max_c and "no prior" not in raw_c.lower():
+                    try:
+                        raw_c = memory_vault.fts_snippet(raw_c, text, max_chars=max_c)
+                    except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
+                        raw_c = raw_c[:max_c] + "..."
+                return ("context", raw_c)
             except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError) as e:
                 logger.debug(f"semantic_search failed in fetch_components (graceful fallback): {e}")
                 return ("context", "No prior history found.")

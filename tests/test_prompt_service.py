@@ -54,6 +54,60 @@ class TestPromptServiceDelegations(unittest.TestCase):
         self.assertEqual(messages[0]["role"], "system")
         self.assertEqual(messages[-1]["role"], "user")
 
+    def test_build_messages_with_dynamic_model_budget(self) -> None:
+        """Dynamic budget from model_name evicts older history for compact models."""
+        long_history = [
+            {"role": "user", "content": "A" * 1500},
+            {"role": "assistant", "content": "B" * 1500},
+            {"role": "user", "content": "C" * 1500},
+            {"role": "assistant", "content": "D" * 1500},
+        ]
+        # qwen2.5-0.5b has token limit 1024 => 2867 chars budget
+        messages = self.svc.build_messages(
+            system_prompt="sys",
+            context_text="ctx",
+            history=long_history,
+            user_input="latest",
+            model_name="qwen2.5-0.5b",
+        )
+        total_chars = sum(len(m["content"]) for m in messages)
+        self.assertLessEqual(total_chars, 2867)
+        self.assertEqual(messages[0]["role"], "system")
+        # Invariant: Turn alternation must never leave an orphaned assistant turn after system
+        self.assertEqual(messages[1]["role"], "user")
+        self.assertEqual(messages[-1]["content"], "latest")
+
+    def test_build_messages_with_explicit_budget_override(self) -> None:
+        """Explicit budget parameter overrides model budget calculation."""
+        history = [
+            {"role": "user", "content": "X" * 1000},
+            {"role": "assistant", "content": "Y" * 1000},
+            {"role": "user", "content": "Z" * 1000},
+        ]
+        messages = self.svc.build_messages(
+            system_prompt="sys",
+            context_text="ctx",
+            history=history,
+            user_input="final",
+            budget=800,
+        )
+        total_chars = sum(len(m["content"]) for m in messages)
+        self.assertLessEqual(total_chars, 800)
+        self.assertEqual(messages[-1]["content"], "final")
+
+    def test_compute_model_input_budget_tag_resolution(self) -> None:
+        """Verify model tags resolve to correct character budgets."""
+        from services.provider_service import compute_model_input_budget
+        # 1024 * 4 * 0.7 = 2867
+        self.assertEqual(compute_model_input_budget("qwen2.5-0.5b-chat"), 2867)
+        # 2048 * 4 * 0.7 = 5734
+        self.assertEqual(compute_model_input_budget("gemma:2b-instruct"), 5734)
+        # 4096 * 4 * 0.7 = 11468 (unknown default)
+        self.assertEqual(compute_model_input_budget("unknown-model-xyz"), 11468)
+        self.assertEqual(compute_model_input_budget(None), 11468)
+        # 100000 * 4 * 0.7 = 280000
+        self.assertEqual(compute_model_input_budget("claude-3-opus"), 280000)
+
 
 class TestPromptServiceProgressiveDisclosure(unittest.TestCase):
     """REGRESSION GUARD: Verify progressive tool disclosure lifecycle & TTL management."""

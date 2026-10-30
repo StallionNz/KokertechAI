@@ -49,6 +49,7 @@ class ProviderStreamService:
         cancel_event=None,
         stream_callback=None,
         response_format=None,
+        cache_prompt: Optional[bool] = None,
     ):
         """Execute a streaming chat completion using the given provider.
 
@@ -79,6 +80,7 @@ class ProviderStreamService:
                 max_tokens=max_tokens, timeout=timeout,
                 cancel_event=cancel_event,
                 response_format=response_format,
+                cache_prompt=cache_prompt,
             ):
                 if chunk.get("error"):
                     logger.warning(f"Stream error: {chunk['error']}")

@@ -12,6 +12,7 @@ Provides:
 
 import json
 import re
+from collections import OrderedDict
 from enum import Enum
 from typing import Dict, List, Optional
 from PyQt6.QtCore import Qt, pyqtSignal
@@ -27,6 +28,29 @@ from html_sanitizer import escape_message_html
 EXECUTABLE_LANGUAGES = frozenset({
     "python", "py", "bash", "sh", "shell", "powershell", "ps1"
 })
+
+_RENDERED_BLOCK_CACHE: "OrderedDict[tuple, str]" = OrderedDict()
+_MAX_BLOCK_CACHE = 256
+
+
+def _cache_get(key: tuple) -> Optional[str]:
+    if key in _RENDERED_BLOCK_CACHE:
+        _RENDERED_BLOCK_CACHE.move_to_end(key)
+        return _RENDERED_BLOCK_CACHE[key]
+    return None
+
+
+def _cache_set(key: tuple, html_str: str) -> str:
+    _RENDERED_BLOCK_CACHE[key] = html_str
+    _RENDERED_BLOCK_CACHE.move_to_end(key)
+    while len(_RENDERED_BLOCK_CACHE) > _MAX_BLOCK_CACHE:
+        _RENDERED_BLOCK_CACHE.popitem(last=False)
+    return html_str
+
+
+def clear_rendered_block_cache() -> None:
+    """Clear the bounded HTML memoization cache for completed canvas blocks."""
+    _RENDERED_BLOCK_CACHE.clear()
 
 
 class CanvasBlockType(str, Enum):
@@ -53,9 +77,13 @@ class CanvasBlockRenderer:
         # Step 1: Extract and render <think> / <thinking> tags
         def _replace_think(match: re.Match) -> str:
             raw_think = match.group(1).strip()
+            ck = ("think", raw_think)
+            cached = _cache_get(ck)
+            if cached is not None:
+                return cached
             char_count = len(raw_think)
             escaped_think = escape_message_html(raw_think)
-            return (
+            return _cache_set(ck, (
                 f"<div style='margin: 8px 0; border: 1px solid rgba(139, 92, 246, 0.35); "
                 f"border-radius: 4px; background-color: rgba(139, 92, 246, 0.07);'>"
                 f"<div style='padding: 5px 10px; font-size: 8.5pt; font-weight: bold; "
@@ -65,7 +93,7 @@ class CanvasBlockRenderer:
                 f"<div style='padding: 8px 12px; font-size: 9.5pt; color: #D1D5DB; font-style: italic; "
                 f"line-height: 1.45;'>{escaped_think}</div>"
                 f"</div>"
-            )
+            ))
 
         processed = re.sub(
             r"<(?:think|thinking)>(.*?)</(?:think|thinking)>",
@@ -77,6 +105,10 @@ class CanvasBlockRenderer:
         # Step 2: Extract and render <<TOOL_CALL:{...}>>
         def _replace_tool(match: re.Match) -> str:
             payload_str = match.group(1).strip()
+            ck = ("tool", payload_str)
+            cached = _cache_get(ck)
+            if cached is not None:
+                return cached
             try:
                 payload = json.loads(payload_str)
                 tool_name = str(payload.get("name", "tool"))
@@ -87,7 +119,7 @@ class CanvasBlockRenderer:
                 args_formatted = payload_str
 
             escaped_args = escape_message_html(args_formatted)
-            return (
+            return _cache_set(ck, (
                 f"<div style='margin: 8px 0; border: 1px solid rgba(245, 158, 11, 0.35); "
                 f"border-radius: 4px; background-color: rgba(245, 158, 11, 0.06);'>"
                 f"<div style='padding: 5px 10px; font-size: 8.5pt; font-weight: bold; "
@@ -97,7 +129,7 @@ class CanvasBlockRenderer:
                 f"<pre style='padding: 8px 12px; margin: 0; font-size: 8.5pt; color: #E5E7EB; "
                 f"font-family: Consolas, monospace;'>{escaped_args}</pre>"
                 f"</div>"
-            )
+            ))
 
         processed = re.sub(
             r"<<TOOL_CALL:(.*?)>>",
@@ -188,6 +220,11 @@ class CanvasBlockRenderer:
     @staticmethod
     def _format_code_block(block_id: str, lang: str, code: str) -> str:
         """Format an interactive code container with language pill and actions."""
+        ck = ("code", block_id, lang, code)
+        cached = _cache_get(ck)
+        if cached is not None:
+            return cached
+
         display_lang = lang.upper() if lang else "CODE"
         escaped_code = escape_message_html(code)
 
@@ -206,7 +243,7 @@ class CanvasBlockRenderer:
             f"📋 Copy</a>"
         )
 
-        return (
+        return _cache_set(ck, (
             f"<div style='margin: 10px 0; border: 1px solid rgba(255, 255, 255, 0.12); "
             f"border-radius: 5px; background-color: #0A0E17;'>"
             # Header
@@ -220,7 +257,7 @@ class CanvasBlockRenderer:
             f"font-size: 9.5pt; color: #E5E7EB; line-height: 1.45; overflow-x: auto;'>"
             f"{escaped_code}</pre>"
             f"</div>"
-        )
+        ))
 
     @staticmethod
     def format_output_card(
@@ -231,6 +268,11 @@ class CanvasBlockRenderer:
         collapsed: bool = False,
     ) -> str:
         """Format terminal or subagent execution output into a styled canvas card."""
+        ck = ("output", block_id, title, content, duration_ms, collapsed)
+        cached = _cache_get(ck)
+        if cached is not None:
+            return cached
+
         escaped_content = escape_message_html(content)
         duration_badge = (
             f"<span style='float: right; color: #9CA3AF; font-size: 8pt; margin-left: 8px;'>"
@@ -244,7 +286,7 @@ class CanvasBlockRenderer:
             f"📋 Copy</a>"
         )
         display_style = "display: none;" if collapsed else "display: block;"
-        return (
+        return _cache_set(ck, (
             f"<div style='margin: 8px 0; border: 1px solid rgba(148, 163, 184, 0.25); "
             f"border-radius: 4px; background-color: #0A0E17;'>"
             f"<div style='padding: 6px 12px; background-color: rgba(255, 255, 255, 0.04); "
@@ -256,7 +298,7 @@ class CanvasBlockRenderer:
             f"font-size: 9pt; color: #E2E8F0; line-height: 1.4; overflow-x: auto; {display_style}'>"
             f"{escaped_content}</pre>"
             f"</div>"
-        )
+        ))
 
 
 class PromptChipsBar(QWidget):
@@ -299,6 +341,7 @@ class PromptChipsBar(QWidget):
                 widget.deleteLater()
 
         clean_chips = [c.strip() for c in chips if c and c.strip()]
+        self._active_chips = clean_chips[:4]
         if not clean_chips:
             self.hide()
             return

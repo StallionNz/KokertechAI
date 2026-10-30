@@ -72,7 +72,7 @@ class HistoryService:
         # Default workspace — __init__ callers may overwrite via attr set
         # (the facade wires this before the first eviction pass).
         self.workspace: str = DEFAULT_WORKSPACE
-        self.summary_file: str = os.path.join(self.workspace, "context_summary.txt")
+        self.summary_file: str = os.environ.get("KOKERTECH_TEST_SUMMARY_FILE") or os.path.join(self.workspace, "context_summary.txt")
         self.memory_limit: int = 2
         self._large_context_tags = _LARGE_CONTEXT_TAGS
 
@@ -291,7 +291,9 @@ class HistoryService:
             _SHORT_THRESHOLD = 200
         _normalized_len = len(text_to_summarize.strip().replace('\n', ' ').replace('\r', ''))
         if _skip_enabled and _normalized_len < _SHORT_THRESHOLD:
-            quick_summary = text_to_summarize.strip()[:200]
+            clean_summary = re.sub(r'\{[^{}]*"action"\s*:\s*"([^"]+)"[^{}]*\}', r'[action: \1]', text_to_summarize.strip())
+            clean_summary = re.sub(r'\{[^{}]*\}', '[data]', clean_summary)
+            quick_summary = clean_summary[:200]
             self.compressed_context_summary += f"\n- {quick_summary}"
             self.write_summary(quick_summary)
             try:

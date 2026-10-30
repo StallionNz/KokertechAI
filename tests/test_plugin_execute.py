@@ -85,6 +85,16 @@ class TestWriteFilePlugin(unittest.TestCase):
         from plugins.write_file import execute
         self.assertIn('Security', execute({'path': '../../evil', 'content': 'x'}))
 
+    def test_workspace_root_target_blocked(self):
+        """ANTI-FRAGILITY: WRITE_FILE must reject the workspace root itself."""
+        from plugins.write_file import execute
+        for root_target in ('.', '/', '\\', ''):
+            res = execute({'path': root_target, 'content': 'x'})
+            if root_target == '':
+                self.assertIn('Missing', res)
+            else:
+                self.assertIn('Security Exception', res)
+
     def test_success(self):
         import plugins.write_file
         tmp = _make_temp_workspace()
@@ -362,6 +372,37 @@ class TestFetchWebPlugin(unittest.TestCase):
         from plugins.fetch_web import execute
         result = execute({'url': 'http://example.com/404'})
         self.assertIn('failed', result.lower())
+
+    def test_blocks_localhost_and_private_ips(self):
+        """ANTI-FRAGILITY: FETCH_WEB must block localhost and private subnets."""
+        from plugins.fetch_web import execute
+        for blocked_url in (
+            'http://127.0.0.1:8000',
+            'http://localhost:11434',
+            'http://192.168.1.1',
+            'http://10.0.0.1',
+            'http://169.254.169.254',
+            'http://2130706433/',
+            'http://0x7f000001/',
+            'http://[::ffff:127.0.0.1]/',
+        ):
+            res = execute({'url': blocked_url})
+            self.assertIn('Security Exception', res)
+            self.assertIn('blocked', res.lower())
+
+    @patch('requests.get')
+    def test_blocks_redirect_to_loopback_target(self, mock_get):
+        """ANTI-FRAGILITY: FETCH_WEB must validate every 30x redirect target against SSRF."""
+        from plugins.fetch_web import execute
+        redirect_resp = MagicMock(
+            status_code=302,
+            headers={'Location': 'http://127.0.0.1:1234/v1/models'},
+        )
+        mock_get.return_value = redirect_resp
+        with patch('plugins.fetch_web.socket.getaddrinfo', return_value=[(2, 1, 6, '', ('93.184.216.34', 0))]):
+            res = execute({'url': 'http://example.com/start'})
+        self.assertIn('Security Exception', res)
+        self.assertEqual(mock_get.call_count, 1)
 
 
 class TestSearchWebPlugin(unittest.TestCase):

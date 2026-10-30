@@ -7,6 +7,7 @@ No external AI providers (no HTTP API calls).
 """
 
 import os
+import re
 import sys
 import time
 import json
@@ -23,6 +24,55 @@ from config import CONFIG
 from logging_config import get_logger
 
 logger = get_logger(name="AIBase")
+
+_BACKENDS_LOADED: bool = False
+
+
+def _init_llama_gpu_backend(load_backends: bool = False) -> None:
+    """Ensure llama-cpp-python binds to hardware-accelerated Vulkan/CUDA binaries.
+
+    Configures LLAMA_CPP_LIB_PATH and DLL search directories at import time.
+    Dynamic backend registration (Vulkan GPU device probe) is deferred
+    until load_backends=True (on first model load) to avoid import overhead.
+    """
+    global _BACKENDS_LOADED
+    workspace = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(workspace, "models", "lp"),
+        os.path.join(CONFIG.get("models_dir", ""), "lp") if "models_dir" in CONFIG else "",
+    ]
+    for lp in candidates:
+        if lp and os.path.isdir(lp) and os.path.isfile(os.path.join(lp, "llama.dll")):
+            os.environ.setdefault("LLAMA_CPP_LIB_PATH", lp)
+            os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+            if hasattr(os, "add_dll_directory"):
+                try:
+                    os.add_dll_directory(lp)
+                except OSError:
+                    pass  # graceful fallback: non-fatal if already registered or path invalid
+            if lp not in os.environ.get("PATH", ""):
+                os.environ["PATH"] = lp + os.pathsep + os.environ.get("PATH", "")
+            if load_backends and not _BACKENDS_LOADED:
+                try:
+                    import ctypes
+                    ggml_path = os.path.join(lp, "ggml.dll")
+                    if os.path.isfile(ggml_path):
+                        ggml = ctypes.CDLL(ggml_path)
+                        if hasattr(ggml, "ggml_backend_load_all_from_path"):
+                            ggml.ggml_backend_load_all_from_path.argtypes = [ctypes.c_char_p]
+                            ggml.ggml_backend_load_all_from_path(lp.encode("utf-8"))
+                            _BACKENDS_LOADED = True
+                except (OSError, RuntimeError, ValueError) as err:
+                    logger.debug(f"ggml backend load failed: {err}")
+            break
+
+
+def ensure_vulkan_backend_loaded() -> None:
+    """Explicitly ensure hardware-accelerated Vulkan dynamic backends are registered."""
+    _init_llama_gpu_backend(load_backends=True)
+
+
+_init_llama_gpu_backend(load_backends=False)
 
 # ─── Module-level state ─────────────────────────────────────────────
 try:
@@ -454,6 +504,13 @@ def _normalize_chat_messages(messages: list) -> list:
     if system_parts:
         normalized.append({"role": "system", "content": "\n\n".join(system_parts)})
 
+    # Ensure the first non-system turn is always "user" when user turns exist,
+    # preventing Jinja chat_template exceptions on strict GGUF templates
+    # (e.g. Ministral/Mistral) after odd-count history pruning.
+    if any(m.get("role") == "user" for m in non_system):
+        while non_system and non_system[0].get("role") == "assistant":
+            non_system.pop(0)
+
     for m in non_system:
         role = m["role"]
         if not normalized or normalized[-1]["role"] == "system":
@@ -616,6 +673,8 @@ def get_provider(name: str = "local_llm", default_model: str = "") -> AIProvider
         models_dir = CONFIG.get("models_dir", "models")
         n_ctx = CONFIG.get("llm_n_ctx") or CONFIG.get("n_ctx", 0)
         n_gpu_layers = CONFIG.get("llm_n_gpu_layers") or CONFIG.get("n_gpu_layers", 0)
+        auto_gpu = bool(CONFIG.get("llm_n_gpu_layers_auto", False))
+        n_gpu_layers = _resolve_n_gpu_layers(model, n_gpu_layers, auto=auto_gpu)
         n_threads = CONFIG.get("llm_n_threads") or CONFIG.get("n_threads", 4)
 
         provider = LocalLLMProvider(
@@ -811,6 +870,51 @@ def _resolve_n_ctx(model_name: str, configured_n_ctx: int = 0) -> int:
     return 2048
 
 
+_MODEL_GPU_LAYERS_TABLE = {
+    "qwen2.5-0.5b": 24,
+    "0.5b": 24,
+    "1b": 24,
+    "2b": 18,
+    "3b": 14,
+    "4b": 12,
+    "7b": 8,
+    "8b": 6,
+}
+
+
+def _resolve_n_gpu_layers(model_name: str, configured_n_gpu_layers: int = 0, auto: bool = False) -> int:
+    """Resolve GPU layer offload count for a given model.
+
+    - If explicit layers given (> 0) and not auto: respects configured_n_gpu_layers.
+    - If auto is False (and configured_n_gpu_layers != -1): returns configured_n_gpu_layers (e.g. 0).
+    - If auto is True (or configured_n_gpu_layers == -1): matches model name against
+      known layer budgets or defaults to 12.
+    """
+    if not auto and configured_n_gpu_layers != -1:
+        return configured_n_gpu_layers
+    lower = (model_name or "").lower()
+    if "qwen2.5-0.5b" in lower:
+        return 24
+    m = re.search(r"(?<![\d.])(\d+(?:\.\d+)?)b\b", lower)
+    if m:
+        size_b = float(m.group(1))
+        if size_b <= 1.0:
+            return 24
+        if size_b <= 2.0:
+            return 18
+        if size_b <= 3.0:
+            return 14
+        if size_b <= 4.0:
+            return 12
+        if size_b <= 7.0:
+            return 8
+        return 6
+    for prefix, layers in sorted(_MODEL_GPU_LAYERS_TABLE.items(), key=lambda x: -len(x[0])):
+        if prefix in lower:
+            return layers
+    return 12
+
+
 class LocalLLMProvider(AIProvider):
     """Local GGUF model provider via llama-cpp-python.
 
@@ -829,7 +933,12 @@ class LocalLLMProvider(AIProvider):
         self.model_file = model_file
         self.configured_n_ctx = n_ctx or CONFIG.get("llm_n_ctx", 0) or CONFIG.get("n_ctx", 0)
         self.active_n_ctx = 0
-        self.n_gpu_layers = n_gpu_layers
+        auto_gpu = bool(CONFIG.get("llm_n_gpu_layers_auto", False))
+        self.n_gpu_layers = _resolve_n_gpu_layers(
+            model_file or default_model,
+            n_gpu_layers,
+            auto=auto_gpu,
+        )
         self.n_threads = n_threads
         self.n_batch = n_batch or CONFIG.get("llm_n_batch", 512)
         self.n_threads_batch = n_threads_batch or CONFIG.get("llm_n_threads_batch", 0)
@@ -842,6 +951,7 @@ class LocalLLMProvider(AIProvider):
         self._inference_lock = threading.Lock()
         self._load_lock = threading.RLock()
         self._last_model_name = ""
+        self._last_latency_ms = 0.0
 
     def is_loaded(self) -> bool:
         """True when a model instance is resident (loaded and ready).
@@ -917,6 +1027,7 @@ class LocalLLMProvider(AIProvider):
             self._model_path = model_path
             self._last_model_name = os.path.basename(model_path)
             try:
+                _init_llama_gpu_backend(load_backends=True)
                 import llama_cpp
                 _init_llama_log_callback()
             except (ImportError, OSError, RuntimeError) as e:
@@ -1018,7 +1129,7 @@ class LocalLLMProvider(AIProvider):
                             n_threads=self.n_threads,
                             verbose=_stderr_ok,
                         )
-                if CONFIG.get("kv_cache_prefix_reuse", False):
+                if CONFIG.get("kv_cache_prefix_reuse", True):
                     self._setup_kv_cache()
                 load_ms = int((time.time() - t0) * 1000)
                 _report(
@@ -1435,7 +1546,11 @@ class LocalLLMProvider(AIProvider):
             # Resolve parameters
             model_name = model or self._last_model_name
             n_ctx_val = self._get_active_n_ctx(model_name)
-            max_tokens_cap = CONFIG.get("llm_max_tokens_cap", 1024)
+            max_tokens_cap = CONFIG.get("llm_max_tokens_cap")
+            if not max_tokens_cap or max_tokens_cap <= 0:
+                thinking_cap = CONFIG.get("max_thinking_tokens", 512) or 0
+                final_cap = CONFIG.get("max_final_tokens", 2048) or 0
+                max_tokens_cap = max(1024, thinking_cap + final_cap)
             if max_tokens is None or max_tokens <= 0:
                 max_tokens = min(n_ctx_val // 2, max_tokens_cap)
             if temperature is None:
@@ -1614,7 +1729,11 @@ class LocalLLMProvider(AIProvider):
 
             model_name = model or self._last_model_name
             n_ctx_val = self._get_active_n_ctx(model_name)
-            max_tokens_cap = CONFIG.get("llm_max_tokens_cap", 1024)
+            max_tokens_cap = CONFIG.get("llm_max_tokens_cap")
+            if not max_tokens_cap or max_tokens_cap <= 0:
+                thinking_cap = CONFIG.get("max_thinking_tokens", 512) or 0
+                final_cap = CONFIG.get("max_final_tokens", 2048) or 0
+                max_tokens_cap = max(1024, thinking_cap + final_cap)
             if max_tokens is None or max_tokens <= 0:
                 max_tokens = min(n_ctx_val // 2, max_tokens_cap)
             if temperature is None:
@@ -1743,7 +1862,7 @@ class LocalLLMProvider(AIProvider):
                     m["name"] = os.path.relpath(m["path"], directory)
         return models
 
-    def health_check(self) -> dict:
+    def health_check(self, run_benchmark: bool = True) -> dict:
         """Return a dict with provider health diagnostics.
 
         Reports: model loaded state, model name, context window, GPU layers,
@@ -1753,10 +1872,13 @@ class LocalLLMProvider(AIProvider):
         this method triggers a load so the returned diagnostics reflect the
         actual model state rather than reporting ``ok=False, n_ctx=0``.
 
-        Thread-safety: the 1-token benchmark acquires ``_inference_lock``
-        with ``blocking=False`` so it cannot race with a concurrent
-        ``chat_completion`` call. If the lock is held, the benchmark
-        is skipped (latency_ms stays 0) to avoid blocking the caller.
+        Parameters
+        ----------
+        run_benchmark : bool, optional
+            When True, runs a 1-token test completion ("OK") to measure live
+            latency. When False (e.g. periodic background polling from HealthTab),
+            benchmark execution is skipped to avoid evicting the llama.cpp KV
+            prefix cache and displacing user prompt tokens.
         """
         # Health-check may load an explicitly-selected model so the first
         # call returns accurate state. With no selection it reports the
@@ -1802,40 +1924,43 @@ class LocalLLMProvider(AIProvider):
             "latency_ms": 0,
         }
 
-        # VRAM query (best-effort, non-fatal on failure)
+        # VRAM query (best-effort, non-fatal on failure via utils.gpu SSOT)
         try:
-            cmd = ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"]
-            cf = 0x08000000 if os.name == "nt" else 0
-            vram = int(subprocess.check_output(cmd, creationflags=cf).decode().strip())
-            result["vram_used_mb"] = vram
-        except (OSError, subprocess.SubprocessError, ValueError) as err:
-            logger.debug(f"nvidia-smi query failed: {err}")
+            from utils.gpu import get_vram_usage
+
+            result["vram_used_mb"] = get_vram_usage()
+        except (OSError, RuntimeError, ValueError) as err:
+            # Graceful fallback: non-fatal if VRAM probe fails
+            logger.debug(f"get_vram_usage query failed: {err}")
 
         # 1-token latency benchmark (non-blocking via _inference_lock)
-        acquired = self._inference_lock.acquire(blocking=False)
-        if acquired:
-            try:
-                if self._model_instance is not None:
-                    start = time.time()
-                    if hasattr(self._model_instance, "create_completion"):
-                        self._model_instance.create_completion(
-                            prompt="OK",
-                            max_tokens=1,
-                            temperature=0.1,
-                        )
-                    else:
-                        self._model_instance.create_chat_completion(
-                            messages=[{"role": "user", "content": "OK"}],
-                            max_tokens=1,
-                            temperature=0.1,
-                        )
-                    result["latency_ms"] = round((time.time() - start) * 1000, 1)
-            except (OSError, RuntimeError, ValueError, TypeError) as e:
-                logger.debug(f"Health check benchmark failed (non-fatal): {e}")
-                result["latency_error"] = str(e)
-            finally:
-                self._inference_lock.release()
-        # else: lock held by another thread — skip benchmark (latency_ms stays 0)
+        if run_benchmark:
+            acquired = self._inference_lock.acquire(blocking=False)
+            if acquired:
+                try:
+                    if self._model_instance is not None:
+                        start = time.time()
+                        if hasattr(self._model_instance, "create_completion"):
+                            self._model_instance.create_completion(
+                                prompt="OK",
+                                max_tokens=1,
+                                temperature=0.1,
+                            )
+                        else:
+                            self._model_instance.create_chat_completion(
+                                messages=[{"role": "user", "content": "OK"}],
+                                max_tokens=1,
+                                temperature=0.1,
+                            )
+                        result["latency_ms"] = round((time.time() - start) * 1000, 1)
+                        self._last_latency_ms = result["latency_ms"]
+                except (OSError, RuntimeError, ValueError, TypeError) as e:
+                    logger.debug(f"Health check benchmark failed (non-fatal): {e}")
+                    result["latency_error"] = str(e)
+                finally:
+                    self._inference_lock.release()
+        else:
+            result["latency_ms"] = getattr(self, "_last_latency_ms", 0.0)
 
         return result
 

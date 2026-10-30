@@ -225,8 +225,8 @@ class GraphLayoutWorker(QThread):
                 db_path = os.path.join(WORKSPACE_DIR, "kokertech_vault.db")
 
             if os.path.isfile(db_path):
-                conn = sqlite3.connect(db_path, timeout=15.0)
-                try:
+                import memory_vault
+                with memory_vault.get_conn() as conn:
                     cursor = conn.execute("SELECT id, content, node_type FROM core_memories")
                     ids: list[int] = []
                     for row in cursor.fetchall():
@@ -276,8 +276,6 @@ class GraphLayoutWorker(QThread):
 
                     if ids:
                         pos = self._compute_force_directed_layout(ids, links, saved_positions)
-                finally:
-                    conn.close()
         except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
             logger.debug(f"GraphLayoutWorker load failed: {e}")
             pass

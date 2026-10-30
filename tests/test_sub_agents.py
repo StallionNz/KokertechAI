@@ -114,6 +114,16 @@ class TestSubAgent(unittest.TestCase):
         self.assertEqual(t.temperature, 0.3)
         self.assertEqual(t.max_tokens, 2000)
 
+    def test_tooluser_execute_delegates_to_tool_use_agent(self):
+        from sub_agents import ToolUserAgent
+        t = ToolUserAgent()
+        mock_tua = MagicMock()
+        mock_tua.execute.return_value = "Tool execution complete"
+        with patch("services.tool_use_agent.ToolUseAgent", return_value=mock_tua):
+            res = t.execute("fetch http://example.com")
+            self.assertEqual(res, "Tool execution complete")
+            mock_tua.execute.assert_called_once()
+
     def test_per_persona_temperatures_and_tokens(self):
         """Verify per-persona temperature differentiation per Behavior Contract v4.2."""
         from sub_agents import SubAgent
@@ -588,3 +598,91 @@ class TestRouteDispatch(unittest.TestCase):
         for text in ["WRITE CODE", "Fix this bug", "RESEARCH this", "REVIEW it"]:
             self.assertIsNotNone(_detect_intent(text),
                                  f"expected a non-None intent for {text!r}")
+
+    def test_vector_cosine_similarity_basic(self):
+        from sub_agents import _vector_cosine_similarity
+        self.assertAlmostEqual(_vector_cosine_similarity([1.0, 0.0], [1.0, 0.0]), 1.0)
+        self.assertAlmostEqual(_vector_cosine_similarity([1.0, 0.0], [0.0, 1.0]), 0.0)
+        self.assertEqual(_vector_cosine_similarity([0.0, 0.0], [1.0, 1.0]), 0.0)
+
+    def test_semantic_detect_intent_with_mock_embeddings(self):
+        from sub_agents import _semantic_detect_intent
+        from unittest.mock import patch
+
+        audit_vec = [0.9, 0.1, 0.0]
+        code_vec = [0.0, 0.9, 0.1]
+
+        def _mock_get_embedding(text):
+            if "vulnerability" in text or "security" in text or "audit" in text:
+                return audit_vec
+            if "pipeline" in text or "code" in text or "implement" in text:
+                return code_vec
+            return [0.05, 0.05, 0.05]
+
+        mock_exemplars = {
+            "audit": [[0.88, 0.12, 0.0]],
+            "code": [[0.0, 0.88, 0.12]],
+        }
+
+        with patch("sub_agents._get_exemplar_embeddings", return_value=mock_exemplars),              patch("vault.core._get_embedding", side_effect=_mock_get_embedding):
+            intent = _semantic_detect_intent("Assess the vulnerability of this server", threshold=0.7)
+            self.assertEqual(intent, "audit")
+
+            intent_code = _semantic_detect_intent("Construct a data pipeline class", threshold=0.7)
+            self.assertEqual(intent_code, "code")
+
+    def test_semantic_detect_intent_low_score_returns_none(self):
+        from sub_agents import _semantic_detect_intent
+        from unittest.mock import patch
+
+        mock_exemplars = {
+            "audit": [[1.0, 0.0]],
+            "code": [[0.0, 1.0]],
+        }
+        with patch("sub_agents._get_exemplar_embeddings", return_value=mock_exemplars),              patch("vault.core._get_embedding", return_value=[0.1, 0.1]):
+            intent = _semantic_detect_intent("random unrelated message", threshold=0.8)
+            self.assertIsNone(intent)
+
+    def test_semantic_detect_intent_missing_embedding_returns_none(self):
+        from sub_agents import _semantic_detect_intent
+        from unittest.mock import patch
+
+        with patch("vault.core._get_embedding", return_value=None):
+            self.assertIsNone(_semantic_detect_intent("anything"))
+            self.assertIsNone(_semantic_detect_intent(""))
+
+    def test_detect_intent_semantic_fallback_triggers_when_keywords_miss(self):
+        from sub_agents import _detect_intent
+        from unittest.mock import patch
+
+        with patch("sub_agents._semantic_detect_intent", return_value="audit"):
+            # 'inspect the endpoints' contains no keywords from code/research/audit/plan
+            self.assertEqual(_detect_intent("inspect the endpoints"), "audit")
+
+    def test_detect_intent_tool_keyword(self):
+        from sub_agents import _detect_intent
+        self.assertEqual(_detect_intent("please run command in terminal"), "tool")
+        self.assertEqual(_detect_intent("fetch url http://example.com"), "tool")
+
+    def test_router_dispatches_tooluser_for_tool_intent(self):
+        from sub_agents import router
+        from unittest.mock import patch, MagicMock
+
+        mock_tool_agent = MagicMock()
+        mock_tool_agent.execute.return_value = "Tool execution result"
+        mock_synth_agent = MagicMock()
+        mock_synth_agent.execute.return_value = "Synthesized response"
+
+        def _sub_agent_factory(persona=None, **kwargs):
+            if persona == "Synthesizer":
+                return mock_synth_agent
+            inst = MagicMock()
+            inst.persona = persona
+            return inst
+
+        with patch("sub_agents.ToolUserAgent", return_value=mock_tool_agent) as mock_cls, \
+             patch("sub_agents.SubAgent", side_effect=_sub_agent_factory):
+            res = router("run command to list files")
+            mock_cls.assert_called_once()
+            mock_tool_agent.execute.assert_called_once()
+            self.assertEqual(res, "Synthesized response")

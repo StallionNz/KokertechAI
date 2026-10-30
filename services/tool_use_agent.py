@@ -57,6 +57,8 @@ class ToolUseAgent:
         "FILE_DELETE", "FILE_WRITE", "CODE_EXECUTE", "SYSTEM_COMMAND",
         "SHELL_EXECUTE", "PIP_INSTALL", "NPM_INSTALL", "GIT_PUSH",
         "GIT_FORCE_PUSH", "DOCKER_RUN", "DOCKER_PRUNE",
+        "DELETE_FILE", "WRITE_FILE", "RENAME_FILE", "EXECUTE_SCRIPT",
+        "EDIT_FILE", "GIT_COMMIT",
     }
 
     _TOOLUSER_SYSTEM = (
@@ -76,7 +78,9 @@ class ToolUseAgent:
         self._tool_result_cache: dict = {}
 
     @classmethod
-    def _is_destructive_tool(cls, intent: dict) -> bool:
+    def _is_destructive_tool(cls, intent: dict | str) -> bool:
+        if isinstance(intent, str):
+            return intent.upper() in cls._DESTRUCTIVE_ACTIONS
         action = str(intent.get("action", "")).upper()
         if action in cls._DESTRUCTIVE_ACTIONS:
             return True
@@ -164,10 +168,11 @@ class ToolUseAgent:
         # Unreachable: every path above returns
 
     def execute(self, task: str, timeout: int = 300,
-                stream_callback: Optional[Callable[[str], None]] = None) -> str:
+                stream_callback: Optional[Callable[[str], None]] = None,
+                allow_destructive: bool = False) -> str:
         _p = lambda msg: self._progress(msg, stream_callback)
         destructive_confirm = CONFIG.get("tool_use_destructive_confirm", True)
-        allow_destructive = "--allow-destructive" in task
+        allow_destructive = bool(allow_destructive)
         TOOL_TIMEOUT = int(CONFIG.get("tool_use_per_tool_timeout", 30))
         MAX_RETRIES = int(CONFIG.get("tool_use_max_retries", 3))
         TOOL_CALL_BUDGET = int(CONFIG.get("tool_call_budget", 0))
@@ -277,6 +282,8 @@ class ToolUseAgent:
         except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, IndexError) as e:
             logger.error(f"[ToolUseAgent] Failed: {e}", exc_info=True)
             return f"[ToolUser] Failed: {str(e)}"
+
+    run = execute
 
 
 _PREWARM_DONE = False

@@ -10,7 +10,7 @@ import os
 import sqlite3
 from datetime import datetime, timezone
 from typing import Optional, List, Dict, Tuple, Any
-from contextlib import closing
+from contextlib import contextmanager
 
 from logging_config import get_logger
 
@@ -29,14 +29,36 @@ def _get_conn() -> sqlite3.Connection:
     """
     from config import WORKSPACE_DIR
     db_path = getattr(memory_vault, "DB_PATH", os.path.join(WORKSPACE_DIR, "kokertech_vault.db"))
-    return sqlite3.connect(db_path, timeout=15.0)
+    conn = sqlite3.connect(db_path, timeout=15.0)
+    try:
+        from vault.db import _ACTIVE_CONNECTIONS, _ACTIVE_CONNECTIONS_LOCK
+        with _ACTIVE_CONNECTIONS_LOCK:
+            _ACTIVE_CONNECTIONS.add(conn)
+    except (ImportError, TypeError) as e:
+        logger.debug(f"Pool tracking skipped on connection open: {e}")
+    return conn
+
+
+@contextmanager
+def get_conn():
+    """Managed SQLite connection context manager with pool tracking and deterministic close."""
+    conn = _get_conn()
+    try:
+        yield conn
+    finally:
+        try:
+            from vault.db import _ACTIVE_CONNECTIONS, _ACTIVE_CONNECTIONS_LOCK
+            with _ACTIVE_CONNECTIONS_LOCK:
+                _ACTIVE_CONNECTIONS.discard(conn)
+        except (ImportError, TypeError) as e:
+            logger.debug(f"Pool tracking skipped on connection close: {e}")
+        conn.close()
 
 
 def ensure_tables_exist():
     """Ensure required tables exist in the vault database."""
     try:
-        conn = _get_conn()
-        with closing(conn):
+        with get_conn() as conn:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS core_memories "
                 "(id INTEGER PRIMARY KEY, content TEXT, node_type TEXT)"
@@ -72,8 +94,7 @@ def get_unlinked_node_ids() -> Tuple[List[int], Dict[int, str], set]:
     ``memory_links`` for all source_id/target_id pairs.
     """
     try:
-        conn = _get_conn()
-        with closing(conn):
+        with get_conn() as conn:
             # All nodes
             cursor = conn.execute("SELECT id, content FROM core_memories")
             rows = cursor.fetchall()

@@ -12,15 +12,18 @@ Usage:
 
 from __future__ import annotations
 
+import asyncio
 import html
 import json
+import os
 import sqlite3
+import threading
 import time
 from typing import Any, AsyncGenerator, Dict, List, Literal, Optional
 
-from fastapi import FastAPI, HTTPException, Request, status
+from fastapi import FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from ai_base import get_provider
@@ -188,6 +191,16 @@ class LogsResponse(BaseModel):
 # ============================================================================
 
 _START_TIME = time.time()
+
+
+def _is_authorized(request: Request) -> bool:
+    """Validate bearer token or X-API-Key if web authentication is configured."""
+    expected = str(CONFIG.get("web_api_token") or os.environ.get("KOKERTECH_WEB_TOKEN", "")).strip()
+    if not expected:
+        return True
+    auth_header = request.headers.get("Authorization", "").strip()
+    token = auth_header[7:].strip() if auth_header.startswith("Bearer ") else request.headers.get("X-API-Key", "").strip()
+    return token == expected
 
 
 def create_app() -> FastAPI:
@@ -400,14 +413,24 @@ def create_app() -> FastAPI:
             duration_ms=duration,
         )
 
+    @app.get("/api/v2/chat/stream", tags=["Chat"])
     @app.post("/api/v2/chat/stream", tags=["Chat"])
-    async def chat_stream_endpoint(req: ChatRequest) -> StreamingResponse:
+    async def chat_stream_endpoint(
+        req: Optional[ChatRequest] = None,
+        text: Optional[str] = Query(default=None),
+    ) -> StreamingResponse:
         """Token-by-token streaming inference using Server-Sent Events (SSE)."""
         messages: List[Dict[str, str]] = []
-        for msg in req.history:
-            messages.append({"role": msg.role, "content": msg.content})
-        if req.text:
-            messages.append({"role": "user", "content": req.text})
+        user_text = ""
+        if req is not None:
+            for msg in req.history:
+                messages.append({"role": msg.role, "content": msg.content})
+            if req.text:
+                user_text = req.text
+        if not user_text and text:
+            user_text = text
+        if user_text:
+            messages.append({"role": "user", "content": user_text})
 
         async def token_generator() -> AsyncGenerator[str, None]:
             provider = None
@@ -423,12 +446,33 @@ def create_app() -> FastAPI:
             try:
                 # Use provider streaming if supported, otherwise yield complete answer
                 if hasattr(provider, "chat_completion_stream"):
-                    for chunk in provider.chat_completion_stream(messages=messages):
-                        token = chunk.get("content", "")
+                    queue: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue()
+                    loop = asyncio.get_running_loop()
+
+                    def _stream_worker():
+                        try:
+                            for chunk in provider.chat_completion_stream(messages=messages):
+                                loop.call_soon_threadsafe(queue.put_nowait, chunk)
+                        except (OSError, ValueError, RuntimeError, TypeError, KeyError) as err:
+                            loop.call_soon_threadsafe(queue.put_nowait, {"error": str(err)})
+                        finally:
+                            loop.call_soon_threadsafe(queue.put_nowait, None)
+
+                    worker_thread = threading.Thread(target=_stream_worker, daemon=True)
+                    worker_thread.start()
+
+                    while True:
+                        item = await queue.get()
+                        if item is None:
+                            break
+                        if "error" in item:
+                            yield f"data: {json.dumps({'error': item['error']})}\n\n"
+                            break
+                        token = item.get("content", "")
                         if token:
                             yield f"data: {json.dumps({'token': token})}\n\n"
                 else:
-                    resp = provider.chat_completion(messages=messages)
+                    resp = await asyncio.to_thread(provider.chat_completion, messages=messages)
                     token = resp.get("content", "")
                     yield f"data: {json.dumps({'token': token})}\n\n"
                 yield "data: [DONE]\n\n"
@@ -493,13 +537,22 @@ def create_app() -> FastAPI:
         return SettingsResponse(settings=out)
 
     @app.post("/api/v2/settings", response_model=SettingsResponse, tags=["Settings"])
-    def update_settings_endpoint(req: SettingsUpdateRequest) -> SettingsResponse:
+    def update_settings_endpoint(req: SettingsUpdateRequest, request: Request) -> SettingsResponse:
         """Update CONFIG with validated keys and persist durably."""
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
         updated: Dict[str, Any] = {}
         for k in SAFE_CONFIG_KEYS:
             if k in req.settings:
-                CONFIG[k] = req.settings[k]
-                updated[k] = req.settings[k]
+                val = req.settings[k]
+                # Enforce type guards per Zero-Trust Invariant 4
+                if k in CONFIG and type(val) is not type(CONFIG[k]):
+                    continue
+                CONFIG[k] = val
+                updated[k] = val
 
         if updated:
             save_settings()
@@ -546,8 +599,13 @@ def create_app() -> FastAPI:
         )
 
     @app.post("/api/v2/plugins/{name}/toggle", response_model=PluginToggleResponse, tags=["Plugins"])
-    def toggle_plugin_endpoint(name: str) -> PluginToggleResponse:
+    def toggle_plugin_endpoint(name: str, request: Request) -> PluginToggleResponse:
         """Toggle a plugin's enabled status."""
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
         cmd = name.strip()
         if cmd not in plugin_registry.plugins:
             raise HTTPException(
@@ -563,8 +621,13 @@ def create_app() -> FastAPI:
         )
 
     @app.post("/api/v2/plugins/{name}/execute", response_model=PluginExecuteResponse, tags=["Plugins"])
-    def execute_plugin_endpoint(name: str, req: PluginExecuteRequest) -> PluginExecuteResponse:
+    def execute_plugin_endpoint(name: str, req: PluginExecuteRequest, request: Request) -> PluginExecuteResponse:
         """Execute a plugin safely with given parameter dictionary."""
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
         cmd = name.strip()
         if cmd not in plugin_registry.plugins:
             raise HTTPException(
@@ -671,6 +734,56 @@ def create_app() -> FastAPI:
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=f"Graph traversal failed: {e}",
             ) from e
+
+    @app.get("/api/v2/graph/export/nodes.csv", tags=["Graph"])
+    def export_graph_nodes_csv() -> Response:
+        """Export all core memory nodes as a CSV file."""
+        import csv
+        import io
+        out = io.StringIO()
+        writer = csv.writer(out)
+        writer.writerow(["id", "type", "importance", "content"])
+        try:
+            with memory_vault.get_conn() as conn:
+                rows = conn.execute(
+                    "SELECT id, node_type, importance_score, content FROM core_memories ORDER BY id"
+                ).fetchall()
+                for r in rows:
+                    writer.writerow([r[0], r[1] or "fact", r[2] if r[2] is not None else 5, r[3] or ""])
+        except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
+            logger.warning(f"Error querying nodes for CSV export: {e}")
+
+        return Response(
+            content=out.getvalue(),
+            media_type="text/csv",
+            headers={"Content-Disposition": 'attachment; filename="knowledge_graph_nodes.csv"'},
+        )
+
+    @app.get("/api/v2/graph/export/edges.csv", tags=["Graph"])
+    def export_graph_edges_csv() -> Response:
+        """Export all memory relation links as a CSV file."""
+        import csv
+        import io
+        out = io.StringIO()
+        writer = csv.writer(out)
+        writer.writerow(["id", "source_id", "target_id", "relation_type", "weight"])
+        try:
+            with memory_vault.get_conn() as conn:
+                rows = conn.execute(
+                    "SELECT rowid AS id, source_id, target_id, "
+                    "COALESCE(NULLIF(relation_type, ''), NULLIF(relationship_type, ''), 'RELATES_TO') AS relation_type, "
+                    "COALESCE(weight, 1.0) AS weight FROM memory_links ORDER BY rowid"
+                ).fetchall()
+                for r in rows:
+                    writer.writerow([r[0], r[1], r[2], r[3] or "RELATES_TO", r[4] if r[4] is not None else 1.0])
+        except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
+            logger.warning(f"Error querying edges for CSV export: {e}")
+
+        return Response(
+            content=out.getvalue(),
+            media_type="text/csv",
+            headers={"Content-Disposition": 'attachment; filename="knowledge_graph_edges.csv"'},
+        )
 
     # ------------------------------------------------------------------------
     # REST API v2: System & Execution Logs
@@ -937,7 +1050,17 @@ def create_app() -> FastAPI:
                 </div>
             </div>
             <div class="bg-zinc-900/60 p-4 rounded-xl border border-zinc-800/80">
-                <h3 class="text-xs font-bold uppercase tracking-wider text-zinc-400 mb-2 font-mono">Recent RDF Semantic Triples</h3>
+                <div class="flex items-center justify-between mb-2">
+                    <h3 class="text-xs font-bold uppercase tracking-wider text-zinc-400 font-mono">Recent RDF Semantic Triples</h3>
+                    <div class="flex gap-2">
+                        <a href="/api/v2/graph/export/nodes.csv" download class="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-[11px] text-zinc-300 font-mono border border-zinc-700 transition-colors flex items-center gap-1">
+                            <span>📥</span> <span>Nodes CSV</span>
+                        </a>
+                        <a href="/api/v2/graph/export/edges.csv" download class="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-[11px] text-zinc-300 font-mono border border-zinc-700 transition-colors flex items-center gap-1">
+                            <span>📥</span> <span>Edges CSV</span>
+                        </a>
+                    </div>
+                </div>
                 <ul class="space-y-1">{triple_items}</ul>
             </div>
         </div>
@@ -972,6 +1095,11 @@ def create_app() -> FastAPI:
         </div>
         """
 
+    static_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+    if os.path.isdir(static_path):
+        from starlette.staticfiles import StaticFiles
+        app.mount("/static", StaticFiles(directory=static_path), name="static")
+
     return app
 
 
@@ -981,9 +1109,11 @@ def create_app() -> FastAPI:
 
 def _render_dashboard_html() -> str:
     """Return the complete standalone HTML5/HTMX/Alpine dark-mode dashboard."""
-    active_persona = str(CONFIG.get("active_persona", "Coder"))
-    active_provider = str(CONFIG.get("active_provider", "local_llm"))
-    model_name = str(CONFIG.get("model_name", "Gemma-4-E2B"))
+    active_persona = html.escape(str(CONFIG.get("active_persona", "Coder")))
+    active_provider = html.escape(str(CONFIG.get("active_provider", "local_llm")))
+    raw_model_name = str(CONFIG.get("model_name", "Gemma-4-E2B"))
+    model_name = html.escape(raw_model_name)
+    model_name_js = json.dumps(raw_model_name)
 
     return f"""<!DOCTYPE html>
 <html lang="en" class="dark">
@@ -991,12 +1121,12 @@ def _render_dashboard_html() -> str:
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>KokertechAI — Neural Web Link (V2)</title>
-    <!-- TailwindCSS CDN -->
-    <script src="https://cdn.tailwindcss.com"></script>
-    <!-- HTMX CDN -->
-    <script src="https://unpkg.com/htmx.org@1.9.10"></script>
-    <!-- Alpine.js CDN -->
-    <script defer src="https://unpkg.com/alpinejs@3.x.x/dist/cdn.min.js"></script>
+    <!-- Offline Local Assets with CDN Fallbacks -->
+    <script src="/static/vendor/tailwind.min.js"></script>
+    <script>window.tailwind || document.write('<script src="https://cdn.tailwindcss.com"><\\/script>')</script>
+    <script src="/static/vendor/htmx.min.js"></script>
+    <script>window.htmx || document.write('<script src="https://unpkg.com/htmx.org@1.9.10"><\\/script>')</script>
+    <script defer src="/static/vendor/alpine.min.js" onerror="var s=document.createElement('script');s.defer=true;s.src='https://unpkg.com/alpinejs@3.x.x/dist/cdn.min.js';document.head.appendChild(s)"></script>
     <script>
         tailwind.config = {{
             darkMode: 'class',
@@ -1009,6 +1139,95 @@ def _render_dashboard_html() -> str:
                     }}
                 }}
             }}
+        }};
+
+        function escapeHtml(text) {{
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }}
+
+        function dashboardApp() {{
+            return {{
+                tab: 'chat',
+                promptText: '',
+                streaming: false,
+                async sendChat() {{
+                    const text = this.promptText.trim();
+                    if (!text || this.streaming) return;
+                    this.promptText = '';
+                    const chatBox = document.getElementById('chat-messages');
+
+                    // 1. User message bubble
+                    const userDiv = document.createElement('div');
+                    userDiv.className = 'flex justify-end mb-4 animate-fade-in';
+                    userDiv.innerHTML = `<div class="max-w-[80%] bg-blue-600/90 text-white px-4 py-3 rounded-2xl rounded-tr-sm shadow-md border border-blue-400/30"><p class="whitespace-pre-wrap leading-relaxed">${{escapeHtml(text)}}</p></div>`;
+                    chatBox.appendChild(userDiv);
+                    chatBox.scrollTop = chatBox.scrollHeight;
+
+                    // 2. Assistant streaming container
+                    this.streaming = true;
+                    const botDiv = document.createElement('div');
+                    botDiv.className = 'flex justify-start mb-6 animate-fade-in';
+                    botDiv.innerHTML = `
+                        <div class="max-w-[85%] bg-zinc-800/90 text-zinc-100 px-5 py-4 rounded-2xl rounded-tl-sm shadow-lg border border-zinc-700/50">
+                            <div class="flex items-center gap-2 mb-2 text-xs text-zinc-400 font-mono">
+                                <span class="h-2 w-2 rounded-full bg-emerald-400 animate-pulse"></span>
+                                <span class="badge-label">{model_name} (Streaming)</span>
+                            </div>
+                            <div class="stream-body whitespace-pre-wrap leading-relaxed text-[15px]"></div>
+                        </div>`;
+                    chatBox.appendChild(botDiv);
+                    const bodyEl = botDiv.querySelector('.stream-body');
+                    const pulseEl = botDiv.querySelector('.animate-pulse');
+                    const badgeEl = botDiv.querySelector('.badge-label');
+                    chatBox.scrollTop = chatBox.scrollHeight;
+
+                    try {{
+                        const resp = await fetch('/api/v2/chat/stream', {{
+                            method: 'POST',
+                            headers: {{ 'Content-Type': 'application/json' }},
+                            body: JSON.stringify({{ text: text }})
+                        }});
+                        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                        const reader = resp.body.getReader();
+                        const decoder = new TextDecoder();
+                        let buf = '';
+
+                        while (true) {{
+                            const {{ done, value }} = await reader.read();
+                            if (done) break;
+                            buf += decoder.decode(value, {{ stream: true }});
+                            const lines = buf.split('\\n');
+                            buf = lines.pop();
+
+                            for (const line of lines) {{
+                                const clean = line.trim();
+                                if (!clean || clean.startsWith(':')) continue;
+                                if (clean === 'data: [DONE]') break;
+                                if (clean.startsWith('data: ')) {{
+                                    try {{
+                                        const parsed = JSON.parse(clean.slice(6));
+                                        if (parsed.token) {{
+                                            bodyEl.textContent += parsed.token;
+                                            chatBox.scrollTop = chatBox.scrollHeight;
+                                        }} else if (parsed.error) {{
+                                            bodyEl.textContent += ' [Error: ' + parsed.error + ']';
+                                        }}
+                                    }} catch (e) {{}}
+                                }}
+                            }}
+                        }}
+                    }} catch (err) {{
+                        bodyEl.textContent += ' [Stream connection error: ' + err.message + ']';
+                    }} finally {{
+                        this.streaming = false;
+                        if (pulseEl) pulseEl.classList.remove('animate-pulse');
+                        if (badgeEl) badgeEl.textContent = {model_name_js};
+                        chatBox.scrollTop = chatBox.scrollHeight;
+                    }}
+                }}
+            }};
         }}
     </script>
     <style>
@@ -1016,7 +1235,7 @@ def _render_dashboard_html() -> str:
         .animate-fade-in {{ animation: fadeIn 0.25s ease-out forwards; }}
     </style>
 </head>
-<body x-data="{{ tab: 'chat' }}" class="bg-darkBg text-zinc-100 min-h-screen flex flex-col font-sans selection:bg-blue-500/30 selection:text-blue-200">
+<body x-data="dashboardApp()" class="bg-darkBg text-zinc-100 min-h-screen flex flex-col font-sans selection:bg-blue-500/30 selection:text-blue-200">
     <!-- Top Navigation Bar -->
     <header class="h-16 border-b border-zinc-800/80 bg-zinc-950/70 backdrop-blur-md px-6 flex items-center justify-between sticky top-0 z-50">
         <div class="flex items-center gap-3">
@@ -1122,22 +1341,26 @@ def _render_dashboard_html() -> str:
                     </div>
                 </div>
 
-                <!-- Chat Input Form (Powered by HTMX) -->
+                <!-- Chat Input Form (Powered by Real-Time SSE Streaming + HTMX Fallback) -->
                 <div class="p-4 border-t border-zinc-800/80 bg-zinc-900/40">
-                    <form hx-post="/htmx/chat"
+                    <form @submit.prevent="sendChat()"
+                          hx-post="/htmx/chat"
+                          hx-trigger="submit[!window.Alpine]"
                           hx-target="#chat-messages"
                           hx-swap="beforeend"
-                          hx-on::after-request="this.reset(); document.getElementById('chat-messages').scrollTop = document.getElementById('chat-messages').scrollHeight;"
                           class="flex gap-3">
                         <input type="text"
                                name="prompt"
+                               x-model="promptText"
                                placeholder="Send command or query to KokertechAI..."
                                required
                                autocomplete="off"
-                               class="flex-1 bg-zinc-950/80 border border-zinc-700/60 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition-all text-zinc-100 placeholder:text-zinc-500">
+                               :disabled="streaming"
+                               class="flex-1 bg-zinc-950/80 border border-zinc-700/60 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition-all text-zinc-100 placeholder:text-zinc-500 disabled:opacity-50">
                         <button type="submit"
-                                class="bg-blue-600 hover:bg-blue-500 active:scale-95 text-white px-5 py-3 rounded-xl text-sm font-semibold transition-all shadow-lg shadow-blue-600/20 flex items-center gap-2">
-                            <span>Send</span>
+                                :disabled="streaming"
+                                class="bg-blue-600 hover:bg-blue-500 active:scale-95 text-white px-5 py-3 rounded-xl text-sm font-semibold transition-all shadow-lg shadow-blue-600/20 flex items-center gap-2 disabled:opacity-50">
+                            <span x-text="streaming ? 'Streaming...' : 'Send'">Send</span>
                             <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14 5l7 7m0 0l-7 7m7-7H3"/></svg>
                         </button>
                     </form>

@@ -1,3 +1,8 @@
+import ipaddress
+import re
+import socket
+import urllib.parse
+
 PLUGIN_METADATA = {
     "name": "Fetch Web",
     "description": "Fetches and extracts readable text from a URL, stripping HTML/CSS/JS",
@@ -15,13 +20,78 @@ SCHEMA = {
 }
 CHAR_LIMIT = 4000
 
+
+MAX_REDIRECTS = 5
+
+
+def _is_blocked_ip(ip_str: str) -> bool:
+    ip = ipaddress.ip_address(ip_str)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return (
+        ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_unspecified
+        or ip.is_multicast
+    )
+
+
+def _is_private_or_loopback_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            return True
+        hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+        if not hostname:
+            return True
+        if hostname == "localhost" or hostname.endswith((".localhost", ".local", ".internal")):
+            return True
+        try:
+            return _is_blocked_ip(hostname)
+        except ValueError:
+            # fall through: not a canonical IP literal
+            pass
+        # Check non-canonical numeric IPv4 forms (decimal 2130706433, hex 0x7f.0.0.1, shorthand 127.1)
+        try:
+            packed = socket.inet_aton(hostname)
+            return _is_blocked_ip(socket.inet_ntoa(packed))
+        except OSError:
+            # fall through: not a legacy IPv4 numeric form
+            pass
+        try:
+            num_infos = socket.getaddrinfo(hostname, None, 0, socket.SOCK_STREAM, 0, socket.AI_NUMERICHOST)
+            for info in num_infos:
+                if _is_blocked_ip(info[4][0]):
+                    return True
+        except OSError:
+            # fall through: hostname is a domain name, proceed to DNS resolution
+            pass
+        # Resolve DNS and verify all resolved addresses are public
+        try:
+            infos = socket.getaddrinfo(hostname, None, 0, socket.SOCK_STREAM)
+            for info in infos:
+                if _is_blocked_ip(info[4][0]):
+                    return True
+        except OSError:
+            # Offline fallback: non-numeric domain names fail inside requests.get if unresolvable
+            return False
+        return False
+    except (ValueError, AttributeError):
+        return True
+
+
 def execute(intent_json):
     url = intent_json.get("url")
     if not url:
         return "❌ Missing 'url' parameter."
         
-    if not url.startswith("http"):
+    if not url.startswith("http://") and not url.startswith("https://"):
         url = "https://" + url
+
+    if _is_private_or_loopback_url(url):
+        return f"❌ Security Exception: Fetching internal, loopback, or private addresses ({url}) is blocked."
         
     try:
         import requests
@@ -29,7 +99,28 @@ def execute(intent_json):
         
         # Standard header to prevent basic anti-bot blocks
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-        res = requests.get(url, headers=headers, timeout=15)
+        current_url = url
+        res = None
+        for _ in range(MAX_REDIRECTS + 1):
+            res = requests.get(current_url, headers=headers, timeout=15, allow_redirects=False)
+            if getattr(res, "status_code", 200) in (301, 302, 303, 307, 308):
+                resp_headers = getattr(res, "headers", None) or {}
+                location = resp_headers.get("Location") or resp_headers.get("location")
+                if not location:
+                    break
+                next_url = urllib.parse.urljoin(current_url, location)
+                if _is_private_or_loopback_url(next_url):
+                    return (
+                        f"❌ Security Exception: Redirect to internal, loopback, or private "
+                        f"address ({next_url}) is blocked."
+                    )
+                current_url = next_url
+                continue
+            break
+
+        if res is not None and getattr(res, "status_code", 200) in (301, 302, 303, 307, 308):
+            return f"❌ Security Exception: Maximum redirect limit ({MAX_REDIRECTS}) exceeded."
+
         res.raise_for_status()
         
         # Strip all HTML tags and scripts, keep only the visible text
@@ -39,7 +130,6 @@ def execute(intent_json):
             
         text = soup.get_text(separator='\n')
         # Collapse multiple blank lines into one
-        import re
         text = re.sub(r'\n\s*\n', '\n\n', text).strip()
         
         if len(text) > CHAR_LIMIT:

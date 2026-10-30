@@ -71,6 +71,8 @@ def main():
         f"--add-data={os.path.join(WORKSPACE_DIR, 'conductor')};conductor",
         f"--add-data={os.path.join(WORKSPACE_DIR, 'cli')};cli",
         f"--add-data={os.path.join(WORKSPACE_DIR, 'subagents')};subagents",
+        f"--add-data={os.path.join(WORKSPACE_DIR, 'agent')};agent",
+        f"--add-data={os.path.join(WORKSPACE_DIR, 'static')};static",
         "--hidden-import=PyQt6",
         "--hidden-import=PyQt6.QtCore",
         "--hidden-import=PyQt6.QtGui",

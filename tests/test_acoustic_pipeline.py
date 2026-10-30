@@ -299,3 +299,12 @@ class TestDuplexBargeIn(unittest.TestCase):
         pipeline.set_ducking(False)
         self.assertFalse(pipeline.is_ducked())
 
+    def test_speak_sapi_fallback_com_error_handled(self):
+        """REGRESSION GUARD: com_error in CoInitialize or SAPI Speak must be caught safely."""
+        pipeline = get_acoustic_pipeline()
+        fake_com_err = type("com_error", (Exception,), {})
+        with patch("acoustic_pipeline.synthesize_text_to_wav", return_value=None):
+            with patch.dict("sys.modules", {"pythoncom": MagicMock(CoInitialize=MagicMock(side_effect=fake_com_err(-2147417850, "MTA")), com_error=fake_com_err), "win32com.client": MagicMock()}):
+                # Must not raise an unhandled exception
+                pipeline.speak("Hello fallback test")
+

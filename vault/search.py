@@ -15,10 +15,12 @@ import sys
 import threading
 import sqlite3
 import os
+import re
 import json
 import math
 import importlib.util
 from datetime import datetime, timezone
+from typing import Optional
 from collections import defaultdict
 
 try:
@@ -262,6 +264,31 @@ def _fts_sync_core_delete(conn, row_id: int):
         _get_logger().warning(f"core_memories_fts delete failed for row {row_id}: {e}")
 
 
+def _fts_sync_core_update(conn, row_id: int, old_content: Optional[str], new_content: str):
+    """Update core_memories_fts after a core_memories UPDATE."""
+    if not _is_fts_sync_enabled():
+        return
+    try:
+        if old_content:
+            try:
+                conn.execute(
+                    "INSERT INTO core_memories_fts(core_memories_fts, rowid, content) VALUES('delete', ?, ?)",
+                    (row_id, old_content),
+                )
+            except sqlite3.OperationalError:
+                conn.execute("DELETE FROM core_memories_fts WHERE rowid = ?", (row_id,))
+        else:
+            conn.execute("DELETE FROM core_memories_fts WHERE rowid = ?", (row_id,))
+
+        conn.execute(
+            "INSERT INTO core_memories_fts (rowid, content) VALUES (?, ?)",
+            (row_id, new_content),
+        )
+        conn.commit()
+    except sqlite3.OperationalError as e:
+        _get_logger().warning(f"_fts_sync_core_update failed for row {row_id}: {e}")
+
+
 def _fts_sync_episodic_insert(conn, row_id: int, summary: str):
     """Insert a row into episodic_journal_fts after an episodic_journal INSERT."""
     if not _is_fts_sync_enabled():
@@ -285,6 +312,31 @@ def _fts_sync_episodic_delete(conn, row_id: int):
         conn.commit()
     except sqlite3.OperationalError as e:
         _get_logger().warning(f"episodic_journal_fts delete failed for row {row_id}: {e}")
+
+
+def _fts_sync_episodic_update(conn, row_id: int, old_summary: Optional[str], new_summary: str):
+    """Update episodic_journal_fts after an episodic_journal UPDATE."""
+    if not _is_fts_sync_enabled():
+        return
+    try:
+        if old_summary:
+            try:
+                conn.execute(
+                    "INSERT INTO episodic_journal_fts(episodic_journal_fts, rowid, summary) VALUES('delete', ?, ?)",
+                    (row_id, old_summary),
+                )
+            except sqlite3.OperationalError:
+                conn.execute("DELETE FROM episodic_journal_fts WHERE rowid = ?", (row_id,))
+        else:
+            conn.execute("DELETE FROM episodic_journal_fts WHERE rowid = ?", (row_id,))
+
+        conn.execute(
+            "INSERT INTO episodic_journal_fts (rowid, summary) VALUES (?, ?)",
+            (row_id, new_summary),
+        )
+        conn.commit()
+    except sqlite3.OperationalError as e:
+        _get_logger().warning(f"_fts_sync_episodic_update failed for row {row_id}: {e}")
 
 
 def rebuild_fts_index():
@@ -366,40 +418,75 @@ def heal_fts_index_if_needed(tolerance: int = 0) -> bool:
 # 3. FTS5 SEARCH & QUERY EXPANSION
 # ═══════════════════════════════════════════════════════════════════════
 
+def _sanitize_fts_query(query: str) -> str:
+    """Sanitize user query for SQLite FTS5 MATCH syntax.
+
+    Strips punctuation and special operators that cause FTS5 syntax errors
+    (e.g. '?', ':', ',', '"', '-', '*', '(', ')'). Extracts alphanumeric tokens,
+    wraps each in double quotes so FTS5 treats keywords (AND, NOT, NEAR) as
+    literal terms, and combines them with OR for resilient recall.
+    """
+    if not query or not isinstance(query, str) or not query.strip():
+        return ""
+    words = [w for w in re.findall(r"\w+", query) if w.upper() != "OR"]
+    if not words:
+        return ""
+    seen = set()
+    deduped = []
+    for w in words:
+        wl = w.lower()
+        if wl not in seen:
+            seen.add(wl)
+            deduped.append(w)
+    return " OR ".join(f'"{w}"' for w in deduped)
+
+
 def fts5_search(query: str, top_k: int = 10, allow_self_heal: bool = True) -> list:
     """Full-text search using SQLite FTS5 with BM25 ranking.
 
     Searches across both core_memories and episodic_journal FTS tables.
     Uses the built-in ``bm25()`` function for scoring (negated for consistency).
     """
+    if not query or not isinstance(query, str) or not query.strip():
+        return []
+    search_q = _sanitize_fts_query(query)
+    if not search_q:
+        return []
+
     ensure_tables_exist()
     results = []
     need_heal = False
+
+    cfg = _get_config()
+    c_weight = float(cfg.get("fts_content_weight", 10.0))
+    s_weight = float(cfg.get("fts_summary_weight", 1.0))
 
     with get_conn() as conn:
         try:
             fts_rows = conn.execute(
                 "SELECT rowid, content, bm25(core_memories_fts) AS score "
                 "FROM core_memories_fts WHERE core_memories_fts MATCH ? ORDER BY score LIMIT ?",
-                (query, top_k),
+                (search_q, top_k),
             ).fetchall()
             for r in fts_rows:
-                results.append((r["rowid"], "core", r["content"], -r["score"]))
+                results.append((r["rowid"], "core", r["content"], -r["score"] * c_weight))
         except sqlite3.OperationalError as e:
             _get_logger().debug(f"core_memories_fts search error: {e}")
-            need_heal = True
+            if "syntax error" not in str(e).lower():
+                need_heal = True
 
         try:
             fts_rows = conn.execute(
                 "SELECT rowid, summary, bm25(episodic_journal_fts) AS score "
                 "FROM episodic_journal_fts WHERE episodic_journal_fts MATCH ? ORDER BY score LIMIT ?",
-                (query, top_k),
+                (search_q, top_k),
             ).fetchall()
             for r in fts_rows:
-                results.append((r["rowid"], "episodic", r["summary"], -r["score"]))
+                results.append((r["rowid"], "episodic", r["summary"], -r["score"] * s_weight))
         except sqlite3.OperationalError as e:
             _get_logger().debug(f"episodic_journal_fts search error: {e}")
-            need_heal = True
+            if "syntax error" not in str(e).lower():
+                need_heal = True
 
     cfg = _get_config()
     if need_heal and allow_self_heal and cfg.get("vault_fts_self_heal", True):
@@ -416,6 +503,9 @@ def fts5_search(query: str, top_k: int = 10, allow_self_heal: bool = True) -> li
 
 def expand_query(query: str) -> str:
     """Expand a search query with synonyms for better FTS5 recall."""
+    cfg = _get_config()
+    if not cfg.get("query_expansion_enabled", True):
+        return query
     synonym_map = {
         "bug": "bug OR defect OR issue OR error OR fault",
         "fix": "fix OR repair OR patch OR resolve",
@@ -433,6 +523,9 @@ def expand_query(query: str) -> str:
         "config": "config OR setting OR option OR parameter",
         "ui": "ui OR interface OR gui OR display",
     }
+    custom_synonyms = cfg.get("query_expansion_synonyms", {})
+    if isinstance(custom_synonyms, dict) and custom_synonyms:
+        synonym_map.update(custom_synonyms)
     words = query.lower().split()
     expanded = []
     for w in words:
@@ -482,10 +575,12 @@ def _bigram_similarity(s1: str, s2: str) -> float:
     return len(intersection) / len(union)
 
 
-def deduplicate_results(results: list, threshold: float = 0.85) -> list:
+def deduplicate_results(results: list, threshold: Optional[float] = None) -> list:
     """Deduplicate search results by content hash similarity."""
     if not results:
         return results
+    if threshold is None:
+        threshold = float(_get_config().get("dedup_similarity_threshold", 0.85))
     deduped = []
     seen = []
     for r in results:
@@ -504,8 +599,12 @@ def deduplicate_results(results: list, threshold: float = 0.85) -> list:
 
 def adaptive_alpha(query: str) -> float:
     """Dynamically adjust search blend weight based on query characteristics."""
+    cfg = _get_config()
+    default_alpha = float(cfg.get("hybrid_search_alpha", 0.6))
+    if not cfg.get("adaptive_alpha_enabled", False):
+        return default_alpha
     if not query or not query.strip():
-        return 0.6
+        return default_alpha
     word_count = len(query.strip().split())
     if word_count <= 1:
         return 0.3
@@ -533,8 +632,10 @@ def adaptive_alpha(query: str) -> float:
         return 0.7
 
 
-def time_decay_rerank(results: list, decay_days: float = 30.0) -> list:
+def time_decay_rerank(results: list, decay_days: Optional[float] = None) -> list:
     """Apply exponential time decay to search results."""
+    if decay_days is None:
+        decay_days = float(_get_config().get("time_decay_half_life_days", 30.0))
     decayed = []
     now = datetime.now(timezone.utc)
     for r in results:

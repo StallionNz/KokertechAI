@@ -24,7 +24,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt
+from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt, QThread
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import QApplication
 
@@ -759,7 +759,7 @@ class TestCommandWorker(unittest.TestCase):
         assert "test_mini_hud" in out
         assert code == 0
 
-    @patch("subprocess.run")
+    @patch("scripts.safe_subprocess.run_with_limits")
     def test_command_worker_timeout(self, mock_run):
         mock_run.side_effect = subprocess.TimeoutExpired(cmd="sleep 10", timeout=1)
         worker = CommandWorker("sleep 10", timeout=1)
@@ -1057,6 +1057,10 @@ class TestMiniHudAIFallback(unittest.TestCase):
         self.dialog = _create_test_dialog(controller=None)
 
     def tearDown(self):
+        if hasattr(self.dialog, "_active_worker") and self.dialog._active_worker is not None:
+            w = self.dialog._active_worker
+            if hasattr(w, "isRunning") and w.isRunning():
+                w.wait(2000)
         self.dialog.close()
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         QApplication.processEvents()
@@ -1073,7 +1077,8 @@ class TestMiniHudAIFallback(unittest.TestCase):
         mock_prov.chat_completion.return_value = {"content": "Direct response from local LLM"}
         mock_get_prov.return_value = mock_prov
 
-        with patch.object(self.dialog, "_on_ai_reply") as mock_reply:
+        with patch.object(self.dialog, "_on_ai_reply") as mock_reply, \
+             patch.object(QThread, "start"):
             self.dialog._execute_ai_fallback("Test query")
             worker = self.dialog._active_worker
             assert worker is not None

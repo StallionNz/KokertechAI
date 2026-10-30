@@ -297,25 +297,28 @@ class CommandWorker(QThread):
 
     def run(self):
         try:
+            from scripts.safe_subprocess import run_with_limits, MemoryLimitExceeded
             start = time.time()
-            proc = subprocess.run(  # noqa: S602
+            creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            proc = run_with_limits(  # noqa: S604
                 self.command,
                 shell=True,
                 capture_output=True,
                 text=True,
-                encoding="utf-8",
-                errors="replace",
                 timeout=self.timeout,
+                creationflags=creationflags,
             )
             elapsed = time.time() - start
-            out = proc.stdout
-            err = proc.stderr
+            out = proc.stdout or ""
+            err = proc.stderr or ""
             combined = (out + ("\n" + err if err else "")).strip()
             if not combined:
                 combined = f"(Command completed with exit code {proc.returncode} in {elapsed:.2f}s, no output)"
             self.output_signal.emit(combined, proc.returncode)
         except subprocess.TimeoutExpired:
             self.error_signal.emit(f"Command timed out after {self.timeout}s.")
+        except MemoryLimitExceeded as e:
+            self.error_signal.emit(f"Memory limit exceeded: {e}")
         except (subprocess.SubprocessError, OSError, ValueError, RuntimeError, UnicodeDecodeError, TypeError, AttributeError) as e:
             self.error_signal.emit(f"Execution error: {e}")
 
@@ -2166,7 +2169,9 @@ class MiniHudDialog(QDialog):
                     self._execute_selected_action()
                     return True
             elif key == Qt.Key.Key_Escape:
-                if not self.action_list.isHidden() and not self.input_edit.text().strip().startswith(">"):
+                if not self.action_list.isHidden():
+                    if self.input_edit.text().strip().startswith(">"):
+                        self.input_edit.clear()
                     self.action_list.hide()
                     self.output_view.show()
                     return True
@@ -2241,6 +2246,19 @@ class MiniHudDialog(QDialog):
         if not command:
             self._on_action_completed("cmd", "No command provided.", is_success=False)
             return
+
+        try:
+            from services.tool_execution_service import CommandPolicyGuard, RiskLevel
+            risk, reason = CommandPolicyGuard.screen_command(command)
+            if risk == RiskLevel.DESTRUCTIVE:
+                self._on_action_completed(
+                    "cmd",
+                    f"⛔ Blocked by CommandPolicyGuard: {reason}",
+                    is_success=False,
+                )
+                return
+        except (ImportError, OSError, ValueError, RuntimeError, TypeError):
+            pass  # graceful fallback
 
         self.status_label.setText(f"⏳ Executing: !{command[:30]}...")
         self.output_view.clear()
