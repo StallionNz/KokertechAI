@@ -4,6 +4,33 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 
 ---
 
+## [0.26.0] - 2026-10-31 — Sprints 13–14: Security Hardening, Pool Migration, UX Extensions & Universal Audit
+
+- **Sprint 13: Security & Pool Hardening (`conductor/archive/sprint_13_security_and_pool_hardening_20261030/`)**:
+  - `F-1` MCP Host & Origin Validation: Enforced strict loopback binding checks, DNS-rebinding protection, cross-origin header validation, and bearer API key enforcement in `mcp_server.py`.
+  - `F-2` ToolUseAgent Destructive Action Alignment: Synchronized destructive action classifications and system prompt safety barriers in `services/tool_use_agent.py`.
+  - `F-3` CLI Workspace Containment: Enforced path containment guards (`is_within_workspace`) on `/export`, `/save`, and `/load` in `cli/commands.py` to prevent directory traversal.
+  - `F-4` SQLite Pool Migration: Eliminated non-deterministic `closing()` connections in `auto_linker.py` and `tabs/neural_graph_tab.py` in favor of pooled `with get_conn()`.
+  - `F-5` DockerSandbox Isolation: Routed `plugins/execute_script.py` through `ToolExecutionService` respecting `sandbox_prefer_docker` and scrubbed secrets from local execution environments.
+  - `F-6` Document Extraction File & Row Caps: Enforced 50 MB file size caps and pagination limits on `plugins/read_pdf.py` and `plugins/read_excel.py`.
+- **Sprint 14: UX & CLI Graph Extensions (`conductor/archive/sprint_14_ux_and_cli_graph_extensions_20261030/`)**:
+  - `F-7` Spotlight Omnibar Escape Dismissal: Configured `Escape` key in command palette mode (`>`) to dismiss the popup while preserving input state in `tabs/mini_hud.py`.
+  - `F-8` CanvasRenderer Block Memoization: Added hash-based memoization for completed `<think>` and code blocks in `tabs/canvas_renderer.py` to eliminate redundant re-rendering during SSE streaming.
+  - `F-9` CLI `/graph` Explorer: Added terminal command for querying knowledge graph entities, relations, and topological summary statistics in `cli/commands.py`.
+- **Universal Codebase Audit & Hardening (Waves 1–5, Findings F1–F19)**:
+  - SSRF/Redirect Protection: Blocked private, loopback, mapped IPv6, and numeric IPv4 URLs, validating all HTTP 30x redirect hops in `plugins/fetch_web.py` (`F1`).
+  - Context & History Normalization: Protected against prompt truncation in `services/prompt_service.py` (`F2`), normalized leading assistant messages and turn alternation in `kokertechController.py`, `ai_base.py`, and `prompt_builder.py` (`F3`, `F19`).
+  - Concurrency & Thread Isolation: Replaced shared thread handles with isolated timeout contexts in `workflow_engine.py` (`F4`), and stabilized `KeepaliveContext` teardown in `app_lifecycle.py` (`F14`).
+  - AST Screening Precision: Confined unqualified destructive method screening to `rmtree` and `rmdir` in `services/tool_execution_service.py` (`F17`), avoiding false positives on `list.remove` and `platform.system`.
+  - SAPI COM Safety: Handled `pythoncom.com_error` and balanced thread COM initialization flags in `acoustic_pipeline.py` (`F18`).
+  - Offline V2 Dashboard: Bundled local vendor assets (`htmx.min.js`, `alpine.min.js`, `tailwind.min.js`) in `static/vendor/` and eliminated double-submissions in `kokerpro_fastapi.py` (`F13`).
+- **Empirical Verification**:
+  - Full chunked test suite: **4,558 passed, 0 failed, 77 skipped** across all 14 chunks (`scripts/run_parallel_chunked.py`).
+  - Pre-flight quality gates: **12/12 PASSED** (`scripts/run_all_gates.py`).
+  - All 19 audit findings verified with regression guards in [REVIEW_KokertechAI_DIFF_20261029.md](file:///C:/Users/JDK%20Builders/.gemini/antigravity/brain/073ba429-276e-4a13-af4b-d9a356fe4d5b/REVIEW_KokertechAI_DIFF_20261029.md).
+
+---
+
 ## [0.25.0] - 2026-10-25 — Sprints 9–12: Zero-Trust Defense, Storage Unification, Spatial Ergonomics & Autonomous Workflows
 
 - **Sprint 12: Tooling, Autonomous Workflows & Developer Infrastructure (`conductor/archive/sprint_12_tooling_workflows_and_infrastructure_20261018/`)**:
