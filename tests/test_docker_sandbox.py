@@ -451,3 +451,46 @@ class TestLocalExecutionExceptions:
                 result = _execute_local("print('ok')", cfg)
                 assert result.exit_code == 0
                 assert result.stdout == "ok"
+
+
+class TestDisplaySandboxResult:
+    def test_docker_isolated_badge(self):
+        """ANTI-FRAGILITY: _display_sandbox_result displays Docker Isolated badge when docker_used=True."""
+        from app_lifecycle import AppLifecycleMixin
+        from docker_sandbox import ExecutionResult
+
+        class DummyUI(AppLifecycleMixin):
+            def __init__(self):
+                self.chat_display = MagicMock()
+                self.log_to_audit = MagicMock()
+                self.btn_run_code = MagicMock()
+
+        ui = DummyUI()
+        res = ExecutionResult(exit_code=0, stdout="hello", docker_used=True, duration_ms=120)
+        ui._display_sandbox_result(res)
+
+        args, _ = ui.chat_display.append.call_args
+        html = args[0]
+        assert "Docker Isolated" in html
+        assert "#064E3B" in html
+
+    def test_local_host_badge(self):
+        """ANTI-FRAGILITY: _display_sandbox_result displays Local Host (Unsandboxed) badge when docker_used=False."""
+        from app_lifecycle import AppLifecycleMixin
+        from docker_sandbox import ExecutionResult
+
+        class DummyUI(AppLifecycleMixin):
+            def __init__(self):
+                self.chat_display = MagicMock()
+                self.log_to_audit = MagicMock()
+                self.btn_run_code = MagicMock()
+
+        ui = DummyUI()
+        res = ExecutionResult(exit_code=0, stdout="hello", docker_used=False, duration_ms=50)
+        ui._display_sandbox_result(res)
+
+        args, _ = ui.chat_display.append.call_args
+        html = args[0]
+        assert "Local Host (Unsandboxed)" in html
+        assert "#7F1D1D" in html
+

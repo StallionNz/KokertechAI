@@ -1065,7 +1065,26 @@ class NeuralGraphTabMixin:
                     return
                 self.current_node_content = new_content.strip()
                 self.context.log(f"✏️ Node {self.current_node_id} successfully updated.")
-                self.render_knowledge_graph()
+                # In-place scene update: avoid tearing down the entire 1,000-node physics simulation
+                found_item = False
+                for item in self.graph_scene.items():
+                    if isinstance(item, NodeGraphicsItem) and (item.node_id == self.current_node_id or item.node_id == node_id_int):
+                        item.content = self.current_node_content
+                        item.setToolTip(f"[{item.node_type.upper()}] Node #{item.node_id}\n{self.current_node_content[:200]}")
+                        found_item = True
+                        break
+
+                if hasattr(self, "_cached_nodes") and isinstance(self._cached_nodes, dict):
+                    if self.current_node_id in self._cached_nodes:
+                        self._cached_nodes[self.current_node_id]["content"] = self.current_node_content
+                    elif node_id_int in self._cached_nodes:
+                        self._cached_nodes[node_id_int]["content"] = self.current_node_content
+
+                if hasattr(self, "current_node_type"):
+                    self._on_node_click(self.current_node_id, self.current_node_type, self.current_node_content)
+
+                if not found_item:
+                    self.render_knowledge_graph()
             except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
                 self.context.log(f"⚠️ Edit failed: {e}")
 

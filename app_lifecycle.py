@@ -725,9 +725,18 @@ class AppLifecycleMixin:
         threading.Thread(target=_run, daemon=True).start()
 
     def _display_sandbox_result(self, result):
-        """Display sandbox execution results in the chat."""
+        """Display sandbox execution results in the chat with visual isolation badge."""
         color = "#10B981" if result.success else "#EF4444"
         icon = "✅" if result.success else "❌"
+        badge_style = (
+            "background-color: #064E3B; color: #34D399; border: 1px solid #059669; "
+            "padding: 2px 6px; border-radius: 4px; font-size: 11px; font-weight: bold;"
+            if result.docker_used else
+            "background-color: #7F1D1D; color: #F87171; border: 1px solid #DC2626; "
+            "padding: 2px 6px; border-radius: 4px; font-size: 11px; font-weight: bold;"
+        )
+        badge_text = "🐳 Docker Isolated" if result.docker_used else "⚠️ Local Host (Unsandboxed)"
+
         details = []
         if result.stdout:
             details.append(f"<pre style='color:#E0E0E0;'>{result.stdout[:2000]}</pre>")
@@ -739,7 +748,10 @@ class AppLifecycleMixin:
 
         self.chat_display.append(
             f"<div style='border-left: 3px solid {color}; padding-left: 8px; margin: 4px 0;'>"
-            f"<span style='color:{color}; font-weight: bold;'>{icon} Sandbox Result</span><br>"
+            f"<div style='margin-bottom: 4px;'>"
+            f"<span style='color:{color}; font-weight: bold;'>{icon} Sandbox Result</span> &nbsp; "
+            f"<span style='{badge_style}'>{badge_text}</span>"
+            f"</div>"
             + "<br>".join(details) +
             "</div><hr>"
         )

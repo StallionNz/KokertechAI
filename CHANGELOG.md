@@ -4,6 +4,25 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 
 ---
 
+## [0.28.0] - 2026-11-01 — Sprint 16: CLI Power Tools (Python Framework Detection, MCP Suite & Benchmark Probe)
+
+- **Python Framework Detection in CLI Project Context (`cli/project_context.py`) [EXT-3]**:
+  - Expanded `detect(root_path)` to inspect Python dependency manifests (`requirements.txt`, `pyproject.toml`, `Pipfile`, and `setup.py`).
+  - Automatically identifies key frameworks (`fastapi`, `flask`, `django`, `pyqt6`, `pyside6`, `streamlit`, and `pytorch`) and maps them into the immutable `ProjectContext.frameworks` set.
+  - Tolerates syntax quirks and unreadable manifests with zero-trust graceful fallbacks.
+  - Verified with 5 dedicated unit tests in `tests/test_project_context.py`.
+- **MCP CLI Command Suite (`cli/commands.py`) [EXT-1]**:
+  - Added `@register("/mcp")` handling subcommands `list`, `tools [server]`, `call <server> <tool> [json_args]`, and `discover`.
+  - Directly interfaces with `mcp_client.py:get_mcp_client()` for live server status, tool inspection, manual invocation, and dynamic registry re-synchronization.
+  - Verified with 5 comprehensive dispatch tests in `tests/test_cli_commands.py`.
+- **Model & Embedding Benchmark Probe (`cli/commands.py`) [EXT-2]**:
+  - Added `@register("/benchmark")` measuring prompt generation throughput (tokens/second) and vector embedding latency.
+  - Supports configurable `--tokens <N>` (clamped between 1 and 128) and `--embed` flags.
+  - Displays formatted latency and generation rate statistics with graceful offline/mock fallback.
+  - Verified with unit test in `tests/test_cli_commands.py`.
+
+---
+
 ## [0.27.0] - 2026-11-01 — Sprint 15: Web Dashboard Interactive Graph, Streaming Thinking Cards & Shortlist Improvements
 
 - **Line Slicing in Read File Plugin (`plugins/read_file.py`) [ENH-15]**:

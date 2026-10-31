@@ -1923,6 +1923,7 @@ def cmd_benchmark(args: str, context: dict) -> bool:
             try:
                 tokens = max(1, min(128, int(parts[idx + 1])))
             except ValueError:
+                # graceful fallback for non-integer token count
                 pass
             idx += 2
             continue
