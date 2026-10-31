@@ -4,6 +4,32 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 
 ---
 
+## [0.30.0] - 2026-11-01 — Sprint 16: Performance & High Priority Enhancements
+
+- **Consolidated Background Git Status Polling (`git_tracker.py`) [ENH-2]**:
+  - Replaced 3 sequential subprocess spawns (`git rev-parse`, `git rev-list`, `git status`) with a single `git status -b --porcelain=v2` invocation.
+  - Reduces background polling process spawns by ~66% and eliminates 200–400ms of CPU overhead per poll interval on Windows.
+  - Verified with 21 unit tests in `tests/test_git_tracker.py`.
+- **Docker Availability Probe 30s TTL Caching (`docker_sandbox.py`) [ENH-3]**:
+  - Added thread-safe 30-second TTL cache to `is_docker_available(force_refresh=False)`.
+  - Eliminates repeated 2–3s socket timeout pauses when Docker Desktop is offline on Windows.
+  - Added `_reset_docker_cache()` and test autouse fixture for clean test isolation.
+  - Verified with 49 unit tests in `tests/test_docker_sandbox.py`.
+- **True LRU Vector Embedding Cache (`vault/core.py`, `memory_vault.py`) [ENH-9]**:
+  - Upgraded `_embedding_cache` to `collections.OrderedDict` with `move_to_end()` on cache hit and `popitem(last=False)` on capacity eviction.
+  - Ensures accessed embeddings survive eviction past original insertion order during long conversational sessions.
+  - Verified with dedicated LRU eviction tests in `tests/test_vault_core.py` and full suite in `tests/test_memory_vault.py`.
+- **CodeIntelligence ripgrep Full-Line Consistency (`services/code_intelligence.py`) [ENH-6]**:
+  - Ripgrep search extracts complete line text (`data['lines']['text']`) instead of isolated token match, falling back to regex match.
+  - Aligns ripgrep results format with native Python regex fallback, providing complete variable and syntax context to agents.
+  - Verified with 48 unit tests in `tests/test_code_intelligence.py`.
+- **Context-Window Limit Cap & Dirs-First Sorting on `list_files` Plugin (`plugins/list_files.py`) [ENH-14]**:
+  - Added safety limit cap (min 1, max 500, default 100) and offset pagination with clean continuation message `[... N more items truncated. Use limit=... or offset=... to view more]`.
+  - Added deterministic alphabetical sorting with `dirs_first` option.
+  - Verified with dedicated unit tests in `tests/test_list_files.py` and `tests/test_plugin_execute.py`.
+
+---
+
 ## [0.29.0] - 2026-11-01 — Sprint 17: Core Plugin Tooling & Canvas Mermaid Export
 
 - **Write File Append Mode & Auto-Backup (`plugins/write_file.py`) [EXT-20]**:
