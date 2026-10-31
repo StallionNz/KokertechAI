@@ -1249,6 +1249,42 @@ class TestNeuralGraphTeardown(unittest.TestCase):
         self.parent.teardown.assert_called_once()
 
 
+class TestHyphenatedEntityExtraction(unittest.TestCase):
+    """ANTI-FRAGILITY: [ENH-29] Verify GraphRAG extracts hyphenated and technical entities."""
+
+    def test_extract_hyphenated_technical_entities(self):
+        """Entities with hyphens, numbers, and dots (e.g. Claude-3.5-Sonnet, GPT-4) extract as single nodes."""
+        from vault.graph import extract_entities_regex
+        text = "Claude-3.5-Sonnet and GPT-4 are modern large language models."
+        entities = extract_entities_regex(text)
+        names = {e["name"] for e in entities}
+        self.assertIn("Claude-3.5-Sonnet", names)
+        self.assertIn("GPT-4", names)
+
+    def test_extract_relationships_hyphenated_subject(self):
+        """Relationships with hyphenated subjects extract cleanly into knowledge graph links."""
+        from vault.graph import extract_relationships_regex, extract_entities_regex
+        text = "Claude-3.5-Sonnet uses neural embeddings."
+        entities = extract_entities_regex(text)
+        rels = extract_relationships_regex(text, entities=entities)
+        self.assertGreaterEqual(len(rels), 1)
+        self.assertEqual(rels[0]["subject"], "Claude-3.5-Sonnet")
+        self.assertEqual(rels[0]["rel_type"], "USES")
+        self.assertIn("neural embeddings", rels[0]["object"])
+
+    def test_memory_vault_parity_hyphenated_entities(self):
+        """Parity check: legacy memory_vault also extracts hyphenated technical entities."""
+        import memory_vault
+        text = "PyQt6-WebEngine implements browser capabilities."
+        entities = memory_vault.extract_entities_regex(text)
+        names = {e["name"] for e in entities}
+        self.assertIn("PyQt6-WebEngine", names)
+        rels = memory_vault.extract_relationships_regex(text, entities=entities)
+        self.assertGreaterEqual(len(rels), 1)
+        self.assertEqual(rels[0]["subject"], "PyQt6-WebEngine")
+        self.assertEqual(rels[0]["rel_type"], "IMPLEMENTS")
+
+
 if __name__ == "__main__":
     unittest.main()
 

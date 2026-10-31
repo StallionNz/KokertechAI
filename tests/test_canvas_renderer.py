@@ -96,6 +96,22 @@ class TestCanvasBlockRenderer(unittest.TestCase):
         self.assertIn(f"href='kokertech-copy-code://{block_id}'", out)
         self.assertIn("Export Diagram", out)
 
+    def test_unclosed_streaming_code_block(self):
+        """ANTI-FRAGILITY: In-progress unclosed code fences render in container during streaming [ENH-5]."""
+        registry = {}
+        raw = "Here is the code in progress:\n```python\ndef stream_token():\n    return 1"
+        out = CanvasBlockRenderer.render_assistant_content(raw, registry)
+
+        self.assertEqual(len(registry), 1)
+        block_id = "cb_1"
+        self.assertIn(block_id, registry)
+        self.assertEqual(registry[block_id], "def stream_token():\n    return 1")
+        self.assertIn(f"href='kokertech-copy-code://{block_id}'", out)
+        self.assertIn("PYTHON ⚡", out)
+        # Sandbox execution link is suppressed while code is actively streaming
+        self.assertNotIn("kokertech-run-code://", out)
+        self.assertIn("def stream_token():", out)
+
     def test_format_mode2_canvas(self):
         from sub_agents import format_mode2_canvas
         mode2_res = {

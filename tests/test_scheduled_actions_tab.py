@@ -160,5 +160,63 @@ class TestScheduledActionsTabMixin(unittest.TestCase):
         self.assertEqual(obj._sa_action_combo.count(), 2)
         self.assertIn("Search Web", obj._sa_action_combo.itemText(0))
 
+    def test_has_run_now_button(self):
+        """ANTI-FRAGILITY: Scheduled Actions tab features Run Now button [EXT-30]."""
+        from tabs.scheduled_actions_tab import ScheduledActionsTabMixin
+        obj = ScheduledActionsTabMixin()
+        self._mk(obj)
+        self.assertTrue(hasattr(obj, "_sa_btn_run_now"))
+        self.assertIn("Run Now", obj._sa_btn_run_now.text())
+
+    def test_run_selected_task_now_no_selection_shows_info(self):
+        """ANTI-FRAGILITY: Run Now shows friendly notice when no task row is selected [EXT-30]."""
+        from tabs.scheduled_actions_tab import ScheduledActionsTabMixin
+        obj = ScheduledActionsTabMixin()
+        self._mk(obj)
+        obj._sa_table.setCurrentCell(-1, -1)
+        with patch("tabs.scheduled_actions_tab.QMessageBox") as mock_mb, patch.object(obj, "_sa_run_task") as mock_run:
+            obj._sa_run_selected_task_now()
+        mock_mb.information.assert_called_once()
+        mock_run.assert_not_called()
+
+    def test_run_selected_task_now_dispatches_task(self):
+        """ANTI-FRAGILITY: Run Now dispatches task to background execution worker [EXT-30]."""
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtWidgets import QTableWidgetItem
+        from tabs.scheduled_actions_tab import ScheduledActionsTabMixin
+        obj = ScheduledActionsTabMixin()
+        obj.log_to_audit = MagicMock()
+        self._mk(obj)
+        obj._sa_table.setRowCount(1)
+        item = QTableWidgetItem("Daily Sync")
+        item.setData(Qt.ItemDataRole.UserRole, 42)
+        obj._sa_table.setItem(0, 0, item)
+        obj._sa_table.setCurrentCell(0, 0)
+
+        mock_task = {"id": 42, "name": "Daily Sync", "action": "sync_files", "interval_seconds": 3600}
+        with patch.object(obj, "_sa_load_tasks", return_value=[mock_task]), patch.object(obj, "_sa_run_task") as mock_run:
+            obj._sa_run_selected_task_now()
+        mock_run.assert_called_once_with(mock_task)
+        obj.log_to_audit.assert_called_once()
+        self.assertIn("Daily Sync", obj.log_to_audit.call_args[0][0])
+
+    def test_run_selected_task_now_task_not_found(self):
+        """ANTI-FRAGILITY: Run Now warns if selected task ID is absent from DB [EXT-30]."""
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtWidgets import QTableWidgetItem
+        from tabs.scheduled_actions_tab import ScheduledActionsTabMixin
+        obj = ScheduledActionsTabMixin()
+        self._mk(obj)
+        obj._sa_table.setRowCount(1)
+        item = QTableWidgetItem("Ghost Task")
+        item.setData(Qt.ItemDataRole.UserRole, 999)
+        obj._sa_table.setItem(0, 0, item)
+        obj._sa_table.setCurrentCell(0, 0)
+
+        with patch.object(obj, "_sa_load_tasks", return_value=[]), patch("tabs.scheduled_actions_tab.QMessageBox") as mock_mb, patch.object(obj, "_sa_run_task") as mock_run:
+            obj._sa_run_selected_task_now()
+        mock_mb.warning.assert_called_once()
+        mock_run.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main()

@@ -223,6 +223,16 @@ class TestInferRelationshipType(unittest.TestCase):
                 auto_linker._get_conn()
                 mock_conn.assert_called_once_with("temp_isolated_vault.db", timeout=15.0)
 
+    def test_get_conn_returns_connection_to_pool(self):
+        """ANTI-FRAGILITY: [ENH-8] get_conn delegates to vault.db connection pool and returns connections."""
+        import auto_linker
+        mock_conn = MagicMock()
+        with patch("auto_linker._get_conn", return_value=mock_conn):
+            with patch("vault.db._return_conn") as mock_return:
+                with auto_linker.get_conn() as conn:
+                    self.assertIs(conn, mock_conn)
+                mock_return.assert_called_once_with(mock_conn)
+
 
 class TestSuggestSemanticTriples(unittest.TestCase):
     """suggest_semantic_triples returns structured triples for candidate memory links."""

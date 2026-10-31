@@ -2610,3 +2610,35 @@ class TestAppLifecycleErrorCallbacks(unittest.TestCase):
             self.assertTrue(any("❌ A/B test failed: AB test model timeout" in str(c) for c in lc.chat_display.append.call_args_list))
 
 
+
+    def test_startup_api_check_dispatches_model_prewarm(self):
+        """ANTI-FRAGILITY: Background model pre-warming thread is launched on boot when enabled [EXT-7]."""
+        from app_lifecycle import AppLifecycleMixin
+        from config import CONFIG
+        lc = AppLifecycleMixin()
+        lc._safe_emit_audit = MagicMock()
+        lc.active_threads = []
+        lc._lock = threading.Lock()
+        lc.controller = MagicMock()
+        mock_provider = MagicMock()
+        mock_provider.health_check.return_value = {"latency_ms": 12.5, "model_name": "qwen2.5-0.5b.gguf"}
+        lc.controller.provider = mock_provider
+        lc.controller.get_provider.return_value = mock_provider
+
+        with patch.dict(CONFIG, {"model_prewarm_enabled": True, "api_cmd": ""}), \
+             patch("socket.create_connection", side_effect=OSError("Port closed")), \
+             patch("threading.Thread") as mock_thread:
+            executed_targets = []
+            def fake_thread(target=None, daemon=None):
+                executed_targets.append(target)
+                m = MagicMock()
+                return m
+            mock_thread.side_effect = fake_thread
+            lc.startup_api_check()
+
+            self.assertEqual(len(executed_targets), 2)
+            # Second target is _prewarm_routine
+            prewarm_fn = executed_targets[1]
+            prewarm_fn()
+            mock_provider.health_check.assert_called_once_with(run_benchmark=True)
+            self.assertTrue(any("✅ Model pre-warmed" in str(c) for c in lc._safe_emit_audit.call_args_list))

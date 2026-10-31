@@ -373,6 +373,22 @@ class TestGetVramUsage(unittest.TestCase):
         with patch("subprocess.check_output", return_value=b"1234\n"):
             self.assertEqual(self.svc.get_vram_usage(), 1234)
 
+    def test_get_gpu_memory_success_parses_metrics(self):
+        """ANTI-FRAGILITY: get_gpu_memory returns total, free, and used VRAM [EXT-8]."""
+        from utils.gpu import get_gpu_memory
+        with patch("subprocess.check_output", return_value=b"12288, 8192, 4096\n"):
+            mem = get_gpu_memory()
+            self.assertEqual(mem["total"], 12288)
+            self.assertEqual(mem["free"], 8192)
+            self.assertEqual(mem["used"], 4096)
+
+    def test_get_gpu_memory_failure_returns_zeros(self):
+        """ANTI-FRAGILITY: get_gpu_memory returns all zeros when probe fails [EXT-8]."""
+        from utils.gpu import get_gpu_memory
+        with patch("subprocess.check_output", side_effect=OSError("nvidia-smi not found")):
+            mem = get_gpu_memory()
+            self.assertEqual(mem, {"total": 0, "free": 0, "used": 0})
+
 
 class TestShutdown(unittest.TestCase):
     """Lifecycle: shutdown is idempotent + releases the pool."""

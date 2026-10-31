@@ -4,6 +4,49 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 
 ---
 
+## [0.31.0] - 2026-11-01 — Sprint 18: Reliability & Audio/Scheduling Power Tools
+
+- **Scheduled Actions 'Run Now' Button (`tabs/scheduled_actions_tab.py`) [EXT-30]**:
+  - Added `▶ Run Now` immediate execution button allowing out-of-band execution of any selected scheduled task without waiting for periodic timer ticks.
+  - Spawns background worker thread, executes action through plugin registry, updates database last_run/next_run/run_count/last_result, and flushes UI status on Qt main thread.
+  - Verified with 4 dedicated unit tests in `tests/test_scheduled_actions_tab.py`.
+- **Asynchronous Windows SAPI Speech Fallback (`acoustic_pipeline.py`) [ENH-1]**:
+  - Dispatches Windows SAPI TTS fallback to background daemon worker thread to prevent freezing the caller or PyQt6 GUI thread when Piper TTS voice models are missing or offline.
+  - Preserves thread-safe COM lifecycle initialization and uninitialization with MTA/RPC_E_CHANGED_MODE tolerance.
+  - Verified with dedicated non-blocking test in `tests/test_acoustic_pipeline.py`.
+- **Atomic File Checkpoint Restores in CLI Coding Agent (`cli/agent.py`) [ENH-7]**:
+  - Upgraded `undo()` and `redo()` checkpoint operations to stage restored content to a PID-namespaced `.tmp` file before performing atomic `os.replace`.
+  - Protects against power interruption or SIGKILL leaving source files truncated to 0 bytes during rollback.
+  - Verified with dedicated atomic staging unit test in `tests/test_cli_agent.py`.
+- **Responsive Cooperative Cancellation in AI Retry Sleep (`ai_base.py`) [ENH-26]**:
+  - Replaced blocking `time.sleep` in `retry_with_backoff()` with cooperative `cancel_event.wait(delay / 1000.0)`.
+  - Immediately breaks backoff sleep in <50ms when cancellation is requested, avoiding multi-second delays on user cancel.
+  - Verified with dedicated cancellation interrupt test in `tests/test_ai_base.py`.
+- **Hyphenated and Alphanumeric Entity Extraction in GraphRAG (`vault/graph.py`, `memory_vault.py`) [ENH-29]**:
+  - Broadened `_ENTITY_PATTERNS` and `_RELATIONSHIP_PATTERNS` to extract hyphenated and technical identifiers (e.g. `Claude-3.5-Sonnet`, `GPT-4`, `PyQt6-WebEngine`, `fastapi-users`).
+  - Preserved 100% line count neutrality in legacy `memory_vault.py` (3,852 lines).
+  - Verified with dedicated unit tests in `tests/test_neural_graph.py`.
+- **Shared Connection Pool Reuse in Auto-Linker (`auto_linker.py`) [ENH-8]**:
+  - Replaced ad-hoc `sqlite3.connect` with canonical thread-pooled `vault.db.get_conn()`, eliminating connection thrashing and manual lock tracking.
+  - Verified with dedicated connection pool return unit test in `tests/test_auto_linker.py`.
+- **Structured Error Logging in Async SubAgent Callbacks (`sub_agents.py`) [ENH-10]**:
+  - Replaced silent `except Exception: pass` in `execute_async()` with structured `logger.warning` with stack trace.
+  - Verified with dedicated unit test in `tests/test_sub_agents.py`.
+- **Dynamic Context Sizing based on VRAM Headroom (`ai_base.py`) [EXT-8]**:
+  - Automatically scales model context window between 2048 and 32768 tokens proportional to free VRAM headroom when `llm_n_ctx_auto` is enabled.
+  - Verified with dynamic scaling unit tests in `tests/test_ai_base.py`.
+- **Speculative Prompt Lookup Decoding (`ai_base.py`) [EXT-4]**:
+  - Wired `LlamaPromptLookupDraftModel` / `LlamaPromptLookupDecoding` draft model into `LocalLLMProvider._load_model()` when `llm_prompt_lookup_decoding` is active.
+  - Verified with draft kwargs unit test in `tests/test_ai_base.py`.
+- **Background Model Pre-warming on Boot (`app_lifecycle.py`) [EXT-7]**:
+  - Dispatches background daemon pre-warming thread during application startup when `model_prewarm_enabled` is active, executing a 1-token warm-up benchmark without delaying UI readiness.
+  - Verified with dedicated background pre-warm unit test in `tests/test_app_lifecycle.py`.
+- **Token Streaming Micro-Batching with Punctuation Flush (`ai_base.py`) [EXT-17]**:
+  - Implemented token streaming micro-batching (`stream_buffer_size`) with immediate punctuation and code-block flush triggers.
+  - Verified with micro-batching unit tests in `tests/test_ai_base.py`.
+
+---
+
 ## [0.30.0] - 2026-11-01 — Sprint 16: Performance & High Priority Enhancements
 
 - **Consolidated Background Git Status Polling (`git_tracker.py`) [ENH-2]**:

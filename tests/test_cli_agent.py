@@ -188,6 +188,31 @@ class TestCodingAgent:
         assert (tmp_path / rel_file).exists()
         assert (tmp_path / rel_file).read_text(encoding="utf-8") == "x = 1\n"
 
+    def test_undo_and_redo_atomic_staging(self, tmp_path):
+        """ANTI-FRAGILITY: [ENH-7] Verify undo and redo use atomic file replacement (os.replace)."""
+        agent = CodingAgent(workspace=str(tmp_path))
+        rel_file = "atomic.py"
+        agent.write_file_with_checkpoint(rel_file, "original = True\n")
+        agent.edit_file_with_checkpoint(rel_file, "original = True", "original = False")
+
+        with patch("os.replace", wraps=os.replace) as mock_replace:
+            ok, msg = agent.undo()
+            assert ok is True
+            assert mock_replace.call_count >= 1
+            src, dst = mock_replace.call_args[0]
+            assert src.endswith(".tmp")
+            assert dst.endswith("atomic.py")
+            assert (tmp_path / rel_file).read_text(encoding="utf-8") == "original = True\n"
+
+        with patch("os.replace", wraps=os.replace) as mock_replace:
+            ok, msg = agent.redo()
+            assert ok is True
+            assert mock_replace.call_count >= 1
+            src, dst = mock_replace.call_args[0]
+            assert src.endswith(".tmp")
+            assert dst.endswith("atomic.py")
+            assert (tmp_path / rel_file).read_text(encoding="utf-8") == "original = False\n"
+
     def test_analyze_ast(self, tmp_path):
         code = "class Calculator:\n    def add(self, a, b):\n        return a + b\n"
         (tmp_path / "calc.py").write_text(code, encoding="utf-8")

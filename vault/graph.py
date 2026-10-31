@@ -82,7 +82,8 @@ def _call_store_memory(content: str, node_type: str = "concept") -> int:
 
 # ── Extraction Patterns & Canonical Schemas ────────────────────────────
 _ENTITY_PATTERNS = [
-    (re.compile(r'\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,3})\b'), 'person'),
+    (re.compile(r'\b([A-Za-z0-9]+(?:[\-_][A-Za-z0-9]+(?:\.[0-9]+)?)+)\b'), 'technology'),
+    (re.compile(r'\b([A-Z][a-zA-Z0-9_\-\.]+(?:\s+[A-Z][a-zA-Z0-9_\-\.]+){0,3})\b'), 'concept'),
     (re.compile(r'"([^"]{2,60})"'), 'concept'),
     (re.compile(r'\b(\d{4}-\d{2}-\d{2})\b'), 'date'),
     (re.compile(r'(https?://[^\s]+)'), 'url'),
@@ -90,12 +91,12 @@ _ENTITY_PATTERNS = [
 ]
 
 _RELATIONSHIP_PATTERNS = [
-    (re.compile(r'\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})\s+(?:is|are|was|were)\s+(.+)', re.IGNORECASE), 'IS_A'),
-    (re.compile(r'\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})\s+(?:has|have|had)\s+(.+)', re.IGNORECASE), 'HAS'),
-    (re.compile(r'\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})\s+(?:uses?|used)\s+(.+)', re.IGNORECASE), 'USES'),
-    (re.compile(r'\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})\s+(?:created?|built|made)\s+(.+)', re.IGNORECASE), 'CREATED'),
-    (re.compile(r'\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})\s+(?:depends?\s+on|requires?|needs?)\s+(.+)', re.IGNORECASE), 'DEPENDS_ON'),
-    (re.compile(r'\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})\s+(?:implements?|supports?|enables?)\s+(.+)', re.IGNORECASE), 'IMPLEMENTS'),
+    (re.compile(r'\b([A-Za-z0-9]+(?:[\-_][A-Za-z0-9]+(?:\.[0-9]+)?)+|[A-Z][a-zA-Z0-9_\-\.]+(?:\s+[A-Za-z0-9_\-\.]+){0,2})\s+(?:is|are|was|were)\s+(.+)', re.IGNORECASE), 'IS_A'),
+    (re.compile(r'\b([A-Za-z0-9]+(?:[\-_][A-Za-z0-9]+(?:\.[0-9]+)?)+|[A-Z][a-zA-Z0-9_\-\.]+(?:\s+[A-Za-z0-9_\-\.]+){0,2})\s+(?:has|have|had)\s+(.+)', re.IGNORECASE), 'HAS'),
+    (re.compile(r'\b([A-Za-z0-9]+(?:[\-_][A-Za-z0-9]+(?:\.[0-9]+)?)+|[A-Z][a-zA-Z0-9_\-\.]+(?:\s+[A-Za-z0-9_\-\.]+){0,2})\s+(?:uses?|used)\s+(.+)', re.IGNORECASE), 'USES'),
+    (re.compile(r'\b([A-Za-z0-9]+(?:[\-_][A-Za-z0-9]+(?:\.[0-9]+)?)+|[A-Z][a-zA-Z0-9_\-\.]+(?:\s+[A-Za-z0-9_\-\.]+){0,2})\s+(?:created?|built|made)\s+(.+)', re.IGNORECASE), 'CREATED'),
+    (re.compile(r'\b([A-Za-z0-9]+(?:[\-_][A-Za-z0-9]+(?:\.[0-9]+)?)+|[A-Z][a-zA-Z0-9_\-\.]+(?:\s+[A-Za-z0-9_\-\.]+){0,2})\s+(?:depends?\s+on|requires?|needs?)\s+(.+)', re.IGNORECASE), 'DEPENDS_ON'),
+    (re.compile(r'\b([A-Za-z0-9]+(?:[\-_][A-Za-z0-9]+(?:\.[0-9]+)?)+|[A-Z][a-zA-Z0-9_\-\.]+(?:\s+[A-Za-z0-9_\-\.]+){0,2})\s+(?:implements?|supports?|enables?)\s+(.+)', re.IGNORECASE), 'IMPLEMENTS'),
 ]
 
 _ENTITY_TYPE_PATTERNS = {

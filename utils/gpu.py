@@ -31,6 +31,23 @@ logger = get_logger(name="utils.gpu")
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 
 _CMD = ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"]
+_MEM_CMD = ["nvidia-smi", "--query-gpu=memory.total,memory.free,memory.used", "--format=csv,noheader,nounits"]
+
+
+def get_gpu_memory() -> dict[str, int]:
+    """Run ``nvidia-smi`` and return total, free, and used VRAM in MB.
+
+    Returns dict with keys: 'total', 'free', 'used' (all 0 on error/unsupported).
+    Never raises. Uses list-args subprocess + CREATE_NO_WINDOW on Windows.
+    """
+    try:
+        output = subprocess.check_output(_MEM_CMD, creationflags=_CREATE_NO_WINDOW).decode().strip()  # noqa: S603
+        parts = [int(p.strip()) for p in output.split(",") if p.strip()]
+        if len(parts) >= 3:
+            return {"total": parts[0], "free": parts[1], "used": parts[2]}
+    except (subprocess.SubprocessError, OSError, ValueError) as e:
+        logger.debug(f"get_gpu_memory probe failed (graceful fallback): {e}")
+    return {"total": 0, "free": 0, "used": 0}
 
 
 def get_vram_usage() -> int:

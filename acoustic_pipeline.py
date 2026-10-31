@@ -454,18 +454,8 @@ class AcousticPipeline:
                 self._playback_active = False
                 self._playback_queue.task_done()
 
-    def speak(self, text: str, voice_name: Optional[str] = None, rate: int = 180):
-        """Synthesize text and queue for non-blocking playback."""
-        if not text.strip():
-            return
-
-        # Try Piper first
-        wav_data = synthesize_text_to_wav(text, voice_name=voice_name, rate_wpm=rate)
-        if wav_data:
-            self._playback_queue.put(wav_data)
-            return
-
-        # Fall back to Windows SAPI
+    def _speak_sapi_fallback(self, text: str, rate: int = 180):
+        """Execute Windows SAPI speech fallback with thread-safe COM lifecycle."""
         pythoncom = None
         co_initialized = False
         try:
@@ -484,8 +474,12 @@ class AcousticPipeline:
                 else:
                     raise
             try:
-                import win32com.client
-                speaker = win32com.client.Dispatch("SAPI.SpVoice")
+                try:
+                    import win32com.client as _win32com_client
+                except (ImportError, AttributeError):
+                    # graceful fallback
+                    from win32com import client as _win32com_client
+                speaker = _win32com_client.Dispatch("SAPI.SpVoice")
                 sapi_rate = max(-10, min(10, (rate - 180) // 12))
                 speaker.Rate = sapi_rate
                 speaker.Speak(text)
@@ -504,6 +498,31 @@ class AcousticPipeline:
                 logger.warning(f"SAPI TTS fallback COM error: {exc}")
             else:
                 raise
+
+    def speak(self, text: str, voice_name: Optional[str] = None, rate: int = 180, sync: bool = False) -> Optional[threading.Thread]:
+        """Synthesize text and queue for non-blocking playback."""
+        if not text.strip():
+            return None
+
+        # Try Piper first
+        wav_data = synthesize_text_to_wav(text, voice_name=voice_name, rate_wpm=rate)
+        if wav_data:
+            self._playback_queue.put(wav_data)
+            return None
+
+        # Fall back to Windows SAPI asynchronously to avoid blocking caller/GUI thread [ENH-1]
+        if sync:
+            self._speak_sapi_fallback(text, rate=rate)
+            return None
+
+        t = threading.Thread(
+            target=self._speak_sapi_fallback,
+            args=(text, rate),
+            daemon=True,
+            name="sapi-tts-fallback",
+        )
+        t.start()
+        return t
 
     def stop_playback(self):
         """Clear queued audio playback items and immediately silence active playback."""

@@ -221,6 +221,7 @@ class KokertechDashboard(
         self.setup_vram_monitor()
         self.setup_cleanup_timer()
         self.setup_consolidation_timer()
+        self.setup_model_prewarm()
 
         _armed = [
             _n for _n in (

@@ -102,16 +102,20 @@ class CodingAgent:
         if not is_within_workspace(abs_path, self.workspace) or os.path.normcase(abs_path) == norm_ws:
             return False, f"Security Exception: Target path '{record.path}' is outside the workspace or is workspace root."
 
+        tmp_path: Optional[str] = None
         try:
             if record.old_content is None:
                 # File was newly created by the action — remove it
                 if os.path.exists(abs_path):
                     os.remove(abs_path)
             else:
-                # Restore old content
+                # Restore old content via atomic replacement [ENH-7]
                 os.makedirs(os.path.dirname(abs_path), exist_ok=True)
-                with open(abs_path, "w", encoding="utf-8") as f:
+                tmp_path = f"{abs_path}.{os.getpid()}.tmp"
+                with open(tmp_path, "w", encoding="utf-8") as f:
                     f.write(record.old_content)
+                os.replace(tmp_path, abs_path)
+                tmp_path = None
 
             self._redo_stack.append(record)
             desc = f"Rolled back changes to '{record.path}'"
@@ -120,6 +124,13 @@ class CodingAgent:
             return True, desc
         except (OSError, ValueError) as e:
             return False, f"Failed to undo change to '{record.path}': {e}"
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    # cleanup guard
+                    pass
 
     def redo(self) -> Tuple[bool, str]:
         """Reapply the most recently rolled-back change."""
@@ -133,16 +144,20 @@ class CodingAgent:
         if not is_within_workspace(abs_path, self.workspace) or os.path.normcase(abs_path) == norm_ws:
             return False, f"Security Exception: Target path '{record.path}' is outside the workspace or is workspace root."
 
+        tmp_path: Optional[str] = None
         try:
             if record.new_content is None:
                 # File was deleted by the action
                 if os.path.exists(abs_path):
                     os.remove(abs_path)
             else:
-                # Reapply new content
+                # Reapply new content via atomic replacement [ENH-7]
                 os.makedirs(os.path.dirname(abs_path), exist_ok=True)
-                with open(abs_path, "w", encoding="utf-8") as f:
+                tmp_path = f"{abs_path}.{os.getpid()}.tmp"
+                with open(tmp_path, "w", encoding="utf-8") as f:
                     f.write(record.new_content)
+                os.replace(tmp_path, abs_path)
+                tmp_path = None
 
             self._undo_stack.append(record)
             desc = f"Reapplied changes to '{record.path}'"
@@ -151,6 +166,13 @@ class CodingAgent:
             return True, desc
         except (OSError, ValueError) as e:
             return False, f"Failed to redo change to '{record.path}': {e}"
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    # cleanup guard
+                    pass
 
     def write_file_with_checkpoint(
         self,

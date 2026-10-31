@@ -12,6 +12,7 @@ Tests cover:
 from __future__ import annotations
 
 import struct
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -306,5 +307,25 @@ class TestDuplexBargeIn(unittest.TestCase):
         with patch("acoustic_pipeline.synthesize_text_to_wav", return_value=None):
             with patch.dict("sys.modules", {"pythoncom": MagicMock(CoInitialize=MagicMock(side_effect=fake_com_err(-2147417850, "MTA")), com_error=fake_com_err), "win32com.client": MagicMock()}):
                 # Must not raise an unhandled exception
-                pipeline.speak("Hello fallback test")
+                t = pipeline.speak("Hello fallback test")
+                if t:
+                    t.join(timeout=1.0)
+
+    def test_speak_sapi_fallback_is_non_blocking(self):
+        """ANTI-FRAGILITY: [ENH-1] SAPI fallback speech must execute asynchronously on a worker thread."""
+        pipeline = get_acoustic_pipeline()
+        mock_speaker = MagicMock()
+        mock_speaker.Speak.side_effect = lambda text: time.sleep(0.2)
+        fake_client = MagicMock(Dispatch=MagicMock(return_value=mock_speaker))
+        fake_win32com = MagicMock(client=fake_client)
+        with patch("acoustic_pipeline.synthesize_text_to_wav", return_value=None):
+            with patch.dict("sys.modules", {"win32com": fake_win32com, "win32com.client": fake_client, "pythoncom": MagicMock()}):
+                start = time.perf_counter()
+                t = pipeline.speak("Slow speaking test")
+                elapsed = time.perf_counter() - start
+                self.assertLess(elapsed, 0.1, "speak() must return immediately (<100ms) without blocking on SAPI")
+                self.assertIsNotNone(t, "speak() should return background thread handle when falling back asynchronously")
+                if t:
+                    t.join(timeout=2.0)
+                mock_speaker.Speak.assert_called_once_with("Slow speaking test")
 

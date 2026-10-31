@@ -138,6 +138,12 @@ class ScheduledActionsTabMixin:
         btn_add.clicked.connect(self._sa_add_task)
         form_layout.addWidget(btn_add)
 
+        btn_run_now = QPushButton("▶ Run Now")
+        btn_run_now.setStyleSheet("background-color: #065f46; border-color: #059669;")
+        btn_run_now.clicked.connect(self._sa_run_selected_task_now)
+        self._sa_btn_run_now = btn_run_now
+        form_layout.addWidget(btn_run_now)
+
         btn_delete = QPushButton("Delete Selected")
         btn_delete.setStyleSheet("background-color: #7f1d1d; border-color: #991b1b;")
         btn_delete.clicked.connect(self._sa_delete_task)
@@ -321,7 +327,7 @@ class ScheduledActionsTabMixin:
                 conn.close()
             self._sa_name_input.clear()
             self._sa_refresh_tasks()
-            self.context.log(f"⏰ Scheduled task added: {name} ({action_data})")
+            self._sa_log(f"⏰ Scheduled task added: {name} ({action_data})")
         except sqlite3.OperationalError as e:
             QMessageBox.critical(self._sa_table, "DB Error", str(e))
 
@@ -355,9 +361,48 @@ class ScheduledActionsTabMixin:
             finally:
                 conn.close()
             self._sa_refresh_tasks()
-            self.context.log(f"⏰ Scheduled task deleted: {task_name}")
+            self._sa_log(f"⏰ Scheduled task deleted: {task_name}")
         except sqlite3.OperationalError as e:
             QMessageBox.critical(self._sa_table, "DB Error", str(e))
+
+    def _sa_log(self, msg: str):
+        """Unified logging helper for scheduled actions tab."""
+        if hasattr(self, "log_to_audit") and callable(self.log_to_audit):
+            self.log_to_audit(msg)
+        elif hasattr(self, "context") and hasattr(self.context, "log") and callable(self.context.log):
+            self.context.log(msg)
+        else:
+            logger.info(msg)
+
+    def _sa_run_selected_task_now(self):
+        """Immediately trigger out-of-band execution of the selected scheduled task [EXT-30]."""
+        selected = self._sa_table.currentRow()
+        if selected < 0:
+            QMessageBox.information(
+                self._sa_table, "No Selection",
+                "Please select a task to run immediately."
+            )
+            return
+
+        task_id = self._sa_table.item(selected, 0).data(Qt.ItemDataRole.UserRole)
+        task_name = self._sa_table.item(selected, 0).text()
+
+        tasks = self._sa_load_tasks()
+        target_task = None
+        for t in tasks:
+            if t.get("id") == task_id:
+                target_task = t
+                break
+
+        if not target_task:
+            QMessageBox.warning(
+                self._sa_table, "Task Not Found",
+                f"Could not find task '{task_name}' in database."
+            )
+            return
+
+        self._sa_log(f"⏰ Scheduled task manually triggered: {task_name}")
+        self._sa_run_task(target_task)
 
     # ── Scheduler ──────────────────────────────────────────────────
 
@@ -388,7 +433,7 @@ class ScheduledActionsTabMixin:
         if not due:
             return
 
-        self.context.log(f"⏰ Scheduler: {len(due)} task(s) due")
+        self._sa_log(f"⏰ Scheduler: {len(due)} task(s) due")
         for t in due:
             self._sa_run_task(t)
 

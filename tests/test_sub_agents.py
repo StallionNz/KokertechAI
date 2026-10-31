@@ -73,6 +73,19 @@ class TestSubAgent(unittest.TestCase):
             t = agent.execute_async("task")
             t.join(timeout=5)
 
+    def test_execute_async_callback_exception_logged(self):
+        """ANTI-FRAGILITY: [ENH-10] SubAgent async callback exceptions must be logged, never silently swallowed."""
+        from sub_agents import SubAgent
+        agent = SubAgent("Researcher")
+        bad_callback = MagicMock(side_effect=RuntimeError("callback crash"))
+        with patch.object(agent, "execute", return_value="ok"):
+            with patch("sub_agents.logger") as mock_logger:
+                t = agent.execute_async("task", callback=bad_callback)
+                t.join(timeout=5)
+                mock_logger.warning.assert_called_once()
+                self.assertIn("callback failed", mock_logger.warning.call_args[0][0])
+                self.assertEqual(mock_logger.warning.call_args[0][1], "Researcher")
+
     def test_researcher_default_persona(self):
         from sub_agents import ResearcherAgent
         r = ResearcherAgent()

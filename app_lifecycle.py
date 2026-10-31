@@ -672,6 +672,30 @@ class AppLifecycleMixin:
         # Also run once shortly after startup (30s delay to let UI settle)
         QTimer.singleShot(30000, self._run_daily_summary_check)
 
+    def setup_model_prewarm(self):
+        """Pre-warm local LLM weights into GPU VRAM in background [EXT-7]."""
+        if not CONFIG.get("model_prewarm_enabled", False):
+            return None
+        t = threading.Thread(
+            target=self._run_model_prewarm,
+            name="ModelPrewarmThread",
+            daemon=True,
+        )
+        t.start()
+        return t
+
+    def _run_model_prewarm(self):
+        """Execute a 1-token dummy prompt to warm model weights into memory."""
+        try:
+            from ai_base import get_provider
+            provider = get_provider()
+            if provider:
+                self._safe_emit_audit("🔥 Pre-warming local LLM weights in background...")
+                provider.chat_completion([{"role": "user", "content": "Hi"}], max_tokens=1)
+                self._safe_emit_audit("✅ Local LLM pre-warm complete.")
+        except (OSError, RuntimeError, ValueError, KeyError, AttributeError) as exc:
+            self._safe_emit_audit(f"⚠️ Local LLM pre-warm skipped: {exc}")
+
     def _run_daily_summary_check(self):
         """Check if a daily episodic summary should be generated.
         Runs in a daemon thread with a 30s timeout to avoid blocking the UI
@@ -1097,6 +1121,28 @@ class AppLifecycleMixin:
         boot_thread.start()
         with self._lock:
             self.active_threads.append(boot_thread)
+
+        if CONFIG.get("model_prewarm_enabled", False):
+            def _prewarm_routine():
+                try:
+                    self._safe_emit_audit("🔥 Pre-warming local model weights in background...")
+                    provider = getattr(self.controller, "provider", None)
+                    if provider is None and hasattr(self.controller, "get_provider"):
+                        provider = self.controller.get_provider()
+                    if provider is not None and hasattr(provider, "health_check"):
+                        res = provider.health_check(run_benchmark=True)
+                        latency = res.get("latency_ms", 0)
+                        model = res.get("model_name", "model")
+                        self._safe_emit_audit(f"✅ Model pre-warmed: {model} ({latency}ms benchmark)")
+                    else:
+                        self._safe_emit_audit("Model pre-warming skipped: provider unavailable.")
+                except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as e:
+                    self._safe_emit_audit(f"Model pre-warm error (non-fatal): {e}")
+
+            prewarm_thread = threading.Thread(target=_prewarm_routine, daemon=True)
+            prewarm_thread.start()
+            with self._lock:
+                self.active_threads.append(prewarm_thread)
 
     def action_wipe_memory(self):
         if CONFIG.get("autosave_logs", True):

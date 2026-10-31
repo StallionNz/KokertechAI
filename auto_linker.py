@@ -9,7 +9,7 @@ import json
 import os
 import sqlite3
 from datetime import datetime, timezone
-from typing import Optional, List, Dict, Tuple, Any
+from typing import List, Dict, Tuple, Any
 from contextlib import contextmanager
 
 from logging_config import get_logger
@@ -22,37 +22,24 @@ import memory_vault as memory_vault  # noqa: F811 — real module for test patch
 
 
 def _get_conn() -> sqlite3.Connection:
-    """Return a new SQLite connection to the vault database.
+    """Return a new SQLite connection to the vault database via vault.db [ENH-8].
 
-    The DB path is resolved from ``memory_vault.DB_PATH`` (or fallback
-    ``config.WORKSPACE_DIR / kokertech_vault.db``) to respect per-test vault isolation.
+    The DB path is resolved dynamically via ``vault.db.get_db_path()`` to respect
+    per-test vault isolation while participating in connection pooling.
     """
-    from config import WORKSPACE_DIR
-    db_path = getattr(memory_vault, "DB_PATH", os.path.join(WORKSPACE_DIR, "kokertech_vault.db"))
-    conn = sqlite3.connect(db_path, timeout=15.0)
-    try:
-        from vault.db import _ACTIVE_CONNECTIONS, _ACTIVE_CONNECTIONS_LOCK
-        with _ACTIVE_CONNECTIONS_LOCK:
-            _ACTIVE_CONNECTIONS.add(conn)
-    except (ImportError, TypeError) as e:
-        logger.debug(f"Pool tracking skipped on connection open: {e}")
-    return conn
+    from vault.db import _get_conn as _vault_get_conn
+    return _vault_get_conn()
 
 
 @contextmanager
 def get_conn():
-    """Managed SQLite connection context manager with pool tracking and deterministic close."""
+    """Managed SQLite connection context manager with pool tracking and reuse [ENH-8]."""
+    from vault.db import _return_conn
     conn = _get_conn()
     try:
         yield conn
     finally:
-        try:
-            from vault.db import _ACTIVE_CONNECTIONS, _ACTIVE_CONNECTIONS_LOCK
-            with _ACTIVE_CONNECTIONS_LOCK:
-                _ACTIVE_CONNECTIONS.discard(conn)
-        except (ImportError, TypeError) as e:
-            logger.debug(f"Pool tracking skipped on connection close: {e}")
-        conn.close()
+        _return_conn(conn)
 
 
 def ensure_tables_exist():

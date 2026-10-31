@@ -32,6 +32,9 @@ EXECUTABLE_LANGUAGES = frozenset({
 _RENDERED_BLOCK_CACHE: "OrderedDict[tuple, str]" = OrderedDict()
 _MAX_BLOCK_CACHE = 256
 
+_FENCE_PATTERN = re.compile(r"```([a-zA-Z0-9_\-\+#]*)\n(.*?)```", re.DOTALL)
+_UNCLOSED_FENCE_PATTERN = re.compile(r"```([a-zA-Z0-9_\-\+#]*)\n(.*)$", re.DOTALL)
+
 
 def _cache_get(key: tuple) -> Optional[str]:
     if key in _RENDERED_BLOCK_CACHE:
@@ -183,12 +186,11 @@ class CanvasBlockRenderer:
         )
 
         # Step 3: Parse fenced code blocks
-        # Split text by code fence pattern: ```[lang]\n...\n```
-        fence_pattern = re.compile(r"```([a-zA-Z0-9_\-\+#]*)\n(.*?)```", re.DOTALL)
+        # Split text by pre-compiled code fence pattern: ```[lang]\n...\n```
         parts = []
         last_idx = 0
 
-        for match in fence_pattern.finditer(processed):
+        for match in _FENCE_PATTERN.finditer(processed):
             start, end = match.span()
             # Text preceding the code block
             if start > last_idx:
@@ -210,27 +212,50 @@ class CanvasBlockRenderer:
             parts.append(block_html)
             last_idx = end
 
-        # Remainder of the text
+        # Remainder of the text — detect in-progress unclosed code fences during streaming
         if last_idx < len(processed):
             suffix_text = processed[last_idx:]
-            parts.append(escape_message_html(suffix_text))
+            unclosed_match = _UNCLOSED_FENCE_PATTERN.search(suffix_text)
+            if unclosed_match:
+                u_start = unclosed_match.start()
+                if u_start > 0:
+                    parts.append(escape_message_html(suffix_text[:u_start]))
+                u_lang = (unclosed_match.group(1) or "code").strip().lower()
+                u_code = unclosed_match.group(2)
+                block_idx = len(code_registry) + 1
+                block_id = f"{block_prefix}_{block_idx}"
+                code_registry[block_id] = u_code
+                parts.append(CanvasBlockRenderer._format_code_block(
+                    block_id=block_id,
+                    lang=u_lang,
+                    code=u_code,
+                    in_progress=True,
+                ))
+            else:
+                parts.append(escape_message_html(suffix_text))
 
         return "".join(parts)
 
     @staticmethod
-    def _format_code_block(block_id: str, lang: str, code: str) -> str:
+    def _format_code_block(
+        block_id: str,
+        lang: str,
+        code: str,
+        in_progress: bool = False,
+    ) -> str:
         """Format an interactive code container with language pill and actions."""
-        ck = ("code", block_id, lang, code)
+        ck = ("code", block_id, lang, code, in_progress)
         cached = _cache_get(ck)
         if cached is not None:
             return cached
 
-        display_lang = lang.upper() if lang else "CODE"
+        base_lang = lang.upper() if lang else "CODE"
+        display_lang = f"{base_lang} ⚡" if in_progress else base_lang
         escaped_code = escape_message_html(code)
 
         # Actions: Copy button is always available; Run button for executable langs; Export for mermaid
         run_btn = ""
-        if lang in EXECUTABLE_LANGUAGES:
+        if lang in EXECUTABLE_LANGUAGES and not in_progress:
             run_btn = (
                 f"<a href='kokertech-run-code://{block_id}' style='"
                 f"color: #10B981; font-weight: bold; text-decoration: none; margin-left: 10px;'>"

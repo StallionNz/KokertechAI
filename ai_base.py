@@ -801,7 +801,11 @@ def retry_with_backoff(fn, *args,
                     on_retry(attempt, delay, e)
                 except Exception as e2:
                     logger.debug(f"on_retry callback failed (non-fatal): {e2}")
-            time.sleep(delay / 1000.0)
+            if cancel_event:
+                if cancel_event.wait(delay / 1000.0):
+                    raise last_error from e
+            else:
+                time.sleep(delay / 1000.0)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -854,13 +858,41 @@ def convert_plugin_schema_to_openai_tool(schema: dict) -> dict:
 # 8. LocalLLMProvider — llama-cpp-python Wrapper
 # ═══════════════════════════════════════════════════════════════════════
 
-def _resolve_n_ctx(model_name: str, configured_n_ctx: int = 0) -> int:
+def _resolve_n_ctx(model_name: str, configured_n_ctx: int = 0, auto: bool = False) -> int:
     """Resolve the context window size for the given model.
 
-    If ``configured_n_ctx`` is > 0, uses it directly.
-    Otherwise looks up the model in ``_MODEL_CTX_TABLE`` by prefix match.
-    Falls back to 2048.
+    If ``auto`` is True:
+        Inspects free GPU VRAM via ``utils.gpu.get_gpu_memory()`` and dynamically
+        sizes n_ctx:
+            >= 12GB free VRAM -> 16384
+            >= 8GB free VRAM  -> 8192
+            >= 4GB free VRAM  -> 4096
+            < 4GB free VRAM   -> 2048
+        Falls back to model defaults if VRAM probe returns 0 (CPU-only).
+    If ``configured_n_ctx`` is > 0:
+        Uses it directly.
+    Otherwise:
+        Looks up the model in ``_MODEL_CTX_TABLE`` by prefix match.
+        Falls back to 2048.
     """
+    if auto or (configured_n_ctx <= 0 and CONFIG.get("llm_n_ctx_auto", False)):
+        try:
+            from utils.gpu import get_gpu_memory
+            gpu_mem = get_gpu_memory()
+            total_mb = gpu_mem.get("total", 0)
+            free_mb = gpu_mem.get("free", 0)
+            if total_mb > 0 and free_mb > 0:
+                if free_mb >= 12000:
+                    return 16384
+                elif free_mb >= 8000:
+                    return 8192
+                elif free_mb >= 4000:
+                    return 4096
+                else:
+                    return 2048
+        except (ImportError, OSError, ValueError, RuntimeError):  # graceful fallback on gpu probe failure
+            pass
+
     if configured_n_ctx and configured_n_ctx > 0:
         return configured_n_ctx
     lower = model_name.lower()
@@ -1035,9 +1067,10 @@ class LocalLLMProvider(AIProvider):
                 _LLAMA_CPP_AVAILABLE = False
                 return False
 
+            auto_n_ctx = bool(CONFIG.get("llm_n_ctx_auto", False))
             if not self.configured_n_ctx:
                 self.configured_n_ctx = CONFIG.get("llm_n_ctx", 0) or CONFIG.get("n_ctx", 0)
-            n_ctx_val = _resolve_n_ctx(self._last_model_name, self.configured_n_ctx)
+            n_ctx_val = _resolve_n_ctx(self._last_model_name, self.configured_n_ctx, auto=auto_n_ctx)
             self.active_n_ctx = n_ctx_val
             if self._model_instance is not None:
                 self.unload_model()
@@ -1097,6 +1130,14 @@ class LocalLLMProvider(AIProvider):
                     # GGML_TYPE_Q8_0 == 8: halves KV cache footprint in 2 GB VRAM / RAM
                     extra_kwargs["type_k"] = 8
                     extra_kwargs["type_v"] = 8
+                if bool(CONFIG.get("llm_prompt_lookup_decoding", False)):
+                    try:
+                        from llama_cpp.llama_speculative import LlamaPromptLookupDecoding
+                        num_pred = int(CONFIG.get("llm_prompt_lookup_num_tokens", 3) or 3)
+                        extra_kwargs["draft_model"] = LlamaPromptLookupDecoding(max_ngram_size=2, num_pred_tokens=num_pred)
+                        logger.info("Prompt lookup speculative decoding enabled (num_pred_tokens=%d)", num_pred)
+                    except (ImportError, AttributeError, TypeError, ValueError) as pl_err:
+                        logger.debug("Prompt lookup decoding unavailable: %s", pl_err)
                 try:
                     self._model_instance = llama_cpp.Llama(
                         model_path=model_path,
@@ -1448,7 +1489,7 @@ class LocalLLMProvider(AIProvider):
                 logger.debug("Failed to query active n_ctx from model instance: %s", err)
         if getattr(self, "active_n_ctx", 0) > 0:
             return self.active_n_ctx
-        return _resolve_n_ctx(model_name or self._last_model_name, self.configured_n_ctx)
+        return _resolve_n_ctx(model_name or self._last_model_name, self.configured_n_ctx, auto=bool(CONFIG.get("llm_n_ctx_auto", False)))
 
     def _estimate_prompt_tokens(self, messages: list) -> int:
         """Estimate or count prompt token length."""
@@ -1791,15 +1832,26 @@ class LocalLLMProvider(AIProvider):
 
             try:
                 stream = self._model_instance.create_chat_completion(**kwargs)
+                buf_size = max(1, int(CONFIG.get("stream_buffer_size", 4) or 1))
+                token_buffer = []
                 for chunk in stream:
                     if cancel_event and cancel_event.is_set():
+                        if token_buffer:
+                            yield {"token": "".join(token_buffer)}
+                            token_buffer.clear()
                         yield {"error": "Operation cancelled"}
                         return
                     if "choices" in chunk and len(chunk["choices"]) > 0:
                         delta = chunk["choices"][0].get("delta", {})
                         token = delta.get("content", "")
                         if token:
-                            yield {"token": token}
+                            token_buffer.append(token)
+                            if len(token_buffer) >= buf_size or any(p in token for p in ("\n", ".", "!", "?", ";", "```")):
+                                yield {"token": "".join(token_buffer)}
+                                token_buffer.clear()
+                if token_buffer:
+                    yield {"token": "".join(token_buffer)}
+                    token_buffer.clear()
             except Exception as e:
                 err_str = str(e)
                 if not ("context window" in err_str.lower() or "requested tokens" in err_str.lower()):

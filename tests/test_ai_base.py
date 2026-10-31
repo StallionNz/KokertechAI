@@ -615,6 +615,33 @@ class TestRetryWithBackoff(unittest.TestCase):
         self.assertEqual(result, "ok")
         self.assertEqual(fn.call_count, 2)
 
+    def test_cancel_event_interrupts_sleep_immediately(self):
+        """ANTI-FRAGILITY: [ENH-26] cancel_event interrupts retry backoff sleep immediately without hanging."""
+        import threading
+        import time
+        from ai_base import retry_with_backoff
+        fn = MagicMock(side_effect=[ValueError("interrupted_err"), "ok"])
+        cancel = threading.Event()
+
+        def set_cancel_after_delay():
+            time.sleep(0.05)
+            cancel.set()
+
+        t = threading.Thread(target=set_cancel_after_delay, daemon=True)
+        t.start()
+
+        start = time.perf_counter()
+        with self.assertRaises(ValueError) as ctx:
+            # base_delay_ms is 5000ms (5 seconds) — without cooperative wait, it would hang for 5s
+            retry_with_backoff(
+                fn, max_attempts=3, base_delay_ms=5000,
+                max_delay_ms=5000, backoff_factor=1.0, jitter=False,
+                cancel_event=cancel,
+            )
+        elapsed = time.perf_counter() - start
+        self.assertEqual(str(ctx.exception), "interrupted_err")
+        self.assertLess(elapsed, 1.0, "retry_with_backoff must abort sleep in <1.0s when cancel_event is set")
+
     # -- on_retry callback
 
     def test_on_retry_called_with_correct_args(self):
@@ -1401,6 +1428,95 @@ class TestLlamaGpuBackendDeferredLoad(unittest.TestCase):
         self.assertTrue(ai_base._BACKENDS_LOADED)
         ai_base.ensure_vulkan_backend_loaded()
         self.assertTrue(ai_base._BACKENDS_LOADED)
+
+
+class TestLocalLLMAccelerationAndMicroBatching(unittest.TestCase):
+    """ANTI-FRAGILITY: Unit tests for Sprint 18 Local LLM acceleration and micro-batching [EXT-4, EXT-8, EXT-17]."""
+
+    def test_resolve_n_ctx_auto_dynamic_scaling(self):
+        """Dynamic context window scales with available VRAM headroom [EXT-8]."""
+        from ai_base import _resolve_n_ctx
+
+        with patch("utils.gpu.get_gpu_memory", return_value={"total": 16000, "free": 14000, "used": 2000}):
+            self.assertEqual(_resolve_n_ctx("qwen2.5-7b", auto=True), 16384)
+
+        with patch("utils.gpu.get_gpu_memory", return_value={"total": 12000, "free": 8500, "used": 3500}):
+            self.assertEqual(_resolve_n_ctx("qwen2.5-7b", auto=True), 8192)
+
+        with patch("utils.gpu.get_gpu_memory", return_value={"total": 8000, "free": 4500, "used": 3500}):
+            self.assertEqual(_resolve_n_ctx("qwen2.5-7b", auto=True), 4096)
+
+        with patch("utils.gpu.get_gpu_memory", return_value={"total": 4000, "free": 1500, "used": 2500}):
+            self.assertEqual(_resolve_n_ctx("qwen2.5-7b", auto=True), 2048)
+
+        # Probe failure (CPU-only / non-NVIDIA) gracefully falls back to prefix table
+        with patch("utils.gpu.get_gpu_memory", return_value={"total": 0, "free": 0, "used": 0}):
+            self.assertEqual(_resolve_n_ctx("qwen2.5-7b", auto=True), 32768)
+            self.assertEqual(_resolve_n_ctx("unknown-model-xyz", auto=True), 2048)
+
+    def test_prompt_lookup_decoding_extra_kwargs(self):
+        """Prompt lookup draft model is instantiated when enabled in config [EXT-4]."""
+        from ai_base import LocalLLMProvider, CONFIG
+        provider = LocalLLMProvider()
+        mock_llama_cls = MagicMock()
+
+        with patch.dict(CONFIG, {"llm_prompt_lookup_decoding": True, "llm_prompt_lookup_num_tokens": 4}), \
+             patch("os.path.exists", return_value=True), \
+             patch("os.path.isfile", return_value=True), \
+             patch("os.path.getsize", return_value=1024**3), \
+             patch("llama_cpp.Llama", mock_llama_cls):
+            loaded = provider._load_model("dummy_path.gguf")
+            self.assertTrue(loaded)
+            self.assertTrue(mock_llama_cls.called)
+            kwargs = mock_llama_cls.call_args[1]
+            self.assertIn("draft_model", kwargs)
+
+    def test_chat_completion_stream_micro_batching(self):
+        """Tokens are micro-batched into stream_buffer_size chunks [EXT-17]."""
+        from ai_base import LocalLLMProvider, CONFIG
+        provider = LocalLLMProvider()
+        provider._model_instance = MagicMock()
+        provider.model_file = "dummy.gguf"
+        provider._model_path = "dummy.gguf"
+
+        fake_chunks = [
+            {"choices": [{"delta": {"content": "a"}}]},
+            {"choices": [{"delta": {"content": "b"}}]},
+            {"choices": [{"delta": {"content": "c"}}]},
+            {"choices": [{"delta": {"content": "d"}}]},
+            {"choices": [{"delta": {"content": "e"}}]},
+        ]
+        provider._model_instance.create_chat_completion.return_value = fake_chunks
+
+        with patch.dict(CONFIG, {"stream_buffer_size": 2}), \
+             patch.object(provider, "_resolve_model_path", return_value="dummy.gguf"):
+            yielded = list(provider.chat_completion_stream([{"role": "user", "content": "hi"}]))
+            tokens = [y["token"] for y in yielded if "token" in y]
+            self.assertEqual(tokens, ["ab", "cd", "e"])
+
+    def test_chat_completion_stream_flushes_on_punctuation(self):
+        """Micro-buffer flushes immediately when encountering clause/sentence punctuation [EXT-17]."""
+        from ai_base import LocalLLMProvider, CONFIG
+        provider = LocalLLMProvider()
+        provider._model_instance = MagicMock()
+        provider.model_file = "dummy.gguf"
+        provider._model_path = "dummy.gguf"
+
+        fake_chunks = [
+            {"choices": [{"delta": {"content": "Hello"}}]},
+            {"choices": [{"delta": {"content": " world"}}]},
+            {"choices": [{"delta": {"content": "!\n"}}]},
+            {"choices": [{"delta": {"content": "Line"}}]},
+            {"choices": [{"delta": {"content": " two"}}]},
+        ]
+        provider._model_instance.create_chat_completion.return_value = fake_chunks
+
+        with patch.dict(CONFIG, {"stream_buffer_size": 10}), \
+             patch.object(provider, "_resolve_model_path", return_value="dummy.gguf"):
+            yielded = list(provider.chat_completion_stream([{"role": "user", "content": "hi"}]))
+            tokens = [y["token"] for y in yielded if "token" in y]
+            # Punctuation ! \n flushes buffer early before reaching buffer_size=10
+            self.assertEqual(tokens, ["Hello world!\n", "Line two"])
 
 
 if __name__ == "__main__":

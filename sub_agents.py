@@ -169,8 +169,8 @@ class SubAgent:
             if callback:
                 try:
                     callback(result)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("SubAgent %s async callback failed: %s", self.persona, exc, exc_info=True)
 
         t = threading.Thread(target=_run, daemon=True, name=f"subagent-{self.persona}")
         t.start()
