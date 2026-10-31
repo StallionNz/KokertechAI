@@ -561,5 +561,78 @@ class TestCloseEventEdgeCases(unittest.TestCase):
         self.assertTrue(ev.isAccepted())
         self._cleanup_widget(w, mocks)
 
+class TestModelPrewarmLifecycle(unittest.TestCase):
+    """ANTI-FRAGILITY: Unit tests for [EXT-7] background model prewarm lifecycle."""
+
+    def test_setup_model_prewarm_disabled_by_default(self):
+        """When model_prewarm_enabled is False, setup_model_prewarm no-ops immediately."""
+        from app_lifecycle import AppLifecycleMixin
+        from config import CONFIG
+
+        class FakeLifecycle(AppLifecycleMixin):
+            pass
+
+        inst = FakeLifecycle()
+        with patch.dict(CONFIG, {"model_prewarm_enabled": False}):
+            res = inst.setup_model_prewarm()
+            self.assertIsNone(res)
+
+    def test_setup_model_prewarm_enabled_spawns_thread(self):
+        """When model_prewarm_enabled is True, spawns a daemon thread running _run_model_prewarm."""
+        from app_lifecycle import AppLifecycleMixin
+        from config import CONFIG
+
+        class FakeLifecycle(AppLifecycleMixin):
+            def __init__(self):
+                self.ran = False
+            def _run_model_prewarm(self):
+                self.ran = True
+
+        inst = FakeLifecycle()
+        with patch.dict(CONFIG, {"model_prewarm_enabled": True}):
+            thread = inst.setup_model_prewarm()
+            self.assertIsNotNone(thread)
+            self.assertTrue(thread.daemon)
+            thread.join(timeout=2.0)
+            self.assertTrue(inst.ran)
+
+    def test_run_model_prewarm_calls_provider_safely(self):
+        """_run_model_prewarm executes 1-token dummy prompt and safely emits audit messages."""
+        from app_lifecycle import AppLifecycleMixin
+
+        audit_messages = []
+        class FakeLifecycle(AppLifecycleMixin):
+            def _safe_emit_audit(self, msg):
+                audit_messages.append(msg)
+
+        inst = FakeLifecycle()
+        mock_provider = MagicMock()
+
+        with patch("ai_base.get_provider", return_value=mock_provider):
+            inst._run_model_prewarm()
+            mock_provider.chat_completion.assert_called_once_with(
+                [{"role": "user", "content": "Hi"}], max_tokens=1
+            )
+            self.assertTrue(any("Pre-warming" in m for m in audit_messages))
+            self.assertTrue(any("pre-warm complete" in m for m in audit_messages))
+
+    def test_run_model_prewarm_handles_exceptions_gracefully(self):
+        """_run_model_prewarm catches runtime provider errors without raising or crashing."""
+        from app_lifecycle import AppLifecycleMixin
+
+        audit_messages = []
+        class FakeLifecycle(AppLifecycleMixin):
+            def _safe_emit_audit(self, msg):
+                audit_messages.append(msg)
+
+        inst = FakeLifecycle()
+        mock_provider = MagicMock()
+        mock_provider.chat_completion.side_effect = RuntimeError("VRAM allocation failure")
+
+        with patch("ai_base.get_provider", return_value=mock_provider):
+            inst._run_model_prewarm()
+            self.assertTrue(any("skipped: VRAM allocation failure" in m for m in audit_messages))
+
+
 if __name__ == "__main__":
     unittest.main()
