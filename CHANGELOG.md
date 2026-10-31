@@ -44,6 +44,10 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 - **Token Streaming Micro-Batching with Punctuation Flush (`ai_base.py`) [EXT-17]**:
   - Implemented token streaming micro-batching (`stream_buffer_size`) with immediate punctuation and code-block flush triggers.
   - Verified with micro-batching unit tests in `tests/test_ai_base.py`.
+- **Pre-compiled Code Fence Regex & Live Unclosed Streaming Block Rendering (`tabs/canvas_renderer.py`) [ENH-5]**:
+  - Hoisted code fence regexes to module constants `_FENCE_PATTERN` and `_UNCLOSED_FENCE_PATTERN`.
+  - Formats in-progress unclosed code blocks into structured interactive containers with streaming badge during active generation, eliminating raw text flickering.
+  - Verified with dedicated unclosed code block streaming tests in `tests/test_canvas_renderer.py`.
 
 ---
 
