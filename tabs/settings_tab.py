@@ -380,6 +380,10 @@ class SettingsTabMixin:
         self.persona_combo.setEditable(True)
         self.persona_combo.setPlaceholderText('Type a custom persona or select a preset...')
         saved_personas = CONFIG.get('saved_personas', [])
+        if not isinstance(saved_personas, list):
+            saved_personas = []
+            CONFIG['saved_personas'] = saved_personas
+        saved_personas = [str(p) for p in saved_personas if isinstance(p, (str, int, float)) and str(p).strip()]
         if saved_personas:
             self.persona_combo.addItems(saved_personas)
         current_persona = CONFIG.get('active_persona', 'You are a helpful AI assistant.')
@@ -411,6 +415,8 @@ class SettingsTabMixin:
         ]
 
         saved_personas = CONFIG.get('saved_personas', [])
+        if not isinstance(saved_personas, list):
+            saved_personas = []
         preset_personas = [p for p in default_personas if p not in saved_personas]
         if preset_personas:
             self.persona_combo.addItems(preset_personas)
@@ -1409,17 +1415,18 @@ class SettingsTabMixin:
         """Pick a random persona from the loaded list."""
         import random
         personas = CONFIG.get("saved_personas", [])
-        if personas:
+        if isinstance(personas, list) and personas:
             chosen = random.choice(personas)  # noqa: S311
-            self.persona_combo.setCurrentText(chosen)
-            self.context.log(f"🎲 Random persona selected: {chosen[:50]}...")
+            self.persona_combo.setCurrentText(str(chosen))
+            self.context.log(f"🎲 Random persona selected: {str(chosen)[:50]}...")
 
     def _save_persona_preset(self):
         """Save the current persona text as a new preset."""
         current = self.persona_combo.currentText().strip()
         if not current:
             return
-        personas = list(CONFIG.get("saved_personas", []))
+        raw_personas = CONFIG.get("saved_personas", [])
+        personas = [str(p) for p in raw_personas if isinstance(p, (str, int, float)) and str(p).strip()] if isinstance(raw_personas, list) else []
         if current not in personas:
             personas.append(current)
             CONFIG["saved_personas"] = personas
@@ -1434,7 +1441,8 @@ class SettingsTabMixin:
     def _delete_persona_preset(self):
         """Delete the currently selected persona preset."""
         current = self.persona_combo.currentText().strip()
-        personas = list(CONFIG.get("saved_personas", []))
+        raw_personas = CONFIG.get("saved_personas", [])
+        personas = [str(p) for p in raw_personas if isinstance(p, (str, int, float)) and str(p).strip()] if isinstance(raw_personas, list) else []
         if current in personas:
             personas.remove(current)
             CONFIG["saved_personas"] = personas

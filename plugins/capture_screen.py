@@ -42,11 +42,19 @@ def execute(intent_json):
     except ImportError as e:
         return f"❌ Missing screen capture dependency: {e}\nRun: pip install mss pywin32"
 
+    # Validate monitor parameter [ENH-11]
+    monitor_idx = 1
+    if isinstance(monitor, int):
+        monitor_idx = max(1, monitor)
+    elif isinstance(monitor, str) and monitor.strip().isdigit():
+        monitor_idx = max(1, int(monitor.strip()))
+    else:
+        logger.debug(f"Invalid monitor parameter '{monitor}', defaulting to primary monitor (1)")
+        monitor_idx = 1
+
     try:
-        if isinstance(monitor, str) and monitor.isdigit():
-            monitor = int(monitor)
-        filepath, active_window = capture.capture(monitor_index=int(monitor))
-    except Exception as e:
+        filepath, active_window = capture.capture(monitor_index=monitor_idx)
+    except (OSError, ValueError, RuntimeError, TypeError, AttributeError) as e:
         return f"❌ Screen capture failed: {e}"
 
     result_parts = [
@@ -64,7 +72,7 @@ def execute(intent_json):
             result_parts.append(f"\n🔍 Analyzing{model_info}...")
             analysis = vision.analyze(filepath, context=context)
             result_parts.append(f"\n{analysis}")
-        except Exception as e:
+        except (RuntimeError, OSError, ValueError, TypeError, KeyError) as e:
             result_parts.append(f"\n⚠️ Vision analysis failed: {e}")
 
     # Cleanup old screenshots (best-effort housekeeping — a failure here
@@ -72,7 +80,7 @@ def execute(intent_json):
     # convention rather than swallowing silently).
     try:
         capture.cleanup(max_files=10)
-    except Exception as e:
+    except (OSError, RuntimeError, ValueError) as e:
         logger.debug(f"Screenshot cleanup (max_files=10) failed (non-fatal): {e}")
 
     return "\n".join(result_parts)

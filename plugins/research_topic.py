@@ -1,6 +1,4 @@
 import os
-import json
-import logging
 import requests
 from bs4 import BeautifulSoup
 from ai_base import get_provider
@@ -37,19 +35,12 @@ def execute(intent_json):
         soup = BeautifulSoup(res.text, 'html.parser')
         results = [a.text for a in soup.find_all('a', class_='result__snippet')]
         search_text = "\n".join(results[:5])
-    except Exception as e:
+    except (requests.RequestException, OSError, ValueError, RuntimeError) as e:
         search_text = f"Live search unavailable ({e})."
 
-    # Step 2: Spin up a sub-routine to synthesize the report
-    model_name = ""
-
-    if os.path.exists(SETTINGS_PATH):
-        try:
-            with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
-                model_name = cfg.get("model_name", model_name)
-        except Exception as e:
-            logging.getLogger(__name__).warning(f"Failed to load settings for research_topic: {e}")
+    # Step 2: Spin up a sub-routine to synthesize the report [ENH-18]
+    from config import CONFIG
+    model_name = CONFIG.get("model_name", "")
 
     system_prompt = (
         "You are a KokertechAI Research Synthesizer. Compile a comprehensive, structured briefing on the requested topic. "
@@ -80,5 +71,5 @@ def execute(intent_json):
             return f"❌ Research synthesis failed: {result['error']}"
         report = result["content"].strip()
         return f"✅ Research Briefing on '{topic}':\n\n{report}"
-    except Exception as e:
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError) as e:
         return f"❌ Research synthesis failed: {str(e)}"

@@ -261,3 +261,60 @@ class TestDecoupledContextComposition(unittest.TestCase):
         mock_ctrl.wipe_memory.assert_called_once()
         self.mixin._refresh_chat_history.assert_called_once()
         self.assertTrue(any("Current session chat cleared" in m for m in logged))
+
+
+class TestHTMLExportEscaping(unittest.TestCase):
+    """ANTI-FRAGILITY: Unit test for [ENH-23] HTML export metadata and content escaping."""
+
+    def test_export_as_html_escapes_special_characters(self):
+        import importlib
+        import tempfile
+        import os
+        import tabs.chat_history_tab as ch
+        importlib.reload(ch)
+        mixin = ch.ChatHistoryTabMixin()
+        mixin.chat_history_tree = None
+
+        # Malicious / raw HTML content that must be safely escaped
+        raw_items = [
+            {
+                "type": "message",
+                "role": "user",
+                "timestamp": "2026-11-01 <script>alert(1)</script>",
+                "content": "<div class='injected'>Hello & Welcome \"World\"</div>",
+            },
+            {
+                "type": "episodic",
+                "timestamp": "2026-11-01 12:00:00",
+                "importance": "9 <img src=x onerror=alert(1)>",
+                "content": "Episodic log entry <script>",
+                "tags": ["<b>security</b>", "test & tag"]
+            }
+        ]
+        mock_data = [
+            {
+                "section": "Current Session <tag>",
+                "items": raw_items
+            }
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_file = os.path.join(tmpdir, "exported.html")
+            with patch.object(mixin, "_collect_tree_data", return_value=mock_data), \
+                 patch("PyQt6.QtWidgets.QFileDialog.getSaveFileName", return_value=(out_file, "HTML files (*.html)")), \
+                 patch("PyQt6.QtWidgets.QMessageBox.information"), \
+                 patch("PyQt6.QtWidgets.QMessageBox.warning"):
+                mixin._export_as_html()
+
+            self.assertTrue(os.path.isfile(out_file))
+            with open(out_file, "r", encoding="utf-8") as f:
+                html_text = f.read()
+
+            # Assert all raw HTML tags are escaped and cannot execute
+            self.assertNotIn("<script>alert(1)</script>", html_text)
+            self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html_text)
+            self.assertNotIn("<div class='injected'>", html_text)
+            self.assertIn("&lt;div class=&#x27;injected&#x27;&gt;Hello &amp; Welcome &quot;World&quot;&lt;/div&gt;", html_text)
+            self.assertNotIn("<b>security</b>", html_text)
+            self.assertIn("&lt;b&gt;security&lt;/b&gt;", html_text)
+            self.assertIn("Current Session &lt;tag&gt;", html_text)

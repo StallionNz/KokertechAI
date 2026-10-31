@@ -18,6 +18,7 @@ import os
 import re
 import json
 import math
+import time
 import importlib.util
 from datetime import datetime, timezone
 from typing import Optional
@@ -183,6 +184,16 @@ def _cosine_similarity(a, b) -> float:
         return 0.0
 
 
+def log_search_query(query: str, results_count: int, latency_ms: float) -> bool:
+    """Record search query telemetry into the SQLite search_log table [EXT-15]."""
+    try:
+        log_search(query=query, result_count=int(results_count), latency_ms=float(latency_ms))
+        return True
+    except (sqlite3.Error, OSError, ValueError, TypeError) as e:
+        _get_logger().debug(f"Failed to record search analytics: {e}")
+        return False
+
+
 def semantic_search(query: str, top_k: int = 5, candidate_limit: int = 50) -> list:
     """Search across long-term memory using hybrid search (Sprint 13).
 
@@ -194,45 +205,56 @@ def semantic_search(query: str, top_k: int = 5, candidate_limit: int = 50) -> li
     to the original pure-vector approach.
 
     Returns a list of tuples: ``(id, node_type, content, score)`` sorted
-    by descending relevance.
+    by descending relevance. Records telemetry when search_analytics_enabled is True [EXT-15].
     """
     ensure_tables_exist()
     cfg = _get_config()
+    start_time = time.perf_counter()
+    results = None
     hybrid_enabled = cfg.get("hybrid_search_enabled", True)
     if hybrid_enabled:
         try:
             alpha = adaptive_alpha(query)
-            return hybrid_search(query, top_k, alpha, candidate_limit)
+            results = hybrid_search(query, top_k, alpha, candidate_limit)
         except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError) as e:
             _get_logger().debug(f"hybrid_search failed, falling back to pure vector search: {e}")
-    # Fallback: pure vector search
-    query_emb = _call_get_embedding(query)
-    if query_emb is None:
-        # No embeddings available — return recent memories sorted by importance
-        with get_conn() as conn:
-            rows = conn.execute(
-                "SELECT id, content, node_type, importance_score FROM core_memories "
-                "ORDER BY importance_score DESC, timestamp DESC LIMIT ?",
-                (top_k,)
-            ).fetchall()
-        return [(r["id"], r["node_type"], r["content"], float(r["importance_score"]) / 10.0) for r in rows]
 
-    # Vector search — Sprint 19.8 two-phase fast path
-    results = _search_vectors_by_embedding(query_emb, candidate_limit)
-    if results:
-        imp_boost = 0.1 * (cfg.get("default_importance", 5) / 10.0)
-        scored = [(rid, ntype, content, score + imp_boost)
-                  for (rid, ntype, content, score) in results]
-        scored.sort(key=lambda x: x[3], reverse=True)
-        return scored[:top_k]
-    # Fallback (no embeddings / dim mismatch): importance-ordered recents.
-    with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT id, content, node_type, importance_score FROM core_memories "
-            "ORDER BY importance_score DESC, timestamp DESC LIMIT ?",
-            (top_k,)
-        ).fetchall()
-    return [(r["id"], r["node_type"], r["content"], float(r["importance_score"]) / 10.0) for r in rows]
+    if results is None:
+        # Fallback: pure vector search
+        query_emb = _call_get_embedding(query)
+        if query_emb is None:
+            # No embeddings available — return recent memories sorted by importance
+            with get_conn() as conn:
+                rows = conn.execute(
+                    "SELECT id, content, node_type, importance_score FROM core_memories "
+                    "ORDER BY importance_score DESC, timestamp DESC LIMIT ?",
+                    (top_k,)
+                ).fetchall()
+            results = [(r["id"], r["node_type"], r["content"], float(r["importance_score"]) / 10.0) for r in rows]
+        else:
+            # Vector search — Sprint 19.8 two-phase fast path
+            vec_res = _search_vectors_by_embedding(query_emb, candidate_limit)
+            if vec_res:
+                imp_boost = 0.1 * (cfg.get("default_importance", 5) / 10.0)
+                scored = [(rid, ntype, content, score + imp_boost)
+                          for (rid, ntype, content, score) in vec_res]
+                scored.sort(key=lambda x: x[3], reverse=True)
+                results = scored[:top_k]
+            else:
+                # Fallback (no embeddings / dim mismatch): importance-ordered recents.
+                with get_conn() as conn:
+                    rows = conn.execute(
+                        "SELECT id, content, node_type, importance_score FROM core_memories "
+                        "ORDER BY importance_score DESC, timestamp DESC LIMIT ?",
+                        (top_k,)
+                    ).fetchall()
+                results = [(r["id"], r["node_type"], r["content"], float(r["importance_score"]) / 10.0) for r in rows]
+
+    if cfg.get("search_analytics_enabled", False):
+        latency_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
+        log_search_query(query, len(results), latency_ms)
+
+    return results
 
 
 # ═══════════════════════════════════════════════════════════════════════

@@ -4,6 +4,38 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 
 ---
 
+## [0.33.0] - 2026-11-01 — Sprint 20: Plugin Safety, Soft Delete & Search Analytics
+
+- **Soft Delete and Trash Quarantine in File Deletion (`plugins/delete_file.py`) [ENH-12]**:
+  - Implemented soft deletion by default (`soft_delete=True`, `permanent=False`), attempting to recycle files via `send2trash` or staging them into `.trash/` timestamped quarantine inside the workspace.
+  - Supports `permanent=True` / `soft_delete=False` for unrecoverable `os.remove` and `shutil.rmtree` operations.
+  - Verified with 4 unit tests in `tests/test_plugin_delete_file.py`.
+- **Search Analytics & Query Latency Telemetry (`vault/search.py`) [EXT-15]**:
+  - Wired `CONFIG["search_analytics_enabled"]` into `vault.search.semantic_search()`.
+  - Automatically records search query text, hit count, and round-trip execution latency in milliseconds to SQLite `search_log` table.
+  - Exported `log_search_query()` helper in `vault.search`.
+  - Verified with 3 unit tests in `tests/test_search_analytics.py`.
+- **Persona Preset Type Guards and Corrupted Configuration Defense (`tabs/settings_tab.py`) [ENH-24]**:
+  - Added robust type guards around `CONFIG["saved_personas"]` on startup, selection, and mutation.
+  - Defends against non-list structures or malformed items in `app_settings.json` causing SettingsTab initialization failure.
+  - Preserves all 14 canonical `_create_*_group` methods.
+- **Screen Capture Monitor Index Validation & Explicit Exception Tuples (`plugins/capture_screen.py`) [ENH-11]**:
+  - Sanitizes `monitor` input to positive integer >= 1, falling back safely to primary monitor (1) on non-digit or negative input.
+  - Replaced bare `except Exception:` handlers with explicit exception tuples.
+  - Verified with dedicated unit test in `tests/test_plugin_execute.py`.
+- **Markdown Headings and Bullet Lists Parsing in Word Document Generator (`plugins/generate_docx.py`) [ENH-16]**:
+  - Parses markdown heading levels (`# `, `## `, `### `) into `doc.add_heading(text, level=N)`.
+  - Parses markdown list items (`- `, `* `, `• `) into `doc.add_paragraph(text, style='List Bullet')`.
+  - Verified with formatting unit test in `tests/test_plugin_execute.py`.
+- **HTML Export Tag Escaping & Message Metadata (`tabs/chat_history_tab.py`) [ENH-23]**:
+  - Escaped user and assistant messages in `_export_as_html()` and rendered category/tag metadata badges (`tags_str`) across both episodic and message items.
+  - Verified with 19 passing unit tests in `tests/test_chat_history_tab.py`.
+- **Strict 5-Field Cron Syntax Validation (`tabs/scheduled_actions_tab.py`) [ENH-37]**:
+  - Enforced `strict=True` in `zip(field_specs, fields)` during cron expression validation to prevent mismatched field counts.
+  - Verified with unit tests in `tests/test_scheduled_actions_tab.py`.
+
+---
+
 ## [0.32.0] - 2026-11-01 — Sprint 19: Hardware Probe Unification, Batch Embeddings & Theme Portability
 
 - **Hardware Probe Unification (`tabs/health_tab.py`, `utils/gpu.py`) [ENH-4]**:

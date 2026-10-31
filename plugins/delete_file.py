@@ -1,12 +1,14 @@
 import os
+import shutil
+import time
 
 from config import WORKSPACE_DIR, is_within_workspace
 
 PLUGIN_METADATA = {
     "name": "Delete File",
-    "description": "Deletes a file or directory within the workspace (with path traversal protection)",
-    "version": "1.0.0",
-    "tags": ["filesystem", "workspace", "delete"],
+    "description": "Deletes a file or directory within the workspace with path traversal protection and optional soft delete / trash",
+    "version": "1.2.0",
+    "tags": ["filesystem", "workspace", "delete", "trash", "recycle"],
     "author": "KokertechAI",
     "requires": [],
     "permissions": ['fs_write']
@@ -15,7 +17,9 @@ PLUGIN_METADATA = {
 COMMAND_NAME = "DELETE_FILE"
 SCHEMA = {
     "action": "DELETE_FILE",
-    "path": "<relative or absolute path to delete>"
+    "path": "<relative or absolute path to delete>",
+    "soft_delete": "<optional boolean, default true: moves to trash instead of permanent deletion>",
+    "permanent": "<optional boolean, default false: forces irreversible deletion>"
 }
 
 def execute(intent_json):
@@ -36,14 +40,42 @@ def execute(intent_json):
         
     if not os.path.exists(full_path):
         return f"❌ File not found: {full_path}"
+
+    soft = intent_json.get("soft_delete", True)
+    if isinstance(soft, str):
+        soft = soft.strip().lower() in ("true", "1", "yes")
+    permanent = intent_json.get("permanent", False)
+    if isinstance(permanent, str):
+        permanent = permanent.strip().lower() in ("true", "1", "yes")
         
+    use_soft_delete = bool(soft) and not bool(permanent)
+
     try:
-        if os.path.isdir(full_path):
-            import shutil
-            shutil.rmtree(full_path)
-            return f"✅ Successfully deleted directory and contents: {full_path}"
+        if use_soft_delete:
+            # 1. Try send2trash if available
+            try:
+                import send2trash
+                send2trash.send2trash(full_path)
+                return f"✅ Successfully recycled to OS trash: {full_path}"
+            except (ImportError, OSError) as e:
+                import logging
+                logging.getLogger("DeleteFilePlugin").debug(f"send2trash unavailable, falling back to quarantine: {e}")
+
+            # 2. Workspace .trash fallback quarantine
+            trash_dir = os.path.join(WORKSPACE_DIR, ".trash")
+            os.makedirs(trash_dir, exist_ok=True)
+            ts = int(time.time())
+            base_name = os.path.basename(full_path.rstrip("\\/"))
+            dest_name = f"{ts}_{base_name}"
+            dest_path = os.path.join(trash_dir, dest_name)
+            shutil.move(full_path, dest_path)
+            return f"✅ Successfully moved to workspace trash quarantine: .trash/{dest_name}"
         else:
-            os.remove(full_path)
-            return f"✅ Successfully deleted file: {full_path}"
+            if os.path.isdir(full_path):
+                shutil.rmtree(full_path)
+                return f"✅ Permanently deleted directory and contents: {full_path}"
+            else:
+                os.remove(full_path)
+                return f"✅ Permanently deleted file: {full_path}"
     except (OSError, ValueError, RuntimeError, TypeError) as e:
-        return f"❌ Delete error: {str(e)}"
+        return f"❌ Delete error: {str(e)}"

@@ -45,6 +45,67 @@ CREATE TABLE IF NOT EXISTS scheduled_tasks (
 """
 
 
+def validate_cron_expression(expr: str) -> tuple[bool, str]:
+    """Validate a standard 5-field cron expression [ENH-37].
+
+    Fields: minute (0-59), hour (0-23), day-of-month (1-31), month (1-12), day-of-week (0-7).
+    Returns (True, "") on valid syntax, or (False, "<reason>") on invalid syntax.
+    """
+    if not isinstance(expr, str) or not expr.strip():
+        return False, "Cron expression cannot be empty."
+
+    fields = expr.strip().split()
+    if len(fields) != 5:
+        return False, f"Expected exactly 5 fields (minute hour dom month dow), got {len(fields)}."
+
+    field_specs = [
+        ("minute", 0, 59),
+        ("hour", 0, 23),
+        ("day-of-month", 1, 31),
+        ("month", 1, 12),
+        ("day-of-week", 0, 7),
+    ]
+
+    for (name, min_v, max_v), field in zip(field_specs, fields, strict=True):
+        for part in field.split(","):
+            part = part.strip()
+            if not part:
+                return False, f"Empty entry in {name} field."
+
+            # Check for step notation: base/step
+            if "/" in part:
+                subparts = part.split("/")
+                if len(subparts) != 2:
+                    return False, f"Invalid step syntax '{part}' in {name}."
+                base, step = subparts
+                if not step.isdigit() or int(step) <= 0:
+                    return False, f"Invalid step value '{step}' in {name}."
+            else:
+                base = part
+
+            # Check base
+            if base in ("*", "?"):
+                continue
+
+            if "-" in base:
+                range_parts = base.split("-")
+                if len(range_parts) != 2:
+                    return False, f"Invalid range syntax '{base}' in {name}."
+                start, end = range_parts
+                if not (start.isdigit() and end.isdigit()):
+                    return False, f"Non-numeric range '{base}' in {name}."
+                if int(start) < min_v or int(end) > max_v or int(start) > int(end):
+                    return False, f"Range '{base}' outside valid range {min_v}..{max_v} for {name}."
+            else:
+                if not base.isdigit():
+                    return False, f"Non-numeric value '{base}' in {name}."
+                val = int(base)
+                if val < min_v or val > max_v:
+                    return False, f"Value '{val}' outside valid range {min_v}..{max_v} for {name}."
+
+    return True, ""
+
+
 class ScheduledActionsTabMixin:
     """Mixin that adds a Scheduled Actions tab for cron-like timed tasks."""
 

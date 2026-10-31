@@ -43,12 +43,35 @@ def execute(intent_json):
         doc = docx.Document()
         doc.add_heading(title, 0)
         
-        # Basic parsing to handle paragraphs
-        for paragraph in content.split('\n\n'):
-            if paragraph.strip():
-                doc.add_paragraph(paragraph.strip())
+        # Structured Markdown parsing for headings, lists, and paragraphs [ENH-16]
+        for block in content.split('\n\n'):
+            block = block.strip()
+            if not block:
+                continue
+
+            lines = block.split('\n')
+            first_line = lines[0].strip()
+            if first_line.startswith('### '):
+                doc.add_heading(first_line[4:].strip(), level=3)
+                continue
+            elif first_line.startswith('## '):
+                doc.add_heading(first_line[3:].strip(), level=2)
+                continue
+            elif first_line.startswith('# '):
+                doc.add_heading(first_line[2:].strip(), level=1)
+                continue
+
+            if any(line.strip().startswith(('-', '*', '• ')) for line in lines):
+                for line in lines:
+                    line_s = line.strip()
+                    if line_s.startswith(('-', '*', '• ')):
+                        doc.add_paragraph(line_s.lstrip('-*• ').strip(), style='List Bullet')
+                    elif line_s:
+                        doc.add_paragraph(line_s)
+            else:
+                doc.add_paragraph(block)
         
         doc.save(full_path)
         return f"✅ Successfully generated Word document: {full_path}"
-    except Exception as e:
+    except (OSError, ValueError, RuntimeError, TypeError, AttributeError) as e:
         return f"❌ DOCX generation failed: {str(e)}"

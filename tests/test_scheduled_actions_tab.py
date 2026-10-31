@@ -218,5 +218,49 @@ class TestScheduledActionsTabMixin(unittest.TestCase):
         mock_mb.warning.assert_called_once()
         mock_run.assert_not_called()
 
+
+class TestValidateCronExpression(unittest.TestCase):
+    """ANTI-FRAGILITY: Unit tests for [ENH-37] validate_cron_expression."""
+
+    def test_valid_standard_expressions(self):
+        from tabs.scheduled_actions_tab import validate_cron_expression
+        valid_cases = [
+            "* * * * *",
+            "*/5 * * * *",
+            "0 12 * * *",
+            "30 4 1,15 * 5",
+            "0 0 1-5 * *",
+            "10-20/2 0-12/3 * * 1-5",
+        ]
+        for expr in valid_cases:
+            valid, msg = validate_cron_expression(expr)
+            self.assertTrue(valid, f"Expected '{expr}' to be valid, got: {msg}")
+            self.assertEqual(msg, "")
+
+    def test_invalid_field_count(self):
+        from tabs.scheduled_actions_tab import validate_cron_expression
+        for expr in ["* * * *", "* * * * * *", "", "   "]:
+            valid, msg = validate_cron_expression(expr)
+            self.assertFalse(valid)
+            self.assertTrue(len(msg) > 0)
+
+    def test_invalid_ranges_and_values(self):
+        from tabs.scheduled_actions_tab import validate_cron_expression
+        invalid_cases = [
+            "60 * * * *",      # minute > 59
+            "* 24 * * *",      # hour > 23
+            "* * 32 * *",      # dom > 31
+            "* * 0 * *",       # dom < 1
+            "* * * 13 *",      # month > 12
+            "* * * * 8",       # dow > 7
+            "10-5 * * * *",    # inverted range
+            "*/0 * * * *",     # step 0
+            "abc * * * *",     # non-numeric
+        ]
+        for expr in invalid_cases:
+            valid, msg = validate_cron_expression(expr)
+            self.assertFalse(valid, f"Expected '{expr}' to be invalid")
+
+
 if __name__ == "__main__":
     unittest.main()

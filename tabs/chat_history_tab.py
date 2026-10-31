@@ -547,6 +547,7 @@ class ChatHistoryTabMixin:
                     html_parts.append(
                         f'<div class="message {css_class}">'
                         f'<div class="meta">{emoji} {role_label} — {ts}</div>'
+                        f'{tags_str}'
                         f'<div class="content">{content}</div>'
                         f"</div>"
                     )

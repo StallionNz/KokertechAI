@@ -667,6 +667,23 @@ class TestResearchTopicPlugin(unittest.TestCase):
         result = execute({'topic': 'AI safety', 'depth': 'brief'})
         self.assertIn('Research results', result)
 
+    @patch('plugins.research_topic.get_provider')
+    @patch('plugins.research_topic.requests.get')
+    def test_research_uses_in_memory_config_model(self, mock_get, mock_get_provider):
+        """ANTI-FRAGILITY: [ENH-18] Verify research_topic uses in-memory CONFIG.get('model_name')."""
+        mock_get.return_value = MagicMock(status_code=200, text='<html></html>')
+        mock_provider = MagicMock()
+        mock_provider.chat_completion.return_value = {"content": "Synthesized report", "error": None}
+        mock_get_provider.return_value = mock_provider
+        from config import CONFIG
+        from plugins.research_topic import execute
+        with patch.dict(CONFIG, {'model_name': 'qwen2.5:14b-instruct'}):
+            result = execute({'topic': 'Quantum Computing'})
+            self.assertIn('Synthesized report', result)
+            mock_get_provider.assert_called_once_with(name="local_llm", default_model='qwen2.5:14b-instruct')
+            _, kwargs = mock_provider.chat_completion.call_args
+            self.assertEqual(kwargs.get('model'), 'qwen2.5:14b-instruct')
+
 
 class TestToolUsePlugin(unittest.TestCase):
     def test_module_exports(self):
@@ -767,6 +784,17 @@ class TestCaptureScreenPlugin(unittest.TestCase):
         from plugins.capture_screen import execute
         result = execute({})
         self.assertIn('captured', result.lower())
+
+    @patch('copilot_features.ScreenCapture')
+    def test_monitor_validation_non_digit_defaults_to_one(self, mock_capture_cls):
+        """ANTI-FRAGILITY: [ENH-11] Non-digit monitor input defaults safely to primary monitor (1)."""
+        mock_capture = MagicMock()
+        mock_capture.capture.return_value = ('screen.png', 'Desktop')
+        mock_capture_cls.return_value = mock_capture
+        from plugins.capture_screen import execute
+        result = execute({'monitor': 'invalid_string'})
+        self.assertIn('captured', result.lower())
+        mock_capture.capture.assert_called_once_with(monitor_index=1)
 
 
 class TestExtractAudioPlugin(unittest.TestCase):
@@ -871,6 +899,29 @@ class TestGenerateDocxPlugin(unittest.TestCase):
             plugins.generate_docx.WORKSPACE_DIR = tmp
             result = plugins.generate_docx.execute({})
             self.assertIn('Successfully generated', result)
+
+    def test_markdown_headings_and_lists(self):
+        """ANTI-FRAGILITY: [ENH-16] Verify generate_docx parses markdown headings and bullets."""
+        fake_docx = MagicMock()
+        mock_doc = MagicMock()
+        fake_docx.Document.return_value = mock_doc
+        with patch.dict('sys.modules', {'docx': fake_docx}):
+            import plugins.generate_docx
+            tmp = _make_temp_workspace()
+            self.addCleanup(lambda: __import__('shutil').rmtree(tmp, ignore_errors=True))
+            plugins.generate_docx.WORKSPACE_DIR = tmp
+            content = "# Main Header\n\n## Sub Header\n\n### Minor Section\n\n- Bullet item 1\n- Bullet item 2\n\nRegular text."
+            result = plugins.generate_docx.execute({
+                'filename': 'formatted.docx', 'title': 'Doc Title', 'content': content
+            })
+            self.assertIn('Successfully generated', result)
+            mock_doc.add_heading.assert_any_call('Doc Title', 0)
+            mock_doc.add_heading.assert_any_call('Main Header', level=1)
+            mock_doc.add_heading.assert_any_call('Sub Header', level=2)
+            mock_doc.add_heading.assert_any_call('Minor Section', level=3)
+            mock_doc.add_paragraph.assert_any_call('Bullet item 1', style='List Bullet')
+            mock_doc.add_paragraph.assert_any_call('Bullet item 2', style='List Bullet')
+            mock_doc.add_paragraph.assert_any_call('Regular text.')
 
 
 class TestReadExcelPlugin(unittest.TestCase):
