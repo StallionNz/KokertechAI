@@ -33,6 +33,10 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 - **Strict 5-Field Cron Syntax Validation (`tabs/scheduled_actions_tab.py`) [ENH-37]**:
   - Enforced `strict=True` in `zip(field_specs, fields)` during cron expression validation to prevent mismatched field counts.
   - Verified with unit tests in `tests/test_scheduled_actions_tab.py`.
+- **In-Memory Configuration & Exception Hardening in Research Topic Plugin (`plugins/research_topic.py`) [ENH-18]**:
+  - Replaced unbuffered disk reads from `app_settings.json` with canonical `CONFIG.get("model_name")` in-memory lookup.
+  - Replaced bare `except Exception:` handlers with explicit exception tuples `(requests.RequestException, OSError, ValueError, RuntimeError)` and `(RuntimeError, OSError, ValueError, KeyError, TypeError)`.
+  - Verified with unit test in `tests/test_plugin_execute.py`.
 
 ---
 
