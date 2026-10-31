@@ -120,6 +120,23 @@ class TestFastAPIChatEndpoints(unittest.TestCase):
         self.assertIn("Chunk 1", resp.text)
         self.assertIn("[DONE]", resp.text)
 
+    def test_chat_stream_with_token_dict_format(self):
+        """POST /api/v2/chat/stream correctly streams chunks formatted with 'token' key (LocalLLMProvider format)."""
+        mock_provider = MagicMock()
+        mock_provider.chat_completion_stream.return_value = [
+            {"token": "Hello "},
+            {"token": "there!"},
+        ]
+
+        with patch("kokerpro_fastapi.get_provider", return_value=mock_provider):
+            resp = self.client.post("/api/v2/chat/stream", json={"text": "Stream test"})
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("text/event-stream", resp.headers.get("content-type", ""))
+        self.assertIn("Hello ", resp.text)
+        self.assertIn("there!", resp.text)
+        self.assertIn("[DONE]", resp.text)
+
     def test_chat_stream_get_endpoint(self):
         """GET /api/v2/chat/stream?text=... supports SSE EventSource clients."""
         mock_provider = MagicMock()

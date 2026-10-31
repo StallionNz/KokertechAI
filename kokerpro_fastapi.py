@@ -389,6 +389,10 @@ def create_app() -> FastAPI:
             parts = reply_content.split("</thinking>", 1)
             thinking = parts[0].replace("<thinking>", "").strip()
             final_reply = parts[1].replace("<final_output>", "").replace("</final_output>", "").strip()
+        elif "<think>" in reply_content and "</think>" in reply_content:
+            parts = reply_content.split("</think>", 1)
+            thinking = parts[0].replace("<think>", "").strip()
+            final_reply = parts[1].replace("<final_output>", "").replace("</final_output>", "").strip()
 
         # Execute bridge actions if model requested tool execution
         actions_executed: List[Dict[str, Any]] = []
@@ -465,16 +469,20 @@ def create_app() -> FastAPI:
                         item = await queue.get()
                         if item is None:
                             break
-                        if "error" in item:
-                            yield f"data: {json.dumps({'error': item['error']})}\n\n"
+                        if item.get("error"):
+                            yield f"data: {json.dumps({'error': str(item['error'])})}\n\n"
                             break
-                        token = item.get("content", "")
+                        token = item.get("token") or item.get("content", "")
                         if token:
                             yield f"data: {json.dumps({'token': token})}\n\n"
                 else:
                     resp = await asyncio.to_thread(provider.chat_completion, messages=messages)
-                    token = resp.get("content", "")
-                    yield f"data: {json.dumps({'token': token})}\n\n"
+                    if isinstance(resp, dict) and resp.get("error"):
+                        yield f"data: {json.dumps({'error': str(resp['error'])})}\n\n"
+                    else:
+                        token = resp.get("token") or resp.get("content", "") if isinstance(resp, dict) else str(resp)
+                        if token:
+                            yield f"data: {json.dumps({'token': token})}\n\n"
                 yield "data: [DONE]\n\n"
             except (OSError, ValueError, RuntimeError, TypeError, KeyError) as e:
                 logger.warning(f"Streaming token generation error: {e}")
@@ -1277,6 +1285,7 @@ def _render_dashboard_html() -> str:
                 tab: 'chat',
                 promptText: '',
                 streaming: false,
+                chatHistory: [],
                 async sendChat() {{
                     const text = this.promptText.trim();
                     if (!text || this.streaming) return;
@@ -1326,10 +1335,13 @@ def _render_dashboard_html() -> str:
                     let finalReply = '';
 
                     try {{
+                        const prevHistory = this.chatHistory.slice();
+                        this.chatHistory.push({{ role: 'user', content: text }});
+
                         const resp = await fetch('/api/v2/chat/stream', {{
                             method: 'POST',
                             headers: {{ 'Content-Type': 'application/json' }},
-                            body: JSON.stringify({{ text: text }})
+                            body: JSON.stringify({{ text: text, history: prevHistory }})
                         }});
                         if (!resp.ok) throw new Error('HTTP ' + resp.status);
                         const reader = resp.body.getReader();
@@ -1352,13 +1364,20 @@ def _render_dashboard_html() -> str:
                                         const parsed = JSON.parse(clean.slice(6));
                                         if (parsed.token) {{
                                             const tok = parsed.token;
-                                            if (tok.includes('<think>')) {{
+                                            if (tok.includes('<think>') || tok.includes('<thinking>')) {{
                                                 inThink = true;
                                                 thinkCard.classList.remove('hidden');
-                                            }} else if (tok.includes('</think>')) {{
+                                                const rem = tok.replace(/<think(ing)?>/g, '');
+                                                if (rem) thinkBody.textContent += rem;
+                                            }} else if (tok.includes('</think>') || tok.includes('</thinking>')) {{
                                                 inThink = false;
                                                 thinkCard.removeAttribute('open');
                                                 if (thinkBadge) thinkBadge.textContent = 'completed';
+                                                const rem = tok.replace(/<\\/think(ing)?>/g, '');
+                                                if (rem) {{
+                                                    bodyEl.textContent += rem;
+                                                    finalReply += rem;
+                                                }}
                                             }} else if (inThink) {{
                                                 thinkBody.textContent += tok;
                                             }} else {{
@@ -1372,6 +1391,9 @@ def _render_dashboard_html() -> str:
                                     }} catch (e) {{}}
                                 }}
                             }}
+                        }}
+                        if (finalReply || bodyEl.textContent) {{
+                            this.chatHistory.push({{ role: 'assistant', content: finalReply || bodyEl.textContent }});
                         }}
                     }} catch (err) {{
                         bodyEl.textContent += ' [Stream connection error: ' + err.message + ']';

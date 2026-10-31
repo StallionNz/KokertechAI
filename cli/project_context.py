@@ -30,9 +30,19 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import FrozenSet, Mapping, Optional
+
+try:
+    import tomllib
+except ImportError:
+    try:
+        import tomli as tomllib
+    except ImportError:
+        # optional dependency fallback when toml parser is absent
+        tomllib = None
 
 
 # Language marker files at workspace root (file basename -> language slug).
@@ -74,6 +84,18 @@ _CONVENTION_MARKERS: Mapping = MappingProxyType({
     ".github": "github-actions",   # special-cased as dir below
     "tox.ini": "tox",
     "poetry.lock": "poetry",
+})
+
+# Python framework mappings: package name -> framework slug
+_PYTHON_FRAMEWORK_MAPPINGS: Mapping = MappingProxyType({
+    "fastapi": "fastapi",
+    "flask": "flask",
+    "django": "django",
+    "pyqt6": "pyqt6",
+    "pyside6": "pyside6",
+    "streamlit": "streamlit",
+    "torch": "pytorch",
+    "pytorch": "pytorch",
 })
 
 
@@ -122,6 +144,113 @@ class ProjectContext:
             raise ValueError(
                 f"root_path must be an existing directory, got {self.root_path!r}"
             )
+
+
+def _detect_python_frameworks(root_path: str) -> set[str]:
+    """Detect Python frameworks from requirements.txt, pyproject.toml, Pipfile, and setup.py."""
+    found: set[str] = set()
+
+    # 1. requirements.txt
+    req_path = os.path.join(root_path, "requirements.txt")
+    if os.path.isfile(req_path):
+        try:
+            with open(req_path, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.split("#", 1)[0].split(";", 1)[0].strip()
+                    if not line:
+                        continue
+                    pkg = re.split(r"[<>=!~;\[\s]", line)[0].strip().lower().replace("-", "_")
+                    if pkg in _PYTHON_FRAMEWORK_MAPPINGS:
+                        found.add(_PYTHON_FRAMEWORK_MAPPINGS[pkg])
+        except (OSError, UnicodeDecodeError):
+            # graceful fallback for unreadable dependency file
+            pass
+
+    # 2. pyproject.toml
+    pyproj_path = os.path.join(root_path, "pyproject.toml")
+    if os.path.isfile(pyproj_path):
+        try:
+            with open(pyproj_path, "r", encoding="utf-8") as fh:
+                content = fh.read()
+            data = None
+            if tomllib is not None:
+                try:
+                    data = tomllib.loads(content)
+                except (OSError, ValueError, TypeError, KeyError):
+                    # graceful fallback for invalid toml syntax
+                    data = None
+
+            if isinstance(data, dict):
+                # project.dependencies
+                proj = data.get("project", {})
+                if isinstance(proj, dict):
+                    deps = proj.get("dependencies", [])
+                    if isinstance(deps, list):
+                        for item in deps:
+                            if isinstance(item, str):
+                                pkg = re.split(r"[<>=!~;\[\s]", item)[0].strip().lower().replace("-", "_")
+                                if pkg in _PYTHON_FRAMEWORK_MAPPINGS:
+                                    found.add(_PYTHON_FRAMEWORK_MAPPINGS[pkg])
+                    opt = proj.get("optional-dependencies", {})
+                    if isinstance(opt, dict):
+                        for group in opt.values():
+                            if isinstance(group, list):
+                                for item in group:
+                                    if isinstance(item, str):
+                                        pkg = re.split(r"[<>=!~;\[\s]", item)[0].strip().lower().replace("-", "_")
+                                        if pkg in _PYTHON_FRAMEWORK_MAPPINGS:
+                                            found.add(_PYTHON_FRAMEWORK_MAPPINGS[pkg])
+                # tool.poetry
+                tool = data.get("tool", {})
+                if isinstance(tool, dict):
+                    poetry = tool.get("poetry", {})
+                    if isinstance(poetry, dict):
+                        for sec in ("dependencies", "dev-dependencies"):
+                            val = poetry.get(sec, {})
+                            if isinstance(val, dict):
+                                for k in val:
+                                    pkg = k.strip().lower().replace("-", "_")
+                                    if pkg in _PYTHON_FRAMEWORK_MAPPINGS:
+                                        found.add(_PYTHON_FRAMEWORK_MAPPINGS[pkg])
+            else:
+                # Regex fallback if tomllib unavailable or malformed
+                for token in re.findall(r"[a-zA-Z0-9_\-]+", content):
+                    pkg = token.strip().lower().replace("-", "_")
+                    if pkg in _PYTHON_FRAMEWORK_MAPPINGS:
+                        found.add(_PYTHON_FRAMEWORK_MAPPINGS[pkg])
+        except (OSError, UnicodeDecodeError):
+            # graceful fallback for unreadable dependency file
+            pass
+
+    # 3. Pipfile
+    pipfile_path = os.path.join(root_path, "Pipfile")
+    if os.path.isfile(pipfile_path):
+        try:
+            with open(pipfile_path, "r", encoding="utf-8") as fh:
+                content = fh.read()
+            for token in re.findall(r"[a-zA-Z0-9_\-]+", content):
+                pkg = token.strip().lower().replace("-", "_")
+                if pkg in _PYTHON_FRAMEWORK_MAPPINGS:
+                    found.add(_PYTHON_FRAMEWORK_MAPPINGS[pkg])
+        except (OSError, UnicodeDecodeError):
+            # graceful fallback for unreadable dependency file
+            pass
+
+    # 4. setup.py
+    setup_path = os.path.join(root_path, "setup.py")
+    if os.path.isfile(setup_path):
+        try:
+            with open(setup_path, "r", encoding="utf-8") as fh:
+                content = fh.read()
+            for token in re.findall(r"""['"]([a-zA-Z0-9_\-]+)(?:\[[^\]]*\])?(?:\s*[<>=!~;].*)?['"]""", content):
+                pkg = token.strip().lower().replace("-", "_")
+                if pkg in _PYTHON_FRAMEWORK_MAPPINGS:
+                    found.add(_PYTHON_FRAMEWORK_MAPPINGS[pkg])
+        except (OSError, UnicodeDecodeError):
+            # graceful fallback for unreadable dependency file
+            pass
+
+    return found
 
 
 def detect(root_path: str) -> ProjectContext:
@@ -223,6 +352,9 @@ def detect(root_path: str) -> ProjectContext:
             # Malformed package.json -- skip framework detection gracefully.
             # Language detection still wins from the marker pass above.
             pass
+
+    # ── Python framework detection ──
+    frameworks.update(_detect_python_frameworks(root_path))
 
     return ProjectContext(
         root_path=root_path,

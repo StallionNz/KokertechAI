@@ -1,5 +1,6 @@
 """tests/test_cli_session.py — Tests for CLI session persistence and ordering."""
 
+import json
 import os
 import shutil
 import tempfile
@@ -42,7 +43,6 @@ class TestCLISessionOrdering(unittest.TestCase):
         p_c = session._path_for("Session_C")
         p_d = session._path_for("Session_D")
 
-        import json
         with open(p_a, "r+", encoding="utf-8") as f:
             d = json.load(f)
             d["updated"] = "2026-10-15 10:00:00"
@@ -93,6 +93,35 @@ class TestCLISessionOrdering(unittest.TestCase):
         # get_last_n_sessions(2) should return top 2
         top2 = session.get_last_n_sessions(2)
         self.assertEqual([s["name"] for s in top2], ["Session_D", "Session_B"])
+
+    def test_get_last_session_picks_newest_regardless_of_favorite(self):
+        """ANTI-FRAGILITY: get_last_session returns newest session by updated date, ignoring favorite flag."""
+        p_fav = session.save_session("Favorite_Old", [{"role": "user", "content": "hi"}])
+        with open(p_fav, "r+", encoding="utf-8") as f:
+            d = json.load(f)
+            d["updated"] = "2026-10-01 10:00:00"
+            d["favorite"] = True
+            f.seek(0)
+            json.dump(d, f)
+            f.truncate()
+
+        p_new = session.save_session("Recent_Non_Favorite", [{"role": "user", "content": "hello"}])
+        with open(p_new, "r+", encoding="utf-8") as f:
+            d = json.load(f)
+            d["updated"] = "2026-10-30 18:00:00"
+            d["favorite"] = False
+            f.seek(0)
+            json.dump(d, f)
+            f.truncate()
+
+        # list_sessions puts favorite first
+        listed = session.list_sessions()
+        self.assertEqual(listed[0]["name"], "Favorite_Old")
+
+        # But get_last_session must pick Recent_Non_Favorite
+        last = session.get_last_session()
+        self.assertIsNotNone(last)
+        self.assertEqual(last["name"], "Recent_Non_Favorite")
 
 
 if __name__ == "__main__":

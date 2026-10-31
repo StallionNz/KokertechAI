@@ -278,3 +278,83 @@ class TestProjectContextValidation:
     def test_absolute_existing_directory_passes(self, tmp_path):
         ctx = ProjectContext(root_path=str(tmp_path))
         ctx.validate()  # must NOT raise
+
+
+# ══════════════════════════════════════════════════════════════════════
+# Python framework detection (EXT-3 Sprint 16)
+# ══════════════════════════════════════════════════════════════════════
+
+
+class TestDetectPythonFrameworks:
+    """ANTI-FRAGILITY: Tests for Python framework detection across requirements.txt,
+    pyproject.toml, Pipfile, and setup.py.
+    """
+
+    def test_requirements_txt_detects_fastapi_and_torch(self, tmp_path):
+        (tmp_path / "requirements.txt").write_text(
+            "fastapi>=0.100.0\ntorch==2.1.0\nuvicorn\n# comment\n"
+        )
+        ctx = detect(str(tmp_path))
+        assert ctx.language == "python"
+        assert "fastapi" in ctx.frameworks
+        assert "pytorch" in ctx.frameworks
+
+    def test_pyproject_toml_detects_flask_and_django(self, tmp_path):
+        toml_content = """
+[project]
+name = "my-app"
+dependencies = [
+    "Flask>=2.0.0",
+    "django==4.2.0",
+]
+"""
+        (tmp_path / "pyproject.toml").write_text(toml_content)
+        ctx = detect(str(tmp_path))
+        assert ctx.language == "python"
+        assert "flask" in ctx.frameworks
+        assert "django" in ctx.frameworks
+
+    def test_pyproject_toml_poetry_detects_pyqt_and_pyside(self, tmp_path):
+        toml_content = """
+[tool.poetry.dependencies]
+python = "^3.10"
+PyQt6 = "^6.5.0"
+PySide6 = "^6.5.0"
+streamlit = "^1.28.0"
+"""
+        (tmp_path / "pyproject.toml").write_text(toml_content)
+        ctx = detect(str(tmp_path))
+        assert ctx.language == "python"
+        assert "pyqt6" in ctx.frameworks
+        assert "pyside6" in ctx.frameworks
+        assert "streamlit" in ctx.frameworks
+
+    def test_pipfile_detects_streamlit(self, tmp_path):
+        pipfile_content = """
+[packages]
+streamlit = "*"
+fastapi = ">=0.95"
+"""
+        (tmp_path / "Pipfile").write_text(pipfile_content)
+        ctx = detect(str(tmp_path))
+        assert ctx.language == "python"
+        assert "streamlit" in ctx.frameworks
+        assert "fastapi" in ctx.frameworks
+
+    def test_setup_py_detects_django_and_pytorch(self, tmp_path):
+        setup_content = """
+from setuptools import setup
+setup(
+    name="pkg",
+    install_requires=[
+        "django>=4.0",
+        "pytorch>=2.0",
+    ],
+)
+"""
+        (tmp_path / "setup.py").write_text(setup_content)
+        ctx = detect(str(tmp_path))
+        assert ctx.language == "python"
+        assert "django" in ctx.frameworks
+        assert "pytorch" in ctx.frameworks
+

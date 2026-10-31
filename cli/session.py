@@ -247,7 +247,9 @@ def get_last_session() -> Optional[dict]:
     sessions = list_sessions()
     if not sessions:
         return None
-    return load_session(sessions[0]["name"])
+    # Sort strictly by updated timestamp descending so the most recently active session is returned
+    most_recent = max(sessions, key=lambda s: s.get("updated", ""))
+    return load_session(most_recent["name"])
 
 
 def get_last_n_sessions(n: int = 3) -> list:
