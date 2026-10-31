@@ -296,12 +296,14 @@ class KokertechDashboard(
     def _deferred_init_dashboard(self):
         """Deferred initialisation that runs after the event loop starts.
         Called once via QTimer.singleShot(0) at the end of __init__().
-        Performs hotkey registration and API startup which can block or hang
+        Performs hotkey registration, API startup, and discovery probe which can block or hang
         before the Qt event loop is running.
         """
         self.apply_hotkey()
         if CONFIG.get("auto_start_api", False):
             self.startup_api_check()
+        if CONFIG.get("discovery_probe_on_startup", False):
+            self.setup_discovery_probe(self)
 
     def _run_onboarding_or_show(self):
         try:

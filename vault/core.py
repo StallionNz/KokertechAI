@@ -141,6 +141,69 @@ def _get_embedding(text: str) -> Optional[list]:
 get_embedding = _get_embedding
 
 
+def get_embeddings_batch(texts: list[str], batch_size: Optional[int] = None) -> list[Optional[list]]:
+    """Batch compute embeddings for multiple texts using configurable batch_embedding_size [EXT-5].
+
+    Checks the in-memory LRU cache first for each text, and encodes missing texts
+    in batches of batch_size (defaults to CONFIG['batch_embedding_size'], clamped 1..512).
+    """
+    if not texts:
+        return []
+    if np is None:
+        return [None] * len(texts)
+
+    if batch_size is None:
+        batch_size = max(1, min(512, int(CONFIG.get("batch_embedding_size", 32))))
+    else:
+        batch_size = max(1, min(512, int(batch_size)))
+
+    results: list[Optional[list]] = [None] * len(texts)
+    missing_indices: list[int] = []
+    missing_texts: list[str] = []
+
+    with _embedding_lock:
+        for idx, text in enumerate(texts):
+            key = text[:2000]
+            if key in _embedding_cache:
+                if hasattr(_embedding_cache, "move_to_end"):
+                    _embedding_cache.move_to_end(key)
+                results[idx] = _embedding_cache[key]
+            else:
+                missing_indices.append(idx)
+                missing_texts.append(key)
+
+    if not missing_texts:
+        return results
+
+    model = _get_model()
+    if model is None:
+        return results
+
+    try:
+        max_cache = CONFIG.get("embedding_cache_max", _EMBEDDING_CACHE_MAX)
+        for offset in range(0, len(missing_texts), batch_size):
+            batch_slice = missing_texts[offset:offset + batch_size]
+            encoded = model.encode(batch_slice)
+            with _embedding_lock:
+                for i, emb in enumerate(encoded):
+                    orig_idx = missing_indices[offset + i]
+                    emb_list = emb.tolist() if isinstance(emb, np.ndarray) else list(emb)
+                    results[orig_idx] = emb_list
+                    key = batch_slice[i]
+                    if len(_embedding_cache) >= max_cache:
+                        if hasattr(_embedding_cache, "popitem"):
+                            _embedding_cache.popitem(last=False)
+                        else:
+                            _embedding_cache.pop(next(iter(_embedding_cache)))
+                    _embedding_cache[key] = emb_list
+                    if hasattr(_embedding_cache, "move_to_end"):
+                        _embedding_cache.move_to_end(key)
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError) as e:
+        logger.warning(f"Batch embedding failed: {e}")
+
+    return results
+
+
 def _encode_embedding(emb) -> bytes:
     """Encode an embedding list/array as float16 bytes for compact storage.
 
@@ -355,15 +418,17 @@ def store_memory(
     importance: int = 5,
     triples: list = None,
     extract_triples: bool = False,
+    embedding: list = None,
 ) -> int:
     """Store a new memory in core_memories.
 
     Returns the new row ID. Also spawns an async tag-extraction thread
     and updates the FTS index. Errors raise on DB failure.
-    Optionally attaches structured RDF triples.
+    Optionally attaches structured RDF triples and accepts precomputed embeddings.
     """
     ensure_tables_exist()
-    embedding = _get_embedding(content)
+    if embedding is None:
+        embedding = _get_embedding(content)
     _check_embedding_dims(embedding, "store_memory")
     embedding_blob = (
         _encode_embedding(embedding) if embedding is not None else None
@@ -617,6 +682,15 @@ def delete_entry(entry_id: int, source: str = "core") -> bool:
     ensure_tables_exist()
     with get_conn() as conn:
         if source == "core":
+            if CONFIG.get("graphrag_cascade_cleanup", False):
+                conn.execute(
+                    "DELETE FROM memory_links WHERE source_id = ? OR target_id = ?",
+                    (entry_id, entry_id),
+                )
+                conn.execute(
+                    "DELETE FROM kg_relationships WHERE source_memory_id = ?",
+                    (entry_id,),
+                )
             conn.execute(
                 "DELETE FROM core_memories WHERE id = ?", (entry_id,)
             )
@@ -654,6 +728,11 @@ def delete_memory_node(node_id: int) -> bool:
             "DELETE FROM memory_links WHERE source_id = ? OR target_id = ?",
             (node_id, node_id),
         )
+        if CONFIG.get("graphrag_cascade_cleanup", False):
+            conn.execute(
+                "DELETE FROM kg_relationships WHERE source_memory_id = ?",
+                (node_id,),
+            )
         conn.execute("DELETE FROM core_memories WHERE id = ?", (node_id,))
         conn.commit()
         mv = _get_mv()

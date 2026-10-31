@@ -95,7 +95,7 @@ class TestMixinGetColor(unittest.TestCase):
         from tabs.theme_builder_tab import ThemeBuilderTabMixin, THEME_SLOTS
         self.mixin = ThemeBuilderTabMixin()
         self.mixin.tb_color_inputs = {}
-        for slot_key, label, default in THEME_SLOTS:
+        for slot_key, _label, default in THEME_SLOTS:
             hex_input = MagicMock()
             hex_input.text.return_value = default
             swatch = MagicMock()
@@ -148,7 +148,7 @@ class TestMixinGetCurrentColors(unittest.TestCase):
         from tabs.theme_builder_tab import ThemeBuilderTabMixin, THEME_SLOTS
         self.mixin = ThemeBuilderTabMixin()
         self.mixin.tb_color_inputs = {}
-        for slot_key, label, default in THEME_SLOTS:
+        for slot_key, _label, default in THEME_SLOTS:
             hex_input = MagicMock()
             hex_input.text.return_value = "#FF0000"
             swatch = MagicMock()
@@ -173,7 +173,7 @@ class TestMixinSwatchUpdate(unittest.TestCase):
         from tabs.theme_builder_tab import ThemeBuilderTabMixin, THEME_SLOTS
         self.mixin = ThemeBuilderTabMixin()
         self.mixin.tb_color_inputs = {}
-        for slot_key, label, default in THEME_SLOTS:
+        for slot_key, _label, default in THEME_SLOTS:
             hex_input = MagicMock()
             hex_input.text.return_value = default
             swatch = MagicMock()
@@ -189,4 +189,93 @@ class TestMixinSwatchUpdate(unittest.TestCase):
         swatch = self.mixin.tb_color_inputs["bg"][1]
         swatch.setStyleSheet.assert_called_once()
         arg = swatch.setStyleSheet.call_args[0][0]
+        self.assertIn("#FF007F", arg)
+
+
+class TestThemeImportExport(unittest.TestCase):
+    """ANTI-FRAGILITY: Unit tests for [EXT-29] Theme JSON import and export."""
+
+    def test_export_theme_to_file_creates_valid_json(self):
+        colors = {
+            "bg": "#0A0A0C", "bg_alt": "#050507", "bg_tab": "#13141C",
+            "text": "#00E5FF", "text_tab": "#007A88", "accent1": "#FF007F", "accent2": "#00E5FF"
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            file_path = os.path.join(tmpdir, "exported_theme.json")
+            from tabs.theme_builder_tab import export_theme_to_file
+            res = export_theme_to_file(file_path, "Exported Theme", colors)
+            self.assertTrue(res)
+            self.assertTrue(os.path.isfile(file_path))
+
+            with open(file_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            self.assertEqual(data["name"], "Exported Theme")
+            self.assertEqual(data["colors"]["bg"], "#0A0A0C")
+            self.assertEqual(data["colors"]["accent1"], "#FF007F")
+
+    def test_import_theme_from_file_structured(self):
+        payload = {
+            "name": "Imported Cyber",
+            "colors": {
+                "bg": "#010101", "bg_alt": "#020202", "bg_tab": "#030303",
+                "text": "#AAAAAA", "text_tab": "#BBBBBB", "accent1": "#CCCCCC", "accent2": "#DDDDDD"
+            }
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            file_path = os.path.join(tmpdir, "custom.json")
+            with open(file_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+
+            from tabs.theme_builder_tab import import_theme_from_file
+            name, colors = import_theme_from_file(file_path)
+            self.assertEqual(name, "Imported Cyber")
+            self.assertEqual(colors["bg"], "#010101")
+            self.assertEqual(colors["accent2"], "#DDDDDD")
+
+    def test_import_theme_from_file_flat(self):
+        payload = {
+            "bg": "#121212", "bg_alt": "#1A1A1A", "bg_tab": "#222222",
+            "text": "#FFFFFF", "text_tab": "#888888", "accent1": "#FF5500", "accent2": "#0055FF"
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            file_path = os.path.join(tmpdir, "flat_theme.json")
+            with open(file_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+
+            from tabs.theme_builder_tab import import_theme_from_file
+            name, colors = import_theme_from_file(file_path)
+            self.assertEqual(name, "flat_theme")
+            self.assertEqual(colors["accent1"], "#FF5500")
+
+    def test_mixin_export_and_import_helpers(self):
+        from tabs.theme_builder_tab import ThemeBuilderTabMixin, THEME_SLOTS
+        mixin = ThemeBuilderTabMixin()
+        mixin.tb_theme_name = MagicMock()
+        mixin.tb_theme_name.text.return_value = "Test Theme"
+        mixin.tb_color_inputs = {}
+        for slot_key, _label, default in THEME_SLOTS:
+            hex_input = MagicMock()
+            hex_input.text.return_value = default
+            swatch = MagicMock()
+            btn = MagicMock()
+            mixin.tb_color_inputs[slot_key] = (hex_input, swatch, btn)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            export_path = os.path.join(tmpdir, "exported.json")
+            with patch("tabs.theme_builder_tab.QMessageBox.information"):
+                success = mixin._tb_export_theme(target_path=export_path)
+                self.assertTrue(success)
+                self.assertTrue(os.path.isfile(export_path))
+
+                # Now import it back
+                with patch("tabs.theme_builder_tab.save_custom_themes_to_disk"), \
+                     patch("tabs.theme_builder_tab.save_settings"), \
+                     patch("tabs.theme_builder_tab.load_custom_themes", return_value={}):
+                    import_success = mixin._tb_import_theme(source_path=export_path)
+                    self.assertTrue(import_success)
+                    mixin.tb_theme_name.setText.assert_called_with("Test Theme")
+
+
+if __name__ == "__main__":
+    unittest.main()
         

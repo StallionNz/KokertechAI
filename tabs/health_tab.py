@@ -643,34 +643,26 @@ class HealthTabMixin:
             rh.save_immediate()
 
     def _get_vram(self):
-        """Get VRAM usage. Returns (used_mb, total_mb)."""
+        """Get VRAM usage. Returns (used_mb, total_mb) [ENH-4]."""
         try:
-            # Try NVIDIA SMI
-            result = subprocess.run(
-                [  # noqa: S607
-                    "nvidia-smi",
-                    "--query-gpu=memory.used,memory.total",
-                    "--format=csv,noheader,nounits",
-                ],
-                capture_output=True, text=True, timeout=5,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                parts = result.stdout.strip().split(",")
-                return float(parts[0].strip()), float(parts[1].strip())
-        except (subprocess.SubprocessError, OSError, ValueError, IndexError, Exception) as e:  # noqa: BLE001
-            logger.debug(f"nvidia-smi VRAM probe failed: {e}")
+            # Delegate to canonical nvidia-smi probe
+            from utils.gpu import get_gpu_memory
+            gpu_mem = get_gpu_memory()
+            if gpu_mem.get("total", 0) > 0:
+                return float(gpu_mem.get("used", 0)), float(gpu_mem.get("total", 0))
+        except (ImportError, RuntimeError, OSError, ValueError, TypeError) as e:
+            logger.debug(f"Canonical get_gpu_memory probe failed: {e}")
 
         try:
-            # Try GPUtil
+            # Try GPUtil fallback
             import GPUtil
             gpus = GPUtil.getGPUs()
             if gpus:
                 gpu = gpus[0]
-                return gpu.memoryUsed, gpu.memoryTotal
+                return float(gpu.memoryUsed), float(gpu.memoryTotal)
         except ImportError:
             pass
-        except Exception as e:  # noqa: BLE001
+        except (RuntimeError, OSError, ValueError, TypeError, AttributeError, Exception) as e:  # noqa: BLE001
             logger.debug(f"GPUtil probe failed: {e}")
 
         return 0, 0

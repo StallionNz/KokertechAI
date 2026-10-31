@@ -108,6 +108,10 @@ class TestDashboardInitBranches:
         p = patch("app_core.KokertechDashboard.startup_api_check")
         self._mocks["startup_api_check"] = p.start()
         self._patches.append(p)
+        # Patch setup_discovery_probe so tests can assert on deferred probe dispatch [EXT-13]
+        p = patch("app_core.KokertechDashboard.setup_discovery_probe")
+        self._mocks["setup_discovery_probe"] = p.start()
+        self._patches.append(p)
         # Patch apply_hotkey (called from _deferred_init_dashboard)
         p = patch("app_core.KokertechDashboard.apply_hotkey")
         self._mocks["apply_hotkey"] = p.start()
@@ -168,6 +172,26 @@ class TestDashboardInitBranches:
         self._mocks["apply_hotkey"].assert_called_once()
         self._mocks["startup_api_check"].assert_not_called()
 
+    def test_discovery_probe_on_startup_true(self):
+        """ANTI-FRAGILITY: [EXT-13] discovery_probe_on_startup True dispatches setup_discovery_probe."""
+        w = self._make(discovery_probe_on_startup=True)
+        from PyQt6.QtWidgets import QApplication
+        app = QApplication.instance()
+        if app:
+            for _ in range(10):
+                app.processEvents()
+        self._mocks["setup_discovery_probe"].assert_called_once_with(w)
+
+    def test_discovery_probe_on_startup_false(self):
+        """ANTI-FRAGILITY: [EXT-13] discovery_probe_on_startup False does not dispatch probe."""
+        w = self._make(discovery_probe_on_startup=False)
+        from PyQt6.QtWidgets import QApplication
+        app = QApplication.instance()
+        if app:
+            for _ in range(10):
+                app.processEvents()
+        self._mocks["setup_discovery_probe"].assert_not_called()
+
     def test_always_on_top_true(self):
         w = self._make(always_on_top=True)
         assert w.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
@@ -191,7 +215,7 @@ class TestDashboardInitBranches:
 
     def test_onboarding_exception_handled(self):
         """When is_first_run raises, __init__ catches and logs debug."""
-        w = self._make(onboard_raises=True)
+        _ = self._make(onboard_raises=True)
         # init completes without crash
 
 @pytest.mark.real_onboarding

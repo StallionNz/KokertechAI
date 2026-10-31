@@ -36,7 +36,10 @@ class TestHealthTabMixin(unittest.TestCase):
     def setUp(self):
         self._p = patch("tabs.health_tab.QTimer", return_value=MagicMock())
         self._p.start()
+        self._gpu_p = patch("utils.gpu.get_gpu_memory", return_value={"total": 0, "free": 0, "used": 0})
+        self._gpu_p.start()
     def tearDown(self):
+        self._gpu_p.stop()
         self._p.stop()
     def _mk(self, obj):
         with patch.object(obj, "_update_health"):
@@ -312,10 +315,8 @@ class TestHealthTabMixin(unittest.TestCase):
         mock_psutil.disk_usage.return_value = mock_disk
         mock_psutil.process_iter.return_value = []
         with patch.dict("sys.modules", {"psutil": mock_psutil}), \
-             patch("subprocess.run",
-                   return_value=MagicMock(
-                       returncode=0, stdout="7373, 8192"  # 90% — above warn 88
-                   )):
+             patch("utils.gpu.get_gpu_memory",
+                   return_value={"total": 8192, "free": 819, "used": 7373}):  # 90% — above warn 88
             obj._update_health()
         self.assertIn("FBBF24", obj.health_vram_bar.styleSheet())
 
@@ -340,10 +341,8 @@ class TestHealthTabMixin(unittest.TestCase):
         mock_psutil.disk_usage.return_value = mock_disk
         mock_psutil.process_iter.return_value = []
         with patch.dict("sys.modules", {"psutil": mock_psutil}), \
-             patch("subprocess.run",
-                   return_value=MagicMock(
-                       returncode=0, stdout="7864, 8192"  # 96% — above crit 95
-                   )):
+             patch("utils.gpu.get_gpu_memory",
+                   return_value={"total": 8192, "free": 328, "used": 7864}):  # 96% — above crit 95
             obj._update_health()
         self.assertIn("EF4444", obj.health_vram_bar.styleSheet())
 
@@ -425,10 +424,8 @@ class TestHealthTabMixin(unittest.TestCase):
         mock_psutil.disk_usage.return_value = mock_disk
         mock_psutil.process_iter.return_value = []
         with patch.dict("sys.modules", {"psutil": mock_psutil}), \
-             patch("subprocess.run",
-                   return_value=MagicMock(
-                       returncode=0, stdout="2048, 8192"
-                   )):
+             patch("utils.gpu.get_gpu_memory",
+                   return_value={"total": 8192, "free": 6144, "used": 2048}):
             obj._update_health()
         self.assertIn("2048/8192 MB", obj.health_vram_label.text())
 
@@ -519,14 +516,11 @@ class TestHealthTabMixin(unittest.TestCase):
         mock_rh.save_immediate.assert_called_once()
 
     def test_get_vram_fallback_returns_zero_zero(self):
-        """_get_vram returns (0, 0) when all VRAM methods fail.
-
-        Covers line 576: the fallback return.
-        """
+        """ANTI-FRAGILITY: [ENH-4] _get_vram returns (0, 0) when all VRAM methods fail."""
         from tabs.health_tab import HealthTabMixin
         obj = HealthTabMixin()
         self._mk(obj)
-        with patch("subprocess.run", side_effect=Exception("nvidia-smi not found")), \
+        with patch("utils.gpu.get_gpu_memory", return_value={"total": 0, "free": 0, "used": 0}), \
              patch("builtins.__import__") as mock_import:
             def _import_side_effect(name, *args, **kwargs):
                 if name == "GPUtil":
@@ -538,26 +532,18 @@ class TestHealthTabMixin(unittest.TestCase):
         self.assertEqual(total, 0)
 
     def test_get_vram_nvidia_smi_success(self):
-        """_get_vram parses nvidia-smi output correctly.
-
-        Covers lines 560-562: parsing nvidia-smi output.
-        """
+        """ANTI-FRAGILITY: [ENH-4] _get_vram parses nvidia-smi output correctly via canonical utils.gpu."""
         from tabs.health_tab import HealthTabMixin
         obj = HealthTabMixin()
         self._mk(obj)
-        with patch("subprocess.run",
-                   return_value=MagicMock(
-                       returncode=0, stdout="4096, 8192"
-                   )):
+        with patch("utils.gpu.get_gpu_memory",
+                   return_value={"total": 8192, "free": 4096, "used": 4096}):
             used, total = obj._get_vram()
         self.assertEqual(used, 4096.0)
         self.assertEqual(total, 8192.0)
 
     def test_get_vram_gputil_fallback(self):
-        """_get_vram falls back to GPUtil when nvidia-smi fails.
-
-        Covers lines 568-572: the GPUtil path.
-        """
+        """ANTI-FRAGILITY: [ENH-4] _get_vram falls back to GPUtil when canonical nvidia-smi probe returns 0."""
         from tabs.health_tab import HealthTabMixin
         obj = HealthTabMixin()
         self._mk(obj)
@@ -566,11 +552,11 @@ class TestHealthTabMixin(unittest.TestCase):
         mock_gpu.memoryTotal = 4096
         mock_gputil = MagicMock()
         mock_gputil.getGPUs.return_value = [mock_gpu]
-        with patch("subprocess.run", side_effect=Exception("nvidia-smi failed")), \
+        with patch("utils.gpu.get_gpu_memory", return_value={"total": 0, "free": 0, "used": 0}), \
              patch.dict("sys.modules", {"GPUtil": mock_gputil}):
             used, total = obj._get_vram()
-        self.assertEqual(used, 2048)
-        self.assertEqual(total, 4096)
+        self.assertEqual(used, 2048.0)
+        self.assertEqual(total, 4096.0)
 
     def test_update_process_table_no_psutil_returns_early(self):
         """_update_process_table returns immediately when psutil is absent.

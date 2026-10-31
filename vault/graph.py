@@ -1379,3 +1379,45 @@ def llm_extract_with_fallback(text: str, timeout: int = 30) -> list:
     except (ValueError, TypeError, KeyError, OSError, RuntimeError, json.JSONDecodeError) as e:
         _get_logger().warning(f"Fallback LLM extraction failed: {e}")
     return []
+
+
+def delete_node(node_id: int, cascade: Optional[bool] = None) -> bool:
+    """Delete a memory node and optionally its links/relationships [EXT-12].
+
+    If cascade is True or CONFIG['graphrag_cascade_cleanup'] is True, cleans up
+    all matching inbound/outbound links in memory_links and kg_relationships.
+    Delegates node deletion to vault.core.delete_entry.
+    """
+    if cascade is None:
+        cascade = bool(CONFIG.get("graphrag_cascade_cleanup", False))
+
+    ensure_tables_exist()
+    with get_conn() as conn:
+        if cascade:
+            conn.execute(
+                "DELETE FROM memory_links WHERE source_id = ? OR target_id = ?",
+                (node_id, node_id),
+            )
+            conn.execute(
+                "DELETE FROM kg_relationships WHERE source_memory_id = ?",
+                (node_id,),
+            )
+            conn.commit()
+
+    from vault.core import delete_entry
+    return delete_entry(node_id, source="core")
+
+
+def delete_entity(entity_id: int, cascade: bool = True) -> bool:
+    """Delete a KG entity and optionally cascade delete its relationships [EXT-12]."""
+    ensure_tables_exist()
+    with get_conn() as conn:
+        if cascade or CONFIG.get("graphrag_cascade_cleanup", False):
+            conn.execute(
+                "DELETE FROM kg_relationships WHERE source_entity_id = ? OR target_entity_id = ?",
+                (entity_id, entity_id),
+            )
+        conn.execute("DELETE FROM kg_entities WHERE id = ?", (entity_id,))
+        conn.commit()
+    auto_checkpoint_wal()
+    return True

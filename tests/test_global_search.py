@@ -74,6 +74,38 @@ class TestOnTextChanged(unittest.TestCase):
         self.dialog._on_text_changed("hello")
         self.assertTrue(self.dialog._search_timer.isActive())
 
+    def test_timer_properties_single_shot_250ms(self):
+        """ANTI-FRAGILITY: [ENH-36] Ensure search timer is configured as single-shot 250ms."""
+        self.assertTrue(self.dialog._search_timer.isSingleShot())
+        self.dialog._on_text_changed("test query")
+        self.assertEqual(self.dialog._search_timer.interval(), 250)
+
+    def test_rapid_typing_debounces_single_search(self):
+        """ANTI-FRAGILITY: [ENH-36] Rapid successive keystrokes reset the timer."""
+        with patch.object(self.dialog, "_execute_search") as mock_exec:
+            self.dialog._on_text_changed("a")
+            self.dialog._on_text_changed("ab")
+            self.dialog._on_text_changed("abc")
+            self.assertTrue(self.dialog._search_timer.isActive())
+            # Search should not have run synchronously on keystroke
+            mock_exec.assert_not_called()
+
+    def test_empty_text_clears_results_and_stops_timer(self):
+        """ANTI-FRAGILITY: [ENH-36] Clearing text resets results and stops in-flight timer."""
+        self.dialog._search_timer.start(250)
+        self.dialog.result_count_label.setText("10 results")
+        self.dialog._on_text_changed("")
+        self.assertFalse(self.dialog._search_timer.isActive())
+        self.assertEqual(self.dialog.result_count_label.text(), "")
+
+    def test_return_pressed_executes_search_immediately(self):
+        """ANTI-FRAGILITY: [ENH-36] Enter key immediately triggers search and stops debounce timer."""
+        with patch.object(self.dialog, "_execute_search") as mock_exec:
+            self.dialog._search_timer.start(250)
+            self.dialog._on_search_return_pressed()
+            self.assertFalse(self.dialog._search_timer.isActive())
+            mock_exec.assert_called_once()
+
 
 class TestRestoreAndCopy(unittest.TestCase):
     def setUp(self):

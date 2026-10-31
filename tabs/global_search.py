@@ -234,6 +234,7 @@ class GlobalSearchDialog(QDialog):
             "Search current session, episodic journal, and memory vault...  (↑↓ navigate, ↵ restore, ⎋ close)"
         )
         self.search_input.textChanged.connect(self._on_text_changed)
+        self.search_input.returnPressed.connect(self._on_search_return_pressed)
         self.search_input.setClearButtonEnabled(True)
         header.addWidget(self.search_input, stretch=1)
         self.result_count_label = QLabel("")
@@ -306,13 +307,18 @@ class GlobalSearchDialog(QDialog):
     # ── Search Logic ──────────────────────────────────────────────────
 
     def _on_text_changed(self, text):
-        """Debounce search: reset timer on each keystroke (300ms delay)."""
+        """Debounce search: reset timer on each keystroke (250ms delay) [ENH-36]."""
         self._search_timer.stop()
         if not text.strip():
             self.result_tree.clear()
             self.result_count_label.setText("")
             return
-        self._search_timer.start(300)
+        self._search_timer.start(250)
+
+    def _on_search_return_pressed(self):
+        """Immediately trigger search when user hits Enter, bypassing debounce timer [ENH-36]."""
+        self._search_timer.stop()
+        self._execute_search()
 
     def _execute_search(self):
         """Run the search across all sources (background-invoked via timer)."""

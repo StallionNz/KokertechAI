@@ -3685,17 +3685,17 @@ def boost_entry_importance(entry_id: int, increment: int = 1) -> bool:
 
 
 def delete_entry(entry_id: int, source: str = "core") -> bool:
-    """Delete an entry from core_memories or episodic_journal.
-
-    Also cleans up the corresponding FTS index.
-    Returns True on success.
+    """Delete an entry from core_memories or episodic_journal [EXT-12].
+    Cascades links when graphrag_cascade_cleanup is enabled. Returns True.
     """
     ensure_tables_exist()
     table = "core_memories" if source == "core" else "episodic_journal"
     with get_conn() as conn:
+        if source == "core" and CONFIG.get("graphrag_cascade_cleanup", False):
+            conn.execute("DELETE FROM memory_links WHERE source_id = ? OR target_id = ?", (entry_id, entry_id))
+            conn.execute("DELETE FROM kg_relationships WHERE source_memory_id = ?", (entry_id,))
         conn.execute(f"DELETE FROM {table} WHERE id = ?", (entry_id,))
         conn.commit()
-        # FTS cleanup (inside with block while conn is open)
         if source == "core":
             _fts_sync_core_delete(conn, entry_id)
         else:

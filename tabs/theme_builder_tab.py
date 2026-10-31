@@ -17,14 +17,14 @@ Sprint 6 backlog item: Custom Theme Builder.
 
 import json
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QLineEdit, QListWidget, QListWidgetItem, QGroupBox,
-    QGridLayout, QColorDialog, QMessageBox, QFrame,
+    QGridLayout, QColorDialog, QMessageBox, QFrame, QFileDialog,
 )
 
 from config import CONFIG, save_settings
@@ -104,6 +104,78 @@ def get_all_themes() -> dict:
     themes = dict(BUILTIN_THEMES)
     themes.update(load_custom_themes())
     return themes
+
+
+def export_theme_to_file(file_path: str, theme_name: str, colors: dict) -> bool:
+    """Export a theme dictionary to a standalone JSON file [EXT-29].
+
+    Validates that colors contains valid hex codes for theme slots.
+    Writes formatted JSON with name and colors payload.
+    """
+    import os
+    if not theme_name:
+        raise ValueError("Theme name cannot be empty.")
+    if not isinstance(colors, dict) or not colors:
+        raise ValueError("Colors dictionary cannot be empty.")
+
+    # Validate slot colors
+    for slot_key, _label, default_hex in THEME_SLOTS:
+        hex_val = colors.get(slot_key, default_hex)
+        if not (isinstance(hex_val, str) and len(hex_val) == 7 and hex_val.startswith("#")):
+            raise ValueError(f"Invalid hex code for '{slot_key}': {hex_val}")
+
+    payload = {
+        "name": theme_name,
+        "version": "1.0",
+        "colors": {k: colors.get(k, d) for k, _l, d in THEME_SLOTS},
+    }
+
+    target_dir = os.path.dirname(os.path.abspath(file_path))
+    if target_dir:
+        os.makedirs(target_dir, exist_ok=True)
+    with open(file_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+    return True
+
+
+def import_theme_from_file(file_path: str) -> tuple[str, dict]:
+    """Import and validate a theme from a standalone JSON file [EXT-29].
+
+    Supports both structured format ({"name": "...", "colors": {...}})
+    and flat key-value format ({"bg": "#...", "accent1": "#..."}).
+    Returns (theme_name, colors_dict).
+    """
+    import os
+    if not os.path.isfile(file_path):
+        raise FileNotFoundError(f"Theme file not found: {file_path}")
+
+    with open(file_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    if not isinstance(data, dict):
+        raise ValueError("Invalid theme file: root must be a JSON object.")
+
+    if "colors" in data and isinstance(data["colors"], dict):
+        colors_data = data["colors"]
+        theme_name = data.get("name") or os.path.splitext(os.path.basename(file_path))[0]
+    else:
+        colors_data = data
+        theme_name = data.get("name") or os.path.splitext(os.path.basename(file_path))[0]
+
+    theme_name = str(theme_name).strip()
+    if not theme_name:
+        theme_name = os.path.splitext(os.path.basename(file_path))[0] or "Imported Theme"
+
+    # Extract & validate colors
+    validated_colors = {}
+    for slot_key, _label, default_hex in THEME_SLOTS:
+        val = colors_data.get(slot_key, default_hex)
+        if isinstance(val, str) and len(val) == 7 and val.startswith("#") and all(c in "0123456789abcdefABCDEF" for c in val[1:]):
+            validated_colors[slot_key] = val
+        else:
+            validated_colors[slot_key] = default_hex
+
+    return theme_name, validated_colors
 
 
 def apply_theme_to_widget(widget, theme_colors: dict):
@@ -273,6 +345,14 @@ class ThemeBuilderTabMixin:
         self.tb_btn_save.clicked.connect(self._tb_save_theme)
         actions_layout.addWidget(self.tb_btn_save)
 
+        self.tb_btn_export = QPushButton("📤 Export Theme...")
+        self.tb_btn_export.clicked.connect(self._tb_export_theme)
+        actions_layout.addWidget(self.tb_btn_export)
+
+        self.tb_btn_import = QPushButton("📥 Import Theme...")
+        self.tb_btn_import.clicked.connect(self._tb_import_theme)
+        actions_layout.addWidget(self.tb_btn_import)
+
         self.tb_btn_reset = QPushButton("Reset to Defaults")
         self.tb_btn_reset.clicked.connect(self._tb_reset_to_defaults)
         actions_layout.addWidget(self.tb_btn_reset)
@@ -289,6 +369,8 @@ class ThemeBuilderTabMixin:
 
     def _tb_refresh_preset_list(self):
         """Refresh the preset list with all available themes."""
+        if not hasattr(self, "tb_preset_list") or self.tb_preset_list is None:
+            return
         self.tb_preset_list.clear()
         all_themes = get_all_themes()
         for name in sorted(all_themes.keys()):
@@ -545,3 +627,93 @@ class ThemeBuilderTabMixin:
                 self.tb_color_inputs[slot_key][0].setText(hex_val)
         self._tb_update_all_swatches()
         self._tb_update_preview_bar()
+
+    def _tb_export_theme(self, target_path: Optional[str] = None) -> bool:
+        """Export the current theme to a JSON file [EXT-29]."""
+        name = self.tb_theme_name.text().strip() or "Custom Theme"
+        colors = self._tb_get_current_colors()
+
+        if not target_path:
+            target_path, _ = QFileDialog.getSaveFileName(
+                getattr(self, "tb_preset_list", None),
+                "Export Theme",
+                f"{name}.json",
+                "JSON Files (*.json);;All Files (*)",
+            )
+        if not target_path:
+            return False
+
+        try:
+            export_theme_to_file(target_path, name, colors)
+            self.context.log(f"📤 Exported theme '{name}' to {target_path}")
+            logger.info(f"Theme '{name}' exported to {target_path}")
+            if hasattr(self, "tb_preset_list"):
+                QMessageBox.information(
+                    self.tb_preset_list,
+                    "Theme Exported",
+                    f"Theme '{name}' successfully exported to:\n{target_path}",
+                )
+            return True
+        except (OSError, ValueError, TypeError) as e:
+            logger.error(f"Failed to export theme '{name}': {e}")
+            if hasattr(self, "tb_preset_list"):
+                QMessageBox.critical(
+                    self.tb_preset_list,
+                    "Export Failed",
+                    f"Failed to export theme:\n{e}",
+                )
+            return False
+
+    def _tb_import_theme(self, source_path: Optional[str] = None) -> bool:
+        """Import a theme from a JSON file [EXT-29]."""
+        if not source_path:
+            source_path, _ = QFileDialog.getOpenFileName(
+                getattr(self, "tb_preset_list", None),
+                "Import Theme",
+                "",
+                "JSON Files (*.json);;All Files (*)",
+            )
+        if not source_path:
+            return False
+
+        try:
+            name, colors = import_theme_from_file(source_path)
+            custom_themes = load_custom_themes()
+            custom_themes[name] = colors
+            save_custom_themes_to_disk(custom_themes)
+            CONFIG["custom_themes"] = custom_themes
+            save_settings()
+
+            # Load into editor
+            if hasattr(self, "tb_theme_name"):
+                self.tb_theme_name.setText(name)
+            if hasattr(self, "tb_color_inputs"):
+                for slot_key, entry in self.tb_color_inputs.items():
+                    if slot_key in colors and isinstance(entry, (list, tuple)) and len(entry) > 0:
+                        entry[0].setText(colors[slot_key])
+            if hasattr(self, "_tb_update_all_swatches"):
+                self._tb_update_all_swatches()
+            if hasattr(self, "_tb_update_preview_bar"):
+                self._tb_update_preview_bar()
+            if hasattr(self, "_tb_refresh_preset_list"):
+                self._tb_refresh_preset_list()
+
+            self.context.log(f"📥 Imported theme '{name}' from {source_path}")
+            logger.info(f"Theme '{name}' imported from {source_path}")
+            if hasattr(self, "tb_preset_list"):
+                QMessageBox.information(
+                    self.tb_preset_list,
+                    "Theme Imported",
+                    f"Theme '{name}' imported successfully!\n"
+                    "You can now apply it or choose it in presets.",
+                )
+            return True
+        except (OSError, ValueError, KeyError, json.JSONDecodeError) as e:
+            logger.error(f"Failed to import theme from {source_path}: {e}")
+            if hasattr(self, "tb_preset_list"):
+                QMessageBox.critical(
+                    self.tb_preset_list,
+                    "Import Failed",
+                    f"Failed to import theme:\n{e}",
+                )
+            return False

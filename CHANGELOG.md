@@ -4,6 +4,36 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 
 ---
 
+## [0.32.0] - 2026-11-01 — Sprint 19: Hardware Probe Unification, Batch Embeddings & Theme Portability
+
+- **Hardware Probe Unification (`tabs/health_tab.py`, `utils/gpu.py`) [ENH-4]**:
+  - Refactored `HealthTabMixin._get_vram()` to delegate to the canonical `utils.gpu.get_gpu_memory()` probe, eliminating redundant and duplicate `nvidia-smi` subprocess invocations.
+  - Gracefully falls back to GPUtil and returns `(0, 0)` when no dedicated GPU is available.
+  - Verified with updated unit tests in `tests/test_health_tab.py`.
+- **Startup Discovery Probe Scheduling (`app_core.py`) [EXT-13]**:
+  - Wired `discovery_probe_on_startup` configuration setting in `KokertechDashboard._deferred_init_dashboard()`.
+  - Dispatches non-blocking model endpoint discovery probe thread after the Qt event loop starts when setting is enabled.
+  - Verified with dedicated unit tests in `tests/test_app_core.py`.
+- **Batch Embeddings Support (`vault/core.py`, `plugins/index_document.py`) [EXT-5]**:
+  - Implemented `get_embeddings_batch(texts, batch_size)` with LRU cache integration and batch chunking driven by `CONFIG["batch_embedding_size"]` (clamped 1..512).
+  - Integrated into `plugins/index_document.py` to pre-compute document chunk embeddings in batches rather than sequential one-by-one model encode calls.
+  - Verified with dedicated unit tests in `tests/test_vault_core.py`.
+- **GraphRAG Cascade Cleanup on Node Deletion (`vault/core.py`, `vault/graph.py`, `memory_vault.py`) [EXT-12]**:
+  - Implemented `delete_node(node_id, cascade=None)` in `vault/graph.py` and exported in `vault/__init__.py`.
+  - Wired cascade deletion of associated `memory_links` and `kg_relationships` on core memory deletion when `graphrag_cascade_cleanup` is enabled.
+  - Maintained 100% line count neutrality in frozen legacy `memory_vault.py` (3,852 lines).
+  - Verified with unit tests in `tests/test_vault_core.py` and `tests/test_neural_graph.py`.
+- **Custom Theme JSON Import and Export (`tabs/theme_builder_tab.py`) [EXT-29]**:
+  - Added "📤 Export Theme..." and "📥 Import Theme..." buttons and action dialogs to Custom Theme Builder tab.
+  - Implemented `export_theme_to_file()` and `import_theme_from_file()` with support for both structured and flat theme schemas and full 7-slot hex validation.
+  - Headless-tolerant helpers with automatic preset refresh and persistence to disk.
+  - Verified with 21 unit tests in `tests/test_theme_builder_tab.py`.
+- **Global Search Return-Key Immediate Trigger and Keystroke Debounce (`tabs/global_search.py`) [ENH-36]**:
+  - Optimized keystroke debounce timer to 250ms and wired `returnPressed` on search input to immediately bypass debounce delay and execute search.
+  - Verified with dedicated unit tests in `tests/test_global_search.py`.
+
+---
+
 ## [0.31.0] - 2026-11-01 — Sprint 18: Reliability & Audio/Scheduling Power Tools
 
 - **Scheduled Actions 'Run Now' Button (`tabs/scheduled_actions_tab.py`) [EXT-30]**:

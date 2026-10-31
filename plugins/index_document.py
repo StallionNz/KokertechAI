@@ -43,13 +43,24 @@ def execute(intent_json):
         if not content.strip():
             return "⚠️ File is empty."
 
+        from config import CONFIG
+        from vault.core import get_embeddings_batch
+
         # Aggressive chunking loop to split massive documents into digestible vector nodes
         chunks = [content[i:i+chunk_size] for i in range(0, len(content), chunk_size)]
         first_node_id = None
 
-        for i, chunk in enumerate(chunks):
+        chunk_excerpts = [
+            f"Excerpt {i+1}/{len(chunks)} from {os.path.basename(full_path)}:\n{chunk}"
+            for i, chunk in enumerate(chunks)
+        ]
+        batch_size = max(1, min(512, int(CONFIG.get("batch_embedding_size", 32) or 32)))
+        # Pre-compute embeddings in configurable batches to avoid per-chunk model.encode() invocation [EXT-5]
+        get_embeddings_batch(chunk_excerpts, batch_size=batch_size)
+
+        for i, excerpt in enumerate(chunk_excerpts):
             node_id = memory_vault.store_memory(
-                f"Excerpt {i+1}/{len(chunks)} from {os.path.basename(full_path)}:\n{chunk}",
+                excerpt,
                 node_type='document_chunk',
                 importance=5
             )

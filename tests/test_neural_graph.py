@@ -1285,6 +1285,97 @@ class TestHyphenatedEntityExtraction(unittest.TestCase):
         self.assertEqual(rels[0]["rel_type"], "IMPLEMENTS")
 
 
+class TestGraphRAGCascadeCleanup(unittest.TestCase):
+    """ANTI-FRAGILITY: [EXT-12] Cascade cleanup of graph links/relationships on node deletion."""
+
+    def setUp(self):
+        import vault
+        vault.ensure_tables_exist()
+
+    def test_delete_node_cascade_enabled(self):
+        """delete_node purges memory_links when graphrag_cascade_cleanup is True."""
+        from config import CONFIG
+        from vault.core import store_memory
+        from vault.graph import link_memories, delete_node
+        from vault.db import get_conn
+
+        m1 = store_memory("Graph Cascade Node A")
+        m2 = store_memory("Graph Cascade Node B")
+        link_id = link_memories(m1, m2, "RELATES_TO")
+
+        with patch.dict(CONFIG, {"graphrag_cascade_cleanup": True}):
+            success = delete_node(m1)
+            self.assertTrue(success)
+
+        with get_conn() as conn:
+            remaining_links = conn.execute(
+                "SELECT * FROM memory_links WHERE id = ?", (link_id,)
+            ).fetchall()
+            self.assertEqual(len(remaining_links), 0)
+
+    def test_delete_node_cascade_disabled(self):
+        """delete_node preserves memory_links when graphrag_cascade_cleanup is False."""
+        from config import CONFIG
+        from vault.core import store_memory
+        from vault.graph import link_memories, delete_node
+        from vault.db import get_conn
+
+        m1 = store_memory("Graph Node Preserved A")
+        m2 = store_memory("Graph Node Preserved B")
+        link_id = link_memories(m1, m2, "RELATES_TO")
+
+        with patch.dict(CONFIG, {"graphrag_cascade_cleanup": False}):
+            success = delete_node(m1)
+            self.assertTrue(success)
+
+        with get_conn() as conn:
+            remaining_links = conn.execute(
+                "SELECT * FROM memory_links WHERE id = ?", (link_id,)
+            ).fetchall()
+            self.assertEqual(len(remaining_links), 1)
+
+    def test_delete_entry_cascade_enabled_core(self):
+        """vault.core.delete_entry purges memory_links when graphrag_cascade_cleanup is True."""
+        from config import CONFIG
+        from vault.core import store_memory, delete_entry
+        from vault.graph import link_memories
+        from vault.db import get_conn
+
+        m1 = store_memory("Core Cascade Node A")
+        m2 = store_memory("Core Cascade Node B")
+        link_id = link_memories(m1, m2, "RELATES_TO")
+
+        with patch.dict(CONFIG, {"graphrag_cascade_cleanup": True}):
+            success = delete_entry(m1, source="core")
+            self.assertTrue(success)
+
+        with get_conn() as conn:
+            remaining_links = conn.execute(
+                "SELECT * FROM memory_links WHERE id = ?", (link_id,)
+            ).fetchall()
+            self.assertEqual(len(remaining_links), 0)
+
+    def test_memory_vault_delete_entry_parity(self):
+        """memory_vault.delete_entry purges memory_links when graphrag_cascade_cleanup is True."""
+        from config import CONFIG
+        import memory_vault
+        from vault.db import get_conn
+
+        m1 = memory_vault.store_memory("MV Cascade Node A")
+        m2 = memory_vault.store_memory("MV Cascade Node B")
+        link_id = memory_vault.link_memories(m1, m2, "RELATES_TO")
+
+        with patch.dict(CONFIG, {"graphrag_cascade_cleanup": True}):
+            success = memory_vault.delete_entry(m1, source="core")
+            self.assertTrue(success)
+
+        with get_conn() as conn:
+            remaining_links = conn.execute(
+                "SELECT * FROM memory_links WHERE id = ?", (link_id,)
+            ).fetchall()
+            self.assertEqual(len(remaining_links), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
 
