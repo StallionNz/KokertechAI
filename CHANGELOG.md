@@ -4,6 +4,35 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 
 ---
 
+## [0.27.0] - 2026-11-01 — Sprint 15: Web Dashboard Interactive Graph, Streaming Thinking Cards & Shortlist Improvements
+
+- **Line Slicing in Read File Plugin (`plugins/read_file.py`) [ENH-15]**:
+  - Added optional `start_line` and `end_line` parameters to `READ_FILE` action.
+  - Efficiently streams line windows with line-number formatting without loading entire multi-megabyte files into memory.
+  - Verified with 4 new dedicated tests in `tests/test_read_file_slicing.py` and 5 existing tests in `tests/test_plugin_execute.py`.
+- **Vault WAL Checkpoint on Pool Teardown (`vault/db.py`) [EXT-6]**:
+  - Wired `vault_wal_checkpoint_on_close` setting into `vault/db.py:_clear_connection_pool()`.
+  - Automatically executes `PRAGMA wal_checkpoint(TRUNCATE)` on application shutdown, eliminating lingering `-wal` and `-shm` handles and Windows file locking.
+  - Verified with all connection pool tests in `tests/test_vault_connection_pool.py`.
+- **Vault Maintenance CLI Quick Check (`scripts/vault_maintenance.py`) [EXT-18]**:
+  - Added non-blocking `--quick-check` flag to `scripts/vault_maintenance.py` executing `PRAGMA quick_check;`.
+  - Enables instant health verification in CI/CD pre-flight pipelines without locking the database for full VACUUM.
+  - Verified with unit test in `tests/test_vault_maintenance_quick_check.py`.
+- **FastAPI Architecture V2 Webhook Registration (`plugins/webhook.py`, `kokerpro_fastapi.py`) [EXT-19, REW-2]**:
+  - Implemented `register_fastapi(app)` creating dynamic `/webhook/<cmd>` POST routes with case-insensitive routing for enabled plugins.
+  - Wired webhook router into `kokerpro_fastapi.py:create_app()`.
+  - Verified with 3 tests in `tests/test_fastapi_webhooks.py`.
+- **Interactive Force-Directed Knowledge Graph Visualizer (`static/vendor/graph_visualizer.js`, `kokerpro_fastapi.py`)**:
+  - Implemented 100% offline, zero-dependency HTML5 Canvas force-directed graph simulation with Coulomb repulsion, Hooke spring attraction, velocity damping, pan/zoom, and node dragging.
+  - Added desktop-aligned node type color coding (`#10B981` concept, `#6366F1` system, `#EC4899` entity, `#F59E0B` episodic), floating type filter pills, and a real-time node inspector sidebar.
+  - Verified with 6 unit and integration tests in `tests/test_sprint15_web_dashboard.py`.
+- **Real-Time Collapsible Reasoning Cards & Clipboard Copy (`kokerpro_fastapi.py`)**:
+  - Upgraded SSE streaming chat parser to dynamically extract `<think>` reasoning traces into collapsible amber/indigo accordions with live thinking status badges.
+  - Automatically collapses reasoning traces when final response tokens start streaming, matching desktop `CanvasRenderer` ergonomics.
+  - Added 1-click clipboard copy buttons to assistant responses.
+
+---
+
 ## [0.26.0] - 2026-10-31 — Sprints 13–14: Security Hardening, Pool Migration, UX Extensions & Universal Audit
 
 - **Sprint 13: Security & Pool Hardening (`conductor/archive/sprint_13_security_and_pool_hardening_20261030/`)**:

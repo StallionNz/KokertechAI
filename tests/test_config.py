@@ -258,6 +258,21 @@ class TestSaveSettings(unittest.TestCase):
                 os.path.exists(tmp_path),
                 msg="REGRESSION: temp file should be removed after failed save")
 
+    def test_atomic_write_preserves_original_on_failure(self):
+        """When an interrupted write or error occurs during json.dump, original file remains intact."""
+        with open(self.sp, "r", encoding="utf-8") as f:
+            original_content = f.read()
+        with self._patch_all():
+            with patch('config.json.dump', side_effect=OSError("Mid-write crash simulation")):
+                save_settings()
+        with open(self.sp, "r", encoding="utf-8") as f:
+            current_content = f.read()
+        self.assertEqual(
+            original_content,
+            current_content,
+            msg="Atomic write failed: original settings file was mutated or truncated during failed save",
+        )
+
 class TestSaveIdentity(unittest.TestCase):
     """save_identity tests."""
 

@@ -167,6 +167,14 @@ def _clear_connection_pool() -> None:
                 pass
         _all_active_conns.clear()
 
+    # Wire vault_wal_checkpoint_on_close (EXT-6)
+    try:
+        from config import CONFIG
+        if CONFIG.get("vault_wal_checkpoint_on_close", False):
+            checkpoint_wal(mode="TRUNCATE")
+    except (ImportError, sqlite3.Error, OSError, ValueError):
+        pass
+
 
 def checkpoint_wal(
     mode: str = "PASSIVE", db_path: Optional[str] = None

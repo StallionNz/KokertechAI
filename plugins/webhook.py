@@ -222,3 +222,71 @@ def execute(intent_json):
     except (OSError, ValueError, RuntimeError, TypeError, KeyError) as e:
         logger.error(f"WEBHOOK -> {target} failed: {e}")
         return f"❌ Webhook '{target}' failed: {e}"
+
+
+def register_fastapi(fastapi_app):
+    """Register webhook POST endpoints for all enabled plugins on the given FastAPI app.
+
+    Creates an APIRouter with prefix /webhook and registers a POST route for each
+    enabled plugin command.
+    """
+    try:
+        from fastapi import APIRouter, Request
+        from fastapi.responses import JSONResponse
+    except ImportError:
+        logger.warning("FastAPI not available — skipping FastAPI webhook registration")
+        return None
+
+    try:
+        import plugin_registry
+    except ImportError:
+        logger.warning("Plugin registry not available — skipping webhook registration")
+        return None
+
+    pr = plugin_registry.registry
+    router = APIRouter(prefix="/webhook", tags=["webhooks"])
+    registered = 0
+
+    with _registration_lock:
+        for cmd in sorted(pr.plugins.keys()):
+            if not pr.is_enabled(cmd):
+                continue
+
+            plugin_fn = pr.plugins[cmd]
+
+            def _make_handler(command_name, func):
+                async def _handler(request: Request):
+                    if not pr.is_enabled(command_name):
+                        return JSONResponse({"ok": False, "error": f"Plugin '{command_name}' is disabled"}, status_code=403)
+                    try:
+                        payload = await request.json()
+                    except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
+                        payload = {}
+
+                    try:
+                        fn = getattr(func, "execute", func)
+                        res = fn(payload)
+                        return JSONResponse({"ok": True, "command": command_name, "result": res})
+                    except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
+                        return JSONResponse({"ok": False, "command": command_name, "error": str(exc)}, status_code=500)
+                return _handler
+
+            router.add_api_route(
+                f"/{cmd}",
+                _make_handler(cmd, plugin_fn),
+                methods=["POST"],
+                summary=f"Webhook for {cmd}",
+            )
+            if cmd.lower() != cmd:
+                router.add_api_route(
+                    f"/{cmd.lower()}",
+                    _make_handler(cmd, plugin_fn),
+                    methods=["POST"],
+                    include_in_schema=False,
+                )
+            registered += 1
+
+    if fastapi_app is not None:
+        fastapi_app.include_router(router)
+    logger.info(f"Registered {registered} FastAPI webhook endpoints")
+    return router

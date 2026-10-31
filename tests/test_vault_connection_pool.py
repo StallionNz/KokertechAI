@@ -197,6 +197,14 @@ class TestVaultPoolReuse(_TempVaultPoolTestCase):
         self.assertIsInstance(first, list)
         self.assertIsInstance(second, list)
 
+    def test_vault_wal_checkpoint_on_close(self):
+        """ANTI-FRAGILITY: _clear_connection_pool triggers TRUNCATE checkpoint when configured."""
+        import config
+        with patch.dict(config.CONFIG, {"vault_wal_checkpoint_on_close": True, "freeform_mode": True, "mock_mode": True}, clear=False):
+            with patch("vault.db.checkpoint_wal") as mock_cp:
+                vault.db._clear_connection_pool()
+                mock_cp.assert_called_once_with(mode="TRUNCATE")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -284,6 +284,21 @@ def vacuum(conn: sqlite3.Connection) -> int:
     return 0
 
 
+def quick_check(conn: sqlite3.Connection) -> int:
+    """Run non-blocking PRAGMA quick_check; and report result."""
+    cursor = conn.cursor()
+    cursor.execute("PRAGMA quick_check")
+    rows = cursor.fetchall()
+    if rows and rows[0][0] == "ok":
+        print("Vault integrity: ok")
+        return 0
+    errors = [row[0] for row in rows]
+    print(f"Vault integrity FAIL: {len(errors)} error(s):")
+    for err in errors[:10]:
+        print(f"  - {err}")
+    return 1
+
+
 def reindex_fts(conn: sqlite3.Connection) -> int:
     for fts, src in (("core_memories_fts", "core_memories"),
                      ("episodic_journal_fts", "episodic_journal")):
@@ -737,6 +752,8 @@ def main() -> int:
     parser.add_argument("--purge-journal-test-rows", action="store_true",
                         help="delete episodic_journal rows matching test-pollution "
                              "signatures (closes the consolidation re-pollution loop)")
+    parser.add_argument("--quick-check", action="store_true",
+                        help="run fast non-blocking PRAGMA quick_check integrity verification")
     args = parser.parse_args()
 
     db_path = _db_path()
@@ -757,7 +774,8 @@ def main() -> int:
         # ----------------------------------------------------------------
         other_mode = any((args.migrate_embeddings, args.purge_test_rows,
                           args.census, args.reindex_fts, args.vacuum,
-                          args.dedupe, args.purge_journal_test_rows))
+                          args.dedupe, args.purge_journal_test_rows,
+                          args.quick_check))
         retention_is_the_mode = not other_mode
 
         if args.execute and other_mode:
@@ -803,6 +821,8 @@ def main() -> int:
             rc = reindex_fts(conn)
         if args.vacuum:
             rc = vacuum(conn)
+        if args.quick_check:
+            rc = quick_check(conn)
         return rc
     finally:
         conn.close()

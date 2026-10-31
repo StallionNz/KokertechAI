@@ -71,6 +71,55 @@ class TestReadFilePlugin(unittest.TestCase):
         result = plugins.read_file.execute({'path': 'test.txt'})
         self.assertIn('hello world', result)
 
+    def test_line_slicing_range(self):
+        import plugins.read_file
+        tmp = _make_temp_workspace()
+        self.addCleanup(lambda: __import__('shutil').rmtree(tmp, ignore_errors=True))
+        fpath = os.path.join(tmp, 'multiline.txt')
+        with open(fpath, 'w', encoding='utf-8') as f:
+            for i in range(1, 11):
+                f.write(f"Line {i}\n")
+        plugins.read_file.WORKSPACE_DIR = tmp
+        result = plugins.read_file.execute({'path': 'multiline.txt', 'start_line': 3, 'end_line': 5})
+        self.assertIn("lines 3-5", result)
+        self.assertIn("3: Line 3", result)
+        self.assertIn("4: Line 4", result)
+        self.assertIn("5: Line 5", result)
+        self.assertNotIn("1: Line 1", result)
+        self.assertNotIn("6: Line 6", result)
+
+    def test_line_slicing_start_only(self):
+        import plugins.read_file
+        tmp = _make_temp_workspace()
+        self.addCleanup(lambda: __import__('shutil').rmtree(tmp, ignore_errors=True))
+        fpath = os.path.join(tmp, 'multiline.txt')
+        with open(fpath, 'w', encoding='utf-8') as f:
+            for i in range(1, 11):
+                f.write(f"Line {i}\n")
+        plugins.read_file.WORKSPACE_DIR = tmp
+        result = plugins.read_file.execute({'path': 'multiline.txt', 'start_line': 8})
+        self.assertIn("lines 8-EOF", result)
+        self.assertIn("8: Line 8", result)
+        self.assertIn("10: Line 10", result)
+        self.assertNotIn("7: Line 7", result)
+
+    def test_line_slicing_invalid_range_and_types(self):
+        import plugins.read_file
+        tmp = _make_temp_workspace()
+        self.addCleanup(lambda: __import__('shutil').rmtree(tmp, ignore_errors=True))
+        fpath = os.path.join(tmp, 'test.txt')
+        with open(fpath, 'w', encoding='utf-8') as f:
+            f.write("test content\n")
+        plugins.read_file.WORKSPACE_DIR = tmp
+
+        # Invalid reversed range
+        res1 = plugins.read_file.execute({'path': 'test.txt', 'start_line': 6, 'end_line': 2})
+        self.assertIn("cannot be greater than end_line", res1)
+
+        # Non-integer type
+        res2 = plugins.read_file.execute({'path': 'test.txt', 'start_line': 'not_an_int'})
+        self.assertIn("must be an integer", res2)
+
 
 class TestWriteFilePlugin(unittest.TestCase):
     def test_module_exports(self):

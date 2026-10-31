@@ -674,7 +674,7 @@ def create_app() -> FastAPI:
 
     @app.get("/api/v2/graph/nodes", tags=["Graph"])
     def get_graph_nodes_endpoint(limit: int = 50, offset: int = 0, query: Optional[str] = None) -> Dict[str, Any]:
-        """Fetch core memory nodes with optional filtering."""
+        """Fetch core memory nodes with optional filtering and stripped binary embeddings."""
         safe_limit = max(1, min(limit, 200))
         try:
             nodes = memory_vault.get_all_core_memories()
@@ -683,7 +683,21 @@ def create_app() -> FastAPI:
                 nodes = [n for n in nodes if q_lower in str(n.get("content", "")).lower()]
             total = len(nodes)
             sliced = nodes[offset: offset + safe_limit]
-            return {"total": total, "count": len(sliced), "nodes": sliced}
+            sanitized_nodes = []
+            for n in sliced:
+                node_copy = dict(n)
+                node_copy.pop("embedding", None)
+                try:
+                    node_copy["id"] = int(node_copy["id"]) if node_copy.get("id") is not None else 0
+                except (ValueError, TypeError):
+                    node_copy["id"] = 0
+                node_copy["node_type"] = str(node_copy.get("node_type") or "concept")
+                try:
+                    node_copy["importance"] = int(node_copy.get("importance_score") or node_copy.get("importance") or 5)
+                except (ValueError, TypeError):
+                    node_copy["importance"] = 5
+                sanitized_nodes.append(node_copy)
+            return {"total": total, "count": len(sanitized_nodes), "nodes": sanitized_nodes}
         except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError) as e:
             return {"total": 0, "count": 0, "nodes": [], "error": str(e)}
 
@@ -694,11 +708,29 @@ def create_app() -> FastAPI:
         min_weight: float = 0.0,
         limit: int = 100,
     ) -> Dict[str, Any]:
-        """Fetch relationship links across neural graph nodes."""
+        """Fetch relationship links across neural graph nodes with normalized endpoints."""
         safe_limit = max(1, min(limit, 500))
         try:
             links = memory_vault.get_memory_links(node_id=node_id, direction=direction, min_weight=min_weight)
-            return {"count": len(links[:safe_limit]), "links": links[:safe_limit]}
+            sanitized_links = []
+            for link in links[:safe_limit]:
+                l_copy = dict(link)
+                rel = l_copy.get("relation_type") or l_copy.get("relationship_type") or "RELATES_TO"
+                l_copy["relation_type"] = str(rel)
+                try:
+                    l_copy["source_id"] = int(l_copy["source_id"]) if l_copy.get("source_id") is not None else 0
+                except (ValueError, TypeError):
+                    l_copy["source_id"] = 0
+                try:
+                    l_copy["target_id"] = int(l_copy["target_id"]) if l_copy.get("target_id") is not None else 0
+                except (ValueError, TypeError):
+                    l_copy["target_id"] = 0
+                try:
+                    l_copy["weight"] = float(l_copy.get("weight", 1.0))
+                except (ValueError, TypeError):
+                    l_copy["weight"] = 1.0
+                sanitized_links.append(l_copy)
+            return {"count": len(sanitized_links), "links": sanitized_links}
         except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError) as e:
             return {"count": 0, "links": [], "error": str(e)}
 
@@ -1030,37 +1062,122 @@ def create_app() -> FastAPI:
         ]) if triples else "<li class='text-xs text-zinc-500'>No semantic triples found.</li>"
 
         return f"""
-        <div class="space-y-4 p-4">
+        <div class="space-y-4 p-4 flex flex-col h-full" x-data="window.graphVisualizer ? window.graphVisualizer() : {{}}" x-init="if (typeof initGraph === 'function') initGraph()">
             <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
-                <div class="bg-zinc-900/80 p-3 rounded-xl border border-zinc-800 text-center">
+                <div class="bg-zinc-900/80 p-3 rounded-xl border border-zinc-800 text-center shadow-sm">
                     <span class="block text-2xl font-bold text-blue-400 font-mono">{stats.node_count}</span>
                     <span class="text-[11px] uppercase tracking-wider text-zinc-500">Core Nodes</span>
                 </div>
-                <div class="bg-zinc-900/80 p-3 rounded-xl border border-zinc-800 text-center">
+                <div class="bg-zinc-900/80 p-3 rounded-xl border border-zinc-800 text-center shadow-sm">
                     <span class="block text-2xl font-bold text-purple-400 font-mono">{stats.link_count}</span>
                     <span class="text-[11px] uppercase tracking-wider text-zinc-500">Memory Links</span>
                 </div>
-                <div class="bg-zinc-900/80 p-3 rounded-xl border border-zinc-800 text-center">
+                <div class="bg-zinc-900/80 p-3 rounded-xl border border-zinc-800 text-center shadow-sm">
                     <span class="block text-2xl font-bold text-emerald-400 font-mono">{len(stats.entity_types)}</span>
                     <span class="text-[11px] uppercase tracking-wider text-zinc-500">Entity Types</span>
                 </div>
-                <div class="bg-zinc-900/80 p-3 rounded-xl border border-zinc-800 text-center">
+                <div class="bg-zinc-900/80 p-3 rounded-xl border border-zinc-800 text-center shadow-sm">
                     <span class="block text-2xl font-bold text-amber-400 font-mono">{len(stats.relationship_types)}</span>
                     <span class="text-[11px] uppercase tracking-wider text-zinc-500">Relation Types</span>
                 </div>
             </div>
-            <div class="bg-zinc-900/60 p-4 rounded-xl border border-zinc-800/80">
-                <div class="flex items-center justify-between mb-2">
-                    <h3 class="text-xs font-bold uppercase tracking-wider text-zinc-400 font-mono">Recent RDF Semantic Triples</h3>
-                    <div class="flex gap-2">
-                        <a href="/api/v2/graph/export/nodes.csv" download class="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-[11px] text-zinc-300 font-mono border border-zinc-700 transition-colors flex items-center gap-1">
+
+            <!-- Interactive Force-Directed Canvas + Detail Inspector -->
+            <div class="bg-zinc-950/90 rounded-2xl border border-zinc-800/80 overflow-hidden relative flex flex-col lg:flex-row shadow-2xl min-h-[460px]">
+                <!-- Canvas Viewport -->
+                <div class="flex-1 relative overflow-hidden bg-black/40 min-h-[350px]">
+                    <canvas id="graph-canvas" class="w-full h-full block cursor-grab active:cursor-grabbing"></canvas>
+                    
+                    <!-- Floating Type Filter Pills -->
+                    <div class="absolute top-3 left-3 flex flex-wrap items-center gap-1.5 bg-zinc-900/95 backdrop-blur-md px-3 py-1.5 rounded-xl border border-zinc-800 text-[11px] font-mono shadow-lg">
+                        <span class="text-zinc-500 font-semibold mr-1">Filter:</span>
+                        <button type="button" @click="toggleType('concept')" :class="activeTypes && activeTypes.includes('concept') ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40' : 'text-zinc-600 border-zinc-800/80'" class="px-2 py-0.5 rounded border transition-all">Concept</button>
+                        <button type="button" @click="toggleType('system')" :class="activeTypes && activeTypes.includes('system') ? 'bg-indigo-500/20 text-indigo-400 border-indigo-500/40' : 'text-zinc-600 border-zinc-800/80'" class="px-2 py-0.5 rounded border transition-all">System</button>
+                        <button type="button" @click="toggleType('entity')" :class="activeTypes && activeTypes.includes('entity') ? 'bg-pink-500/20 text-pink-400 border-pink-500/40' : 'text-zinc-600 border-zinc-800/80'" class="px-2 py-0.5 rounded border transition-all">Entity</button>
+                        <button type="button" @click="toggleType('episodic')" :class="activeTypes && activeTypes.includes('episodic') ? 'bg-amber-500/20 text-amber-400 border-amber-500/40' : 'text-zinc-600 border-zinc-800/80'" class="px-2 py-0.5 rounded border transition-all">Episodic</button>
+                    </div>
+
+                    <!-- Floating View Controls -->
+                    <div class="absolute bottom-3 left-3 flex items-center gap-1 bg-zinc-900/95 backdrop-blur-md px-2 py-1 rounded-xl border border-zinc-800 text-xs font-mono shadow-lg">
+                        <button type="button" @click="zoomIn()" class="w-6 h-6 rounded hover:bg-zinc-800 text-zinc-300 font-bold" title="Zoom In">+</button>
+                        <button type="button" @click="zoomOut()" class="w-6 h-6 rounded hover:bg-zinc-800 text-zinc-300 font-bold" title="Zoom Out">-</button>
+                        <button type="button" @click="resetView()" class="px-2 h-6 rounded hover:bg-zinc-800 text-[11px] text-zinc-400" title="Reset View">Reset</button>
+                    </div>
+
+                    <!-- Loading / Error Overlay -->
+                    <div x-show="loading" class="absolute inset-0 bg-zinc-950/80 flex items-center justify-center text-xs font-mono text-zinc-400">
+                        <div class="flex items-center gap-2">
+                            <span class="animate-spin text-purple-400">🌀</span>
+                            <span>Simulating Neural Memory Topology...</span>
+                        </div>
+                    </div>
+                    <div x-show="error" class="absolute inset-0 bg-zinc-950/90 flex items-center justify-center text-xs font-mono text-red-400 p-4 text-center" x-text="error"></div>
+                </div>
+
+                <!-- Node Inspector Sidebar -->
+                <div class="w-full lg:w-80 bg-zinc-900/90 border-t lg:border-t-0 lg:border-l border-zinc-800 p-4 flex flex-col justify-between">
+                    <div>
+                        <div class="flex items-center justify-between pb-3 border-b border-zinc-800/80 mb-3">
+                            <span class="text-xs font-bold uppercase tracking-wider text-zinc-400 font-mono">Node Inspector</span>
+                            <span x-show="selectedNode" class="text-xs font-mono text-purple-400 font-semibold" x-text="'#' + (selectedNode ? selectedNode.id : '')"></span>
+                        </div>
+                        <template x-if="selectedNode">
+                            <div class="space-y-3">
+                                <div>
+                                    <span class="text-[10px] uppercase font-bold font-mono px-2 py-0.5 rounded"
+                                          :class="typeBadgeClass ? typeBadgeClass(selectedNode.node_type) : ''"
+                                          x-text="selectedNode.node_type"></span>
+                                </div>
+                                <div>
+                                    <h4 class="text-[10px] uppercase font-mono text-zinc-500 font-semibold mb-1">Content</h4>
+                                    <p class="text-xs text-zinc-200 bg-zinc-950/80 p-2.5 rounded-lg border border-zinc-800/80 font-mono leading-relaxed max-h-32 overflow-y-auto" x-text="selectedNode.content"></p>
+                                </div>
+                                <div class="grid grid-cols-2 gap-2 text-xs font-mono">
+                                    <div class="bg-zinc-950/60 p-2 rounded border border-zinc-800/60">
+                                        <span class="text-zinc-500 text-[10px] block">Importance</span>
+                                        <span class="text-emerald-400 font-bold" x-text="selectedNode.importance + '/10'"></span>
+                                    </div>
+                                    <div class="bg-zinc-950/60 p-2 rounded border border-zinc-800/60">
+                                        <span class="text-zinc-500 text-[10px] block">Connected Links</span>
+                                        <span class="text-purple-400 font-bold" x-text="selectedNodeNeighbors ? selectedNodeNeighbors.length : 0"></span>
+                                    </div>
+                                </div>
+                                <div x-show="selectedNodeNeighbors && selectedNodeNeighbors.length > 0">
+                                    <h4 class="text-[10px] uppercase font-mono text-zinc-500 font-semibold mb-1">Relationships</h4>
+                                    <div class="space-y-1 max-h-28 overflow-y-auto">
+                                        <template x-for="link in selectedNodeNeighbors" :key="link.id">
+                                            <div class="text-[10px] font-mono p-1 rounded bg-zinc-950/50 border border-zinc-800/40 text-zinc-300 flex items-center justify-between">
+                                                <span class="text-purple-400 font-semibold" x-text="link.relation_type"></span>
+                                                <span class="text-zinc-500" x-text="'#' + (link.sourceId === selectedNode.id ? link.targetId : link.sourceId)"></span>
+                                            </div>
+                                        </template>
+                                    </div>
+                                </div>
+                            </div>
+                        </template>
+                        <template x-if="!selectedNode">
+                            <div class="py-12 text-center text-zinc-500 font-mono text-xs">
+                                <span class="text-2xl block mb-2">🔍</span>
+                                <p>Click any node in the canvas to inspect content and relations.</p>
+                            </div>
+                        </template>
+                    </div>
+
+                    <!-- Actions / CSV Download Links -->
+                    <div class="pt-3 border-t border-zinc-800/80 flex items-center justify-between text-[11px] font-mono mt-4">
+                        <a href="/api/v2/graph/export/nodes.csv" download class="text-blue-400 hover:text-blue-300 transition-colors flex items-center gap-1">
                             <span>📥</span> <span>Nodes CSV</span>
                         </a>
-                        <a href="/api/v2/graph/export/edges.csv" download class="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-[11px] text-zinc-300 font-mono border border-zinc-700 transition-colors flex items-center gap-1">
+                        <a href="/api/v2/graph/export/edges.csv" download class="text-purple-400 hover:text-purple-300 transition-colors flex items-center gap-1">
                             <span>📥</span> <span>Edges CSV</span>
                         </a>
                     </div>
                 </div>
+            </div>
+
+            <!-- Recent Triples List -->
+            <div class="bg-zinc-900/60 p-4 rounded-xl border border-zinc-800/80">
+                <h3 class="text-xs font-bold uppercase tracking-wider text-zinc-400 font-mono mb-2">Recent RDF Semantic Triples</h3>
                 <ul class="space-y-1">{triple_items}</ul>
             </div>
         </div>
@@ -1100,6 +1217,13 @@ def create_app() -> FastAPI:
         from starlette.staticfiles import StaticFiles
         app.mount("/static", StaticFiles(directory=static_path), name="static")
 
+    # Wire Webhook Plugin routes (EXT-19)
+    try:
+        import plugins.webhook as webhook_plugin
+        webhook_plugin.register_fastapi(app)
+    except (ImportError, RuntimeError, AttributeError, TypeError, ValueError, OSError) as wh_err:
+        logger.debug(f"FastAPI webhook registration skipped: {wh_err}")
+
     return app
 
 
@@ -1127,6 +1251,7 @@ def _render_dashboard_html() -> str:
     <script src="/static/vendor/htmx.min.js"></script>
     <script>window.htmx || document.write('<script src="https://unpkg.com/htmx.org@1.9.10"><\\/script>')</script>
     <script defer src="/static/vendor/alpine.min.js" onerror="var s=document.createElement('script');s.defer=true;s.src='https://unpkg.com/alpinejs@3.x.x/dist/cdn.min.js';document.head.appendChild(s)"></script>
+    <script src="/static/vendor/graph_visualizer.js"></script>
     <script>
         tailwind.config = {{
             darkMode: 'class',
@@ -1168,20 +1293,37 @@ def _render_dashboard_html() -> str:
                     // 2. Assistant streaming container
                     this.streaming = true;
                     const botDiv = document.createElement('div');
-                    botDiv.className = 'flex justify-start mb-6 animate-fade-in';
+                    botDiv.className = 'flex justify-start mb-6 animate-fade-in assistant-turn';
                     botDiv.innerHTML = `
                         <div class="max-w-[85%] bg-zinc-800/90 text-zinc-100 px-5 py-4 rounded-2xl rounded-tl-sm shadow-lg border border-zinc-700/50">
-                            <div class="flex items-center gap-2 mb-2 text-xs text-zinc-400 font-mono">
-                                <span class="h-2 w-2 rounded-full bg-emerald-400 animate-pulse"></span>
-                                <span class="badge-label">{model_name} (Streaming)</span>
+                            <div class="flex items-center justify-between mb-2 text-xs text-zinc-400 font-mono">
+                                <div class="flex items-center gap-2">
+                                    <span class="h-2 w-2 rounded-full bg-emerald-400 animate-pulse"></span>
+                                    <span class="badge-label">{model_name} (Streaming)</span>
+                                </div>
+                                <button type="button" class="copy-btn hidden px-2 py-0.5 rounded text-[11px] bg-zinc-700/60 hover:bg-zinc-600 text-zinc-300 transition-colors" title="Copy response">Copy</button>
                             </div>
+                            <details class="think-card hidden mb-3 bg-zinc-900/90 border border-amber-500/30 rounded-xl p-3 text-xs font-mono text-amber-200/90" open>
+                                <summary class="cursor-pointer font-bold text-amber-400 flex items-center gap-2 select-none">
+                                    <span>💭</span> <span>Reasoning Trace</span>
+                                    <span class="think-badge px-1.5 py-0.5 rounded bg-amber-500/20 text-[10px]">thinking...</span>
+                                </summary>
+                                <div class="think-body mt-2 whitespace-pre-wrap text-zinc-400 font-sans leading-relaxed"></div>
+                            </details>
                             <div class="stream-body whitespace-pre-wrap leading-relaxed text-[15px]"></div>
                         </div>`;
                     chatBox.appendChild(botDiv);
                     const bodyEl = botDiv.querySelector('.stream-body');
                     const pulseEl = botDiv.querySelector('.animate-pulse');
                     const badgeEl = botDiv.querySelector('.badge-label');
+                    const copyBtn = botDiv.querySelector('.copy-btn');
+                    const thinkCard = botDiv.querySelector('.think-card');
+                    const thinkBody = botDiv.querySelector('.think-body');
+                    const thinkBadge = botDiv.querySelector('.think-badge');
                     chatBox.scrollTop = chatBox.scrollHeight;
+
+                    let inThink = false;
+                    let finalReply = '';
 
                     try {{
                         const resp = await fetch('/api/v2/chat/stream', {{
@@ -1209,7 +1351,20 @@ def _render_dashboard_html() -> str:
                                     try {{
                                         const parsed = JSON.parse(clean.slice(6));
                                         if (parsed.token) {{
-                                            bodyEl.textContent += parsed.token;
+                                            const tok = parsed.token;
+                                            if (tok.includes('<think>')) {{
+                                                inThink = true;
+                                                thinkCard.classList.remove('hidden');
+                                            }} else if (tok.includes('</think>')) {{
+                                                inThink = false;
+                                                thinkCard.removeAttribute('open');
+                                                if (thinkBadge) thinkBadge.textContent = 'completed';
+                                            }} else if (inThink) {{
+                                                thinkBody.textContent += tok;
+                                            }} else {{
+                                                bodyEl.textContent += tok;
+                                                finalReply += tok;
+                                            }}
                                             chatBox.scrollTop = chatBox.scrollHeight;
                                         }} else if (parsed.error) {{
                                             bodyEl.textContent += ' [Error: ' + parsed.error + ']';
@@ -1224,6 +1379,14 @@ def _render_dashboard_html() -> str:
                         this.streaming = false;
                         if (pulseEl) pulseEl.classList.remove('animate-pulse');
                         if (badgeEl) badgeEl.textContent = {model_name_js};
+                        if (copyBtn) {{
+                            copyBtn.classList.remove('hidden');
+                            copyBtn.onclick = () => {{
+                                navigator.clipboard.writeText(finalReply || bodyEl.textContent);
+                                copyBtn.textContent = 'Copied!';
+                                setTimeout(() => {{ copyBtn.textContent = 'Copy'; }}, 2000);
+                            }};
+                        }}
                         chatBox.scrollTop = chatBox.scrollHeight;
                     }}
                 }}
