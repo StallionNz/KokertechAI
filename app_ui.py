@@ -814,6 +814,27 @@ class AppUIMixin:
                 else:
                     self.log_to_audit("⚠️ Code sandbox execution handler not available")
             return
+        if url_str.startswith("kokertech-export-mermaid://"):
+            block_id = url_str.split("://", 1)[-1]
+            code = getattr(self, "_code_blocks", {}).get(block_id, "")
+            if code:
+                try:
+                    QApplication.clipboard().setText(code)
+                except (RuntimeError, AttributeError):
+                    # clipboard unavailable fallback
+                    pass
+                try:
+                    out_path = os.path.join(WORKSPACE_DIR, f"mermaid_{block_id}.mmd")
+                    with open(out_path, "w", encoding="utf-8") as f:
+                        f.write(code)
+                    self.log_to_audit(f"📊 Exported Mermaid diagram to {out_path} and copied to clipboard")
+                except (OSError, RuntimeError) as e:
+                    self.log_to_audit(f"📊 Copied Mermaid diagram to clipboard (file save failed: {e})")
+                if hasattr(self, "statusBar") and callable(getattr(self, "statusBar", None)):
+                    sb = self.statusBar()
+                    if sb and hasattr(sb, "showMessage"):
+                        sb.showMessage("📊 Mermaid diagram exported and copied to clipboard!", 3000)
+            return
         # Re-open external URLs (preserves pre-Stop-button behavior).
         if url_str and url_str not in ("", "#"):
             try:

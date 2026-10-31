@@ -11,6 +11,7 @@ to local subprocess when Docker is unavailable.
 import os
 import subprocess
 import sys
+import threading
 import time
 from typing import Optional, List, Dict, Tuple, Any
 
@@ -75,20 +76,53 @@ class ExecutionResult:
         return "\n".join(parts)
 
 
-def is_docker_available():
+_DOCKER_AVAILABLE_CACHE: Optional[bool] = None
+_DOCKER_CACHE_TIMESTAMP: float = 0.0
+_DOCKER_CACHE_LOCK = threading.Lock()
+_DOCKER_CACHE_TTL: float = 30.0
+
+
+def _reset_docker_cache() -> None:
+    """Reset the Docker availability TTL cache (used by unit tests)."""
+    global _DOCKER_AVAILABLE_CACHE, _DOCKER_CACHE_TIMESTAMP
+    with _DOCKER_CACHE_LOCK:
+        _DOCKER_AVAILABLE_CACHE = None
+        _DOCKER_CACHE_TIMESTAMP = 0.0
+
+
+def is_docker_available(force_refresh: bool = False) -> bool:
     """
-    Check if Docker daemon is running and accessible.
+    Check if Docker daemon is running and accessible with a 30-second TTL cache.
 
     Returns True if 'import docker' succeeds and client.ping() works,
     False otherwise (ImportError or ping failure).
     """
+    global _DOCKER_AVAILABLE_CACHE, _DOCKER_CACHE_TIMESTAMP
+    now = time.monotonic()
+    with _DOCKER_CACHE_LOCK:
+        if (
+            not force_refresh
+            and _DOCKER_AVAILABLE_CACHE is not None
+            and (now - _DOCKER_CACHE_TIMESTAMP) < _DOCKER_CACHE_TTL
+        ):
+            return _DOCKER_AVAILABLE_CACHE
+
+    available = False
     try:
         import docker
         client = docker.from_env()
         client.ping()
-        return True
+        available = True
+    except (ImportError, RuntimeError, AttributeError, TypeError, ValueError, OSError):
+        available = False
     except Exception:
-        return False
+        available = False
+
+    with _DOCKER_CACHE_LOCK:
+        _DOCKER_AVAILABLE_CACHE = available
+        _DOCKER_CACHE_TIMESTAMP = time.monotonic()
+
+    return available
 
 
 def _try_pull_image(client, image):

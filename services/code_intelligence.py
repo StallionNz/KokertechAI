@@ -338,10 +338,13 @@ class CodeIntelligence:
                     continue
                 data = obj.get("data", {})
                 sub = data.get("submatches", [{}])[0]
+                full_line = data.get("lines", {}).get("text", "").rstrip("\r\n")
+                match_text = sub.get("match", {}).get("text", "")
                 out.append({
                     "path": data.get("path", {}).get("text", ""),
                     "line": data.get("line_number", 0),
-                    "text": sub.get("match", {}).get("text", ""),
+                    "text": full_line if full_line else match_text,
+                    "match": match_text,
                 })
             return out
         except (OSError, RuntimeError, ValueError, KeyError, IndexError, AttributeError):

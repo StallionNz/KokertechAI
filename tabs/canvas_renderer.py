@@ -228,13 +228,21 @@ class CanvasBlockRenderer:
         display_lang = lang.upper() if lang else "CODE"
         escaped_code = escape_message_html(code)
 
-        # Actions: Copy button is always available; Run button for executable langs
+        # Actions: Copy button is always available; Run button for executable langs; Export for mermaid
         run_btn = ""
         if lang in EXECUTABLE_LANGUAGES:
             run_btn = (
                 f"<a href='kokertech-run-code://{block_id}' style='"
                 f"color: #10B981; font-weight: bold; text-decoration: none; margin-left: 10px;'>"
                 f"⚡ Run in Sandbox</a>"
+            )
+
+        mermaid_btn = ""
+        if lang == "mermaid":
+            mermaid_btn = (
+                f"<a href='kokertech-export-mermaid://{block_id}' style='"
+                f"color: #EC4899; font-weight: bold; text-decoration: none; margin-left: 10px;'>"
+                f"📊 Export Diagram</a>"
             )
 
         copy_btn = (
@@ -250,7 +258,7 @@ class CanvasBlockRenderer:
             f"<div style='padding: 5px 12px; background-color: rgba(255, 255, 255, 0.05); "
             f"border-bottom: 1px solid rgba(255, 255, 255, 0.08); font-size: 8pt;'>"
             f"<span style='color: #9CA3AF; font-weight: bold; letter-spacing: 0.5px;'>{display_lang}</span>"
-            f"<span style='float: right;'>{copy_btn}{run_btn}</span>"
+            f"<span style='float: right;'>{copy_btn}{run_btn}{mermaid_btn}</span>"
             f"</div>"
             # Body
             f"<pre style='margin: 0; padding: 10px 14px; font-family: Consolas, monospace; "

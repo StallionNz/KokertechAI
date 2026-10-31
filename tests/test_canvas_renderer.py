@@ -86,6 +86,16 @@ class TestCanvasBlockRenderer(unittest.TestCase):
         self.assertNotIn("kokertech-run-code://", out)
         self.assertIn("JSON", out)
 
+    def test_mermaid_code_block_export_link(self):
+        """ANTI-FRAGILITY: Mermaid blocks emit kokertech-export-mermaid:// action link."""
+        registry = {}
+        raw = "```mermaid\ngraph TD\nA-->B\n```"
+        out = CanvasBlockRenderer.render_assistant_content(raw, registry)
+        block_id = "cb_1"
+        self.assertIn(f"href='kokertech-export-mermaid://{block_id}'", out)
+        self.assertIn(f"href='kokertech-copy-code://{block_id}'", out)
+        self.assertIn("Export Diagram", out)
+
     def test_format_mode2_canvas(self):
         from sub_agents import format_mode2_canvas
         mode2_res = {

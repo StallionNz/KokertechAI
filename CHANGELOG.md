@@ -4,6 +4,32 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 
 ---
 
+## [0.29.0] - 2026-11-01 — Sprint 17: Core Plugin Tooling & Canvas Mermaid Export
+
+- **Write File Append Mode & Auto-Backup (`plugins/write_file.py`) [EXT-20]**:
+  - Added support for `"mode": "append"` allowing coding agents to append logs, entries, or code blocks without re-writing entire multi-megabyte files.
+  - Added automatic `.bak` backup file creation when overwriting existing files, preventing accidental data loss during multi-turn refactors.
+  - Verified with 2 dedicated unit tests in `tests/test_plugin_execute.py`.
+- **List Files Glob Pattern Matching & Pagination (`plugins/list_files.py`) [EXT-21, ENH-14]**:
+  - Added `pattern` glob filtering (`fnmatch`) to discover specific file types (e.g. `*.py`, `*.json`) across large workspace directories.
+  - Added `limit` and `offset` pagination to bound output size and prevent context window exhaustion.
+  - Fixed unhandled bare exception to explicit error tuple.
+  - Verified with 2 dedicated unit tests in `tests/test_plugin_execute.py`.
+- **Rename File Collision Guard & Overwrite Option (`plugins/rename_file.py`) [ENH-13]**:
+  - Added target collision check rejecting destination overwrites unless `"overwrite": true` is explicitly provided.
+  - Uses atomic `os.replace` when overwrite is enabled to ensure cross-platform safety on Windows.
+  - Verified with 2 collision and overwrite unit tests in `tests/test_plugin_execute.py`.
+- **Web Search Configurable Max Results (`plugins/search_web.py`) [EXT-23]**:
+  - Added `max_results` parameter (clamped 1..20, default 3) for controlling DuckDuckGo search result volume.
+  - Enhanced snippet and title extraction with graceful fallback for headless environments.
+  - Verified with unit test in `tests/test_plugin_execute.py`.
+- **Canvas Mermaid Diagram Export (`tabs/canvas_renderer.py`, `app_ui.py`) [EXT-25]**:
+  - Rendered `📊 Export Diagram` action link for `mermaid` language code blocks.
+  - Wired `kokertech-export-mermaid://` link handler in `app_ui.py` to copy diagram source code to clipboard and persist to `workspace/mermaid_<block_id>.mmd`.
+  - Verified with dedicated unit test in `tests/test_canvas_renderer.py`.
+
+---
+
 ## [0.28.0] - 2026-11-01 — Sprint 16: CLI Power Tools (Python Framework Detection, MCP Suite & Benchmark Probe)
 
 - **Python Framework Detection in CLI Project Context (`cli/project_context.py`) [EXT-3]**:

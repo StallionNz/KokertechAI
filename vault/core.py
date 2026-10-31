@@ -17,6 +17,7 @@ import re
 import sqlite3
 import sys
 import threading
+from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -42,7 +43,7 @@ logger = get_logger(name="MemoryVault.Core")
 _model_state: dict = {"model": None, "load_attempted": False}
 _embedding_lock = threading.RLock()
 _EMBEDDING_CACHE_MAX = 128
-_embedding_cache: dict = {}
+_embedding_cache: OrderedDict[str, list[float]] = OrderedDict()
 _EMBEDDING_DIM = int(CONFIG.get("embedding_dim", 384))
 _vector_cache_lock = threading.Lock()
 
@@ -102,13 +103,14 @@ def _get_embedding(text: str) -> Optional[list]:
     if np is None:
         return None
     cache_key = text[:2000]
-    mv = _get_mv()
-    lock = getattr(mv, "_embedding_lock", _embedding_lock) if mv else _embedding_lock
-    cache = getattr(mv, "_embedding_cache", _embedding_cache) if mv else _embedding_cache
-    get_model_fn = getattr(mv, "_get_model", _get_model) if mv else _get_model
+    lock = _embedding_lock
+    cache = _embedding_cache
+    get_model_fn = _get_model
 
     with lock:
         if cache_key in cache:
+            if hasattr(cache, "move_to_end"):
+                cache.move_to_end(cache_key)
             return cache[cache_key]
 
         model = get_model_fn()
@@ -122,12 +124,21 @@ def _get_embedding(text: str) -> Optional[list]:
                 emb_list = list(emb)
             max_cache = CONFIG.get("embedding_cache_max", _EMBEDDING_CACHE_MAX)
             if len(cache) >= max_cache:
-                cache.pop(next(iter(cache)))
+                if hasattr(cache, "popitem"):
+                    cache.popitem(last=False)
+                else:
+                    cache.pop(next(iter(cache)))
             cache[cache_key] = emb_list
+            if hasattr(cache, "move_to_end"):
+                cache.move_to_end(cache_key)
             return emb_list
         except (OSError, ValueError, RuntimeError, TypeError, KeyError) as e:
             logger.warning(f"Embedding failed: {e}")
             return None
+
+
+# Public alias for external and test access
+get_embedding = _get_embedding
 
 
 def _encode_embedding(emb) -> bytes:

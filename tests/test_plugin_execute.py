@@ -164,6 +164,34 @@ class TestWriteFilePlugin(unittest.TestCase):
         result = plugins.write_file.execute({'filename': 'out2.txt', 'content': 'world'})
         self.assertIn('Success', result)
 
+    def test_append_mode(self):
+        """ANTI-FRAGILITY: WRITE_FILE with mode='append' appends to existing file."""
+        import plugins.write_file
+        tmp = _make_temp_workspace()
+        self.addCleanup(lambda: __import__('shutil').rmtree(tmp, ignore_errors=True))
+        plugins.write_file.WORKSPACE_DIR = tmp
+        plugins.write_file.execute({'path': 'log.txt', 'content': 'line 1\n'})
+        res = plugins.write_file.execute({'path': 'log.txt', 'content': 'line 2\n', 'mode': 'append'})
+        self.assertIn('appended to', res)
+        with open(os.path.join(tmp, 'log.txt'), encoding='utf-8') as f:
+            self.assertEqual(f.read(), 'line 1\nline 2\n')
+
+    def test_auto_backup_on_overwrite(self):
+        """ANTI-FRAGILITY: WRITE_FILE with mode='overwrite' creates .bak before replacing."""
+        import plugins.write_file
+        tmp = _make_temp_workspace()
+        self.addCleanup(lambda: __import__('shutil').rmtree(tmp, ignore_errors=True))
+        plugins.write_file.WORKSPACE_DIR = tmp
+        plugins.write_file.execute({'path': 'data.txt', 'content': 'initial state'})
+        res = plugins.write_file.execute({'path': 'data.txt', 'content': 'updated state', 'mode': 'overwrite'})
+        self.assertIn('backup saved to', res)
+        bak_path = os.path.join(tmp, 'data.txt.bak')
+        self.assertTrue(os.path.isfile(bak_path))
+        with open(bak_path, encoding='utf-8') as f:
+            self.assertEqual(f.read(), 'initial state')
+        with open(os.path.join(tmp, 'data.txt'), encoding='utf-8') as f:
+            self.assertEqual(f.read(), 'updated state')
+
 
 class TestDeleteFilePlugin(unittest.TestCase):
     def test_module_exports(self):
@@ -213,6 +241,35 @@ class TestListFilesPlugin(unittest.TestCase):
         self.assertIn('a.txt', result)
         self.assertIn('b.py', result)
 
+    def test_glob_pattern_filtering(self):
+        """ANTI-FRAGILITY: LIST_FILES filters items matching glob pattern."""
+        import plugins.list_files
+        tmp = _make_temp_workspace()
+        self.addCleanup(lambda: __import__('shutil').rmtree(tmp, ignore_errors=True))
+        for fname in ('test_one.py', 'test_two.py', 'readme.md', 'data.json'):
+            with open(os.path.join(tmp, fname), 'w') as f:
+                f.write('')
+        plugins.list_files.WORKSPACE_DIR = tmp
+        result = plugins.list_files.execute({'path': '', 'pattern': '*.py'})
+        self.assertIn('test_one.py', result)
+        self.assertIn('test_two.py', result)
+        self.assertNotIn('readme.md', result)
+        self.assertNotIn('data.json', result)
+
+    def test_pagination_limit_and_offset(self):
+        """ANTI-FRAGILITY: LIST_FILES respects limit and offset parameters."""
+        import plugins.list_files
+        tmp = _make_temp_workspace()
+        self.addCleanup(lambda: __import__('shutil').rmtree(tmp, ignore_errors=True))
+        for i in range(5):
+            with open(os.path.join(tmp, f'item_{i}.txt'), 'w') as f:
+                f.write('')
+        plugins.list_files.WORKSPACE_DIR = tmp
+        result = plugins.list_files.execute({'path': '', 'limit': 2, 'offset': 1})
+        self.assertIn('showing 2', result)
+        self.assertIn('offset 1', result)
+        self.assertIn('limit 2', result)
+
 
 class TestRenameFilePlugin(unittest.TestCase):
     def test_module_exports(self):
@@ -243,6 +300,38 @@ class TestRenameFilePlugin(unittest.TestCase):
         self.assertIn('Success', result)
         self.assertFalse(os.path.exists(os.path.join(tmp, 'old.txt')))
         self.assertTrue(os.path.isfile(os.path.join(tmp, 'new.txt')))
+
+    def test_collision_without_overwrite_fails(self):
+        """ANTI-FRAGILITY: RENAME_FILE rejects moving onto an existing target without overwrite=True."""
+        import plugins.rename_file
+        tmp = _make_temp_workspace()
+        self.addCleanup(lambda: __import__('shutil').rmtree(tmp, ignore_errors=True))
+        with open(os.path.join(tmp, 'file_a.txt'), 'w') as f:
+            f.write('alpha')
+        with open(os.path.join(tmp, 'file_b.txt'), 'w') as f:
+            f.write('beta')
+        plugins.rename_file.WORKSPACE_DIR = tmp
+        res = plugins.rename_file.execute({'source': 'file_a.txt', 'destination': 'file_b.txt'})
+        self.assertIn('already exists', res)
+        # Ensure original files remain intact
+        with open(os.path.join(tmp, 'file_b.txt')) as f:
+            self.assertEqual(f.read(), 'beta')
+
+    def test_collision_with_overwrite_succeeds(self):
+        """ANTI-FRAGILITY: RENAME_FILE overwrites target when overwrite=True."""
+        import plugins.rename_file
+        tmp = _make_temp_workspace()
+        self.addCleanup(lambda: __import__('shutil').rmtree(tmp, ignore_errors=True))
+        with open(os.path.join(tmp, 'file_a.txt'), 'w') as f:
+            f.write('alpha')
+        with open(os.path.join(tmp, 'file_b.txt'), 'w') as f:
+            f.write('beta')
+        plugins.rename_file.WORKSPACE_DIR = tmp
+        res = plugins.rename_file.execute({'source': 'file_a.txt', 'destination': 'file_b.txt', 'overwrite': True})
+        self.assertIn('Successfully replaced', res)
+        self.assertFalse(os.path.exists(os.path.join(tmp, 'file_a.txt')))
+        with open(os.path.join(tmp, 'file_b.txt')) as f:
+            self.assertEqual(f.read(), 'alpha')
 
 
 class TestStoreMemoryPlugin(unittest.TestCase):
@@ -489,6 +578,27 @@ class TestSearchWebPlugin(unittest.TestCase):
         from plugins.search_web import execute
         result = execute({'query': 'something'})
         self.assertIn('No clear results', result)
+
+    @patch('requests.get')
+    @patch('plugins.search_web.BeautifulSoup')
+    def test_max_results_parameter(self, mock_bs, mock_get):
+        """ANTI-FRAGILITY: SEARCH_WEB caps returned snippets by max_results."""
+        mock_get.return_value = MagicMock(status_code=200, text='<html></html>')
+        mock_soup = MagicMock()
+        items = []
+        for i in range(5):
+            m = MagicMock()
+            m.text = f'Result {i+1}'
+            items.append(m)
+        mock_soup.find_all.return_value = items
+        mock_bs.return_value = mock_soup
+        from plugins.search_web import execute
+        result = execute({'query': 'test', 'max_results': 2})
+        lines = result.splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn('Result 1', result)
+        self.assertIn('Result 2', result)
+        self.assertNotIn('Result 3', result)
 
 
 class TestClassifyIntentPlugin(unittest.TestCase):

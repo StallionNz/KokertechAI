@@ -4,9 +4,9 @@ from config import WORKSPACE_DIR, is_within_workspace
 
 PLUGIN_METADATA = {
     "name": "Rename File",
-    "description": "Renames or moves a file/folder within the workspace",
-    "version": "1.0.0",
-    "tags": ["filesystem", "workspace", "rename", "move"],
+    "description": "Renames or moves a file/folder within the workspace with collision protection and optional overwrite",
+    "version": "1.1.0",
+    "tags": ["filesystem", "workspace", "rename", "move", "replace"],
     "author": "KokertechAI",
     "requires": [],
     "permissions": ['fs_write']
@@ -16,12 +16,14 @@ COMMAND_NAME = "RENAME_FILE"
 SCHEMA = {
     "action": "RENAME_FILE",
     "source": "<current file/folder path>",
-    "destination": "<new file/folder name or path>"
+    "destination": "<new file/folder name or path>",
+    "overwrite": "<optional boolean, default false>"
 }
 
 def execute(intent_json):
     src = intent_json.get("source")
     dst = intent_json.get("destination")
+    overwrite = bool(intent_json.get("overwrite", False))
     
     if not src or not dst:
         return "❌ Missing 'source' or 'destination' parameters."
@@ -44,10 +46,17 @@ def execute(intent_json):
         
     if not os.path.exists(full_src):
         return f"❌ Source not found: {full_src}"
+
+    if os.path.exists(full_dst) and not overwrite:
+        return f"❌ Destination already exists: {full_dst}. Pass 'overwrite': true to replace."
         
     try:
         os.makedirs(os.path.dirname(full_dst), exist_ok=True)
-        os.rename(full_src, full_dst)
-        return f"✅ Successfully renamed to {full_dst}"
+        if overwrite:
+            os.replace(full_src, full_dst)
+            return f"✅ Successfully replaced {full_dst} with {full_src}"
+        else:
+            os.rename(full_src, full_dst)
+            return f"✅ Successfully renamed to {full_dst}"
     except (OSError, ValueError, RuntimeError, TypeError) as e:
-        return f"❌ Rename error: {str(e)}"
+        return f"❌ Rename error: {str(e)}"

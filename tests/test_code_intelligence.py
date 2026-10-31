@@ -174,6 +174,23 @@ class TestSearchCode(unittest.TestCase):
         self.assertEqual(results[0]["path"], "a.py")
         self.assertEqual(results[0]["line"], 2)
 
+    def test_search_with_ripgrep_extracts_full_line_text(self):
+        """ANTI-FRAGILITY: Ripgrep search extracts complete line text matching re fallback [ENH-6]."""
+        fake_json_line = (
+            '{"type":"match","data":{"path":{"text":"service.py"},'
+            '"line_number":42,"lines":{"text":"    result = beta(123)\\n"},'
+            '"submatches":[{"match":{"text":"beta"}}]}}'
+        )
+        mock_proc = MagicMock(returncode=0, stdout=fake_json_line + "\n", stderr="")
+        with patch("services.code_intelligence.run_with_limits", return_value=mock_proc):
+            self.ci._rg_path = shutil.which("rg") or "/usr/bin/rg"
+            results = self.ci.search_code("beta")
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["path"], "service.py")
+        self.assertEqual(results[0]["line"], 42)
+        self.assertEqual(results[0]["text"], "    result = beta(123)")
+        self.assertEqual(results[0]["match"], "beta")
+
 
     def test_search_skips_binary_files(self):
         """Sprint 16 polish: null-byte probe in first 8KB skips binary files."""

@@ -26,7 +26,7 @@ import threading
 from contextlib import contextmanager
 from typing import Optional, Union
 import re
-from collections import defaultdict, deque
+from collections import defaultdict, deque, OrderedDict
 
 
 try:
@@ -85,7 +85,7 @@ except (ImportError, AttributeError):
 _session_lock = threading.Lock()
 _embedding_lock = threading.RLock()
 _EMBEDDING_CACHE_MAX = 128
-_embedding_cache: dict = {}
+_embedding_cache: OrderedDict = OrderedDict()
 _FTS_SYNC_ENABLED = True
 _GRAPHRAG_ENABLED = True
 _graph_extraction_count = 0
@@ -673,7 +673,7 @@ def _get_embedding(text: str) -> Optional[list]:
     cache_key = text[:2000]
     with _embedding_lock:
         if cache_key in _embedding_cache:
-            return _embedding_cache[cache_key]
+            getattr(_embedding_cache, "move_to_end", lambda k: None)(cache_key); return _embedding_cache[cache_key]
         if _model_state.get("prewarming") and not _model_state.get("load_attempted") and not hasattr(_get_model, "_mock_name"):
             return None
         model = _get_model()
@@ -688,8 +688,8 @@ def _get_embedding(text: str) -> Optional[list]:
             with _embedding_lock:
                 max_cache = CONFIG.get("embedding_cache_max", _EMBEDDING_CACHE_MAX)
                 if len(_embedding_cache) >= max_cache:
-                    # Evict oldest by insertion order (Python 3.7+ dict order)
-                    _embedding_cache.pop(next(iter(_embedding_cache)))
+                    # Evict least recently used (popitem last=False)
+                    _embedding_cache.popitem(last=False) if hasattr(_embedding_cache, "popitem") else _embedding_cache.pop(next(iter(_embedding_cache)))
                 _embedding_cache[cache_key] = emb_list
             return emb_list
         except Exception as e:

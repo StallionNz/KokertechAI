@@ -9,6 +9,7 @@ Provides:
 """
 
 import os
+import re
 import subprocess
 import threading
 import time
@@ -167,7 +168,7 @@ class GitTracker(QObject):
     # ── Git status ───────────────────────────────────────────────────────
 
     def _get_git_status(self) -> GitStatus:
-        """Run ``git status --porcelain`` and parse the output."""
+        """Run ``git status --porcelain -b`` and parse branch, ahead/behind, and changes in one call."""
         status = GitStatus()
         target = self.repo_path or WORKSPACE_DIR
 
@@ -176,36 +177,41 @@ class GitTracker(QObject):
             return status
 
         try:
-            # Get branch name
+            # Single consolidated porcelain call with branch header (-b)
             result = subprocess.run(
-                ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                ["git", "status", "--porcelain", "-b"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=target,
-                timeout=10, creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            status.branch = result.stdout.strip() if result.returncode == 0 else "unknown"
-
-            # Get ahead/behind
-            result = subprocess.run(
-                ["git", "rev-list", "--left-right", "--count",
-                 "HEAD...@{upstream}"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=target,
-                timeout=10, creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                parts = result.stdout.strip().split("\t")
-                if len(parts) == 2:
-                    status.ahead = int(parts[0])
-                    status.behind = int(parts[1])
-
-            # Get porcelain status
-            result = subprocess.run(
-                ["git", "status", "--porcelain"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=target,
-                timeout=10, creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if result.returncode == 0:
-                lines = [l for l in result.stdout.split("\n") if l.strip()]
-                status.dirty = len(lines) > 0
+                raw_lines = result.stdout.split("\n")
+                lines = [l for l in raw_lines if l.strip()]
+
+                # Parse branch header (line 0)
+                if lines and lines[0].startswith("## "):
+                    header = lines[0][3:].strip()
+                    lines = lines[1:]
+
+                    if header.startswith("Initial commit on ") or header.startswith("No commits yet on "):
+                        status.branch = header.split(" on ", 1)[-1].strip()
+                    elif header.startswith("HEAD (no branch)"):
+                        status.branch = "HEAD (detached)"
+                    else:
+                        branch_part = header.split("...", 1)[0].strip()
+                        if " [" in branch_part:
+                            branch_part = branch_part.split(" [", 1)[0].strip()
+                        status.branch = branch_part if branch_part else "unknown"
+
+                    # Ahead / Behind metrics from header: e.g. [ahead 1, behind 2]
+                    ahead_match = re.search(r"ahead (\d+)", header)
+                    if ahead_match:
+                        status.ahead = int(ahead_match.group(1))
+                    behind_match = re.search(r"behind (\d+)", header)
+                    if behind_match:
+                        status.behind = int(behind_match.group(1))
+                else:
+                    status.branch = "unknown"
+
                 for line in lines:
                     if len(line) < 4:
                         continue
@@ -217,16 +223,19 @@ class GitTracker(QObject):
 
                     if xy == "??":
                         status.untracked.append(fpath)
-                    elif xy[0] != " " and xy[0] != "?":
-                        status.staged.append(FileChange(
-                            path=fpath,
-                            change_type=self._xy_to_type(xy[0]),
-                        ))
-                    if xy[1] != " ":
-                        status.unstaged.append(FileChange(
-                            path=fpath,
-                            change_type=self._xy_to_type(xy[1]),
-                        ))
+                    else:
+                        if xy[0] not in (" ", "?"):
+                            status.staged.append(FileChange(
+                                path=fpath,
+                                change_type=self._xy_to_type(xy[0]),
+                            ))
+                        if xy[1] not in (" ", "?"):
+                            status.unstaged.append(FileChange(
+                                path=fpath,
+                                change_type=self._xy_to_type(xy[1]),
+                            ))
+
+                status.dirty = (len(status.staged) > 0 or len(status.unstaged) > 0 or len(status.untracked) > 0)
         except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
             pass
 

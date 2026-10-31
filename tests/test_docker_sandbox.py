@@ -16,6 +16,15 @@ from docker_sandbox import (
 
 
 
+@pytest.fixture(autouse=True)
+def reset_docker_cache_per_test():
+    """Ensure Docker availability TTL cache is fresh for every test."""
+    from docker_sandbox import _reset_docker_cache
+    _reset_docker_cache()
+    yield
+    _reset_docker_cache()
+
+
 class TestSandboxConfig:
     def test_defaults(self):
         cfg = SandboxConfig()
@@ -195,6 +204,13 @@ class TestIsDockerAvailable:
     docker_sandbox.docker module attribute.
     """
 
+    @pytest.fixture(autouse=True)
+    def reset_docker_cache_fixture(self):
+        from docker_sandbox import _reset_docker_cache
+        _reset_docker_cache()
+        yield
+        _reset_docker_cache()
+
     def test_docker_available_success(self):
         """is_docker_available returns True when docker.from_env() and ping() work."""
         mock_docker_mod = MagicMock()
@@ -207,15 +223,7 @@ class TestIsDockerAvailable:
 
     def test_docker_available_import_error(self):
         """is_docker_available returns False when import docker fails."""
-        import builtins
-        real_import = builtins.__import__
-
-        def mock_import(name, *args, **kwargs):
-            if name == "docker":
-                raise ImportError("no docker module")
-            return real_import(name, *args, **kwargs)
-
-        with patch("builtins.__import__", side_effect=mock_import):
+        with patch.dict("sys.modules", {"docker": None}):
             result = is_docker_available()
             assert result is False
 
@@ -494,3 +502,79 @@ class TestDisplaySandboxResult:
         assert "Local Host (Unsandboxed)" in html
         assert "#7F1D1D" in html
 
+
+
+
+class TestIsDockerAvailableCaching:
+    """ANTI-FRAGILITY: Unit tests for 30s TTL caching in is_docker_available() [ENH-3]."""
+
+    def setup_method(self):
+        from docker_sandbox import _reset_docker_cache
+        _reset_docker_cache()
+
+    def teardown_method(self):
+        from docker_sandbox import _reset_docker_cache
+        _reset_docker_cache()
+
+    def test_caches_successful_probe_within_ttl(self):
+        from docker_sandbox import is_docker_available
+        mock_client = MagicMock()
+        mock_client.ping.return_value = True
+
+        with patch("docker.from_env", return_value=mock_client) as mock_env:
+            # First call probes docker
+            res1 = is_docker_available()
+            assert res1 is True
+            assert mock_env.call_count == 1
+
+            # Second call within TTL returns cached result without invoking from_env
+            res2 = is_docker_available()
+            assert res2 is True
+            assert mock_env.call_count == 1
+
+    def test_force_refresh_bypasses_cache(self):
+        from docker_sandbox import is_docker_available
+        mock_client = MagicMock()
+        mock_client.ping.return_value = True
+
+        with patch("docker.from_env", return_value=mock_client) as mock_env:
+            assert is_docker_available() is True
+            assert mock_env.call_count == 1
+
+            # Force refresh triggers re-probe
+            assert is_docker_available(force_refresh=True) is True
+            assert mock_env.call_count == 2
+
+    def test_cache_expires_after_ttl(self):
+        from docker_sandbox import is_docker_available
+        mock_client = MagicMock()
+        mock_client.ping.return_value = True
+
+        with patch("docker.from_env", return_value=mock_client) as mock_env:
+            start_time = 1000.0
+            with patch("time.monotonic", return_value=start_time):
+                assert is_docker_available() is True
+                assert mock_env.call_count == 1
+
+            # 10s later (within 30s TTL): cache hit
+            with patch("time.monotonic", return_value=start_time + 10.0):
+                assert is_docker_available() is True
+                assert mock_env.call_count == 1
+
+            # 35s later (past 30s TTL): cache expired, re-probes
+            with patch("time.monotonic", return_value=start_time + 35.0):
+                assert is_docker_available() is True
+                assert mock_env.call_count == 2
+
+    def test_caches_negative_probe_to_avoid_socket_timeout_hangs(self):
+        from docker_sandbox import is_docker_available
+
+        with patch("docker.from_env", side_effect=OSError("Docker daemon offline")) as mock_env:
+            res1 = is_docker_available()
+            assert res1 is False
+            assert mock_env.call_count == 1
+
+            # Subsequent call returns False immediately without probing socket
+            res2 = is_docker_available()
+            assert res2 is False
+            assert mock_env.call_count == 1
