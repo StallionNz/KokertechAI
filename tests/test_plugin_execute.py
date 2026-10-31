@@ -600,6 +600,40 @@ class TestSearchWebPlugin(unittest.TestCase):
         self.assertIn('Result 2', result)
         self.assertNotIn('Result 3', result)
 
+    @patch('time.sleep')
+    @patch('requests.get')
+    @patch('plugins.search_web.BeautifulSoup')
+    def test_retry_on_transient_rate_limit(self, mock_bs, mock_get, mock_sleep):
+        """ANTI-FRAGILITY: [ENH-44] SEARCH_WEB retries on 429 rate limits with backoff."""
+        fail_resp = MagicMock(status_code=429)
+        ok_resp = MagicMock(status_code=200, text='<html></html>')
+        ok_resp.raise_for_status.return_value = None
+        mock_get.side_effect = [fail_resp, ok_resp]
+
+        mock_soup = MagicMock()
+        item = MagicMock()
+        item.text = 'Recovered result'
+        mock_soup.find_all.return_value = [item]
+        mock_bs.return_value = mock_soup
+
+        from plugins.search_web import execute
+        result = execute({'query': 'retry test'})
+        self.assertIn('Recovered result', result)
+        self.assertEqual(mock_get.call_count, 2)
+        mock_sleep.assert_called_once()
+
+    @patch('time.sleep')
+    @patch('requests.get')
+    def test_retry_exhausted_returns_error(self, mock_get, mock_sleep):
+        """ANTI-FRAGILITY: [ENH-44] SEARCH_WEB reports failure when all retries fail."""
+        import requests
+        mock_get.side_effect = requests.RequestException("Rate limit timeout")
+        from plugins.search_web import execute
+        result = execute({'query': 'exhausted test'})
+        self.assertIn('❌ Search failed', result)
+        self.assertEqual(mock_get.call_count, 3)
+        self.assertEqual(mock_sleep.call_count, 2)
+
 
 class TestClassifyIntentPlugin(unittest.TestCase):
     def test_module_exports(self):
@@ -922,6 +956,39 @@ class TestGenerateDocxPlugin(unittest.TestCase):
             mock_doc.add_paragraph.assert_any_call('Bullet item 1', style='List Bullet')
             mock_doc.add_paragraph.assert_any_call('Bullet item 2', style='List Bullet')
             mock_doc.add_paragraph.assert_any_call('Regular text.')
+
+    def test_markdown_table_parsing(self):
+        """ANTI-FRAGILITY: [EXT-22] Verify generate_docx parses markdown pipe-delimited tables."""
+        fake_docx = MagicMock()
+        mock_doc = MagicMock()
+        mock_table = MagicMock()
+        mock_row0 = MagicMock()
+        mock_row1 = MagicMock()
+        mock_cell00 = MagicMock()
+        mock_cell01 = MagicMock()
+        mock_cell10 = MagicMock()
+        mock_cell11 = MagicMock()
+        mock_row0.cells = [mock_cell00, mock_cell01]
+        mock_row1.cells = [mock_cell10, mock_cell11]
+        mock_table.rows = [mock_row0, mock_row1]
+        mock_doc.add_table.return_value = mock_table
+        fake_docx.Document.return_value = mock_doc
+
+        with patch.dict('sys.modules', {'docx': fake_docx}):
+            import plugins.generate_docx
+            tmp = _make_temp_workspace()
+            self.addCleanup(lambda: __import__('shutil').rmtree(tmp, ignore_errors=True))
+            plugins.generate_docx.WORKSPACE_DIR = tmp
+            table_content = "| Header A | Header B |\n| --- | --- |\n| Val 1 | Val 2 |"
+            result = plugins.generate_docx.execute({
+                'filename': 'table_doc.docx', 'title': 'Table Document', 'content': table_content
+            })
+            self.assertIn('Successfully generated', result)
+            mock_doc.add_table.assert_called_once_with(rows=2, cols=2)
+            self.assertEqual(mock_table.rows[0].cells[0].text, 'Header A')
+            self.assertEqual(mock_table.rows[0].cells[1].text, 'Header B')
+            self.assertEqual(mock_table.rows[1].cells[0].text, 'Val 1')
+            self.assertEqual(mock_table.rows[1].cells[1].text, 'Val 2')
 
 
 class TestReadExcelPlugin(unittest.TestCase):

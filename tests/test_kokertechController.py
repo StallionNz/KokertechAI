@@ -7094,6 +7094,32 @@ class TestProcessInputPreFlightAndSentinel(unittest.TestCase):
 
 
         self.assertIn("sentinel", result["final"].lower())
-
-
         self.assertIn("❌", result["final"])
+
+
+class TestControllerApiUrlResolution(unittest.TestCase):
+    """ANTI-FRAGILITY: [ENH-27] Dynamic API URL and port resolution in KokertechController."""
+
+    def test_default_uses_config_api_port(self):
+        from config import CONFIG
+        from kokertechController import KokertechController
+        with patch.dict(os.environ, {}, clear=True), \
+             patch.dict(CONFIG, {"api_port": 9090, "api_url": ""}):
+            ctrl = KokertechController()
+            self.assertEqual(ctrl.api_url, "http://127.0.0.1:9090/v1/chat/completions")
+
+    def test_config_api_url_takes_precedence_over_port(self):
+        from config import CONFIG
+        from kokertechController import KokertechController
+        with patch.dict(os.environ, {}, clear=True), \
+             patch.dict(CONFIG, {"api_port": 9090, "api_url": "http://10.0.0.5:5000/v1/chat/completions"}):
+            ctrl = KokertechController()
+            self.assertEqual(ctrl.api_url, "http://10.0.0.5:5000/v1/chat/completions")
+
+    def test_env_var_takes_precedence_over_config(self):
+        from config import CONFIG
+        from kokertechController import KokertechController
+        with patch.dict(os.environ, {"KOKERTECH_API_URL": "http://custom-host:8888/v1/chat/completions"}), \
+             patch.dict(CONFIG, {"api_port": 9090, "api_url": "http://config-host:9090/v1/chat/completions"}):
+            ctrl = KokertechController()
+            self.assertEqual(ctrl.api_url, "http://custom-host:8888/v1/chat/completions")

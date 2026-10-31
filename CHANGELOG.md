@@ -4,6 +4,55 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 
 ---
 
+## [0.34.0] - 2026-11-01 — Sprint 21: GraphRAG Reasoning, RRF Search Optimization & Safe Workflow Execution
+
+- **Early Termination & Heap Top-K Extraction in Hybrid RRF Search (`vault/search.py`) [ENH-28]**:
+  - Bound semantic vector and FTS5 keyword candidate pools to `candidate_limit` (clamped between `top_k` and 100) before rank calculation.
+  - Replaced $O(N \log N)$ sorting of all combined keys with `heapq.nlargest(top_k, ...)` for $O(N \log K)$ performance.
+  - Verified with dedicated unit test in `tests/test_sprint13_hybrid_search.py`.
+- **Broaden GraphRAG Entity & Triple Extraction Patterns (`vault/graph.py`) [ENH-29]**:
+  - Broadened `_SEMANTIC_TRIPLE_PATTERNS` to extract hyphenated and technical identifiers (`GPT-4`, `Claude-3.5`, `PyQt6-WebEngine`, `llama-3.1-8b`) as single first-class nodes.
+  - Verified with passing unit tests in `tests/test_neural_graph.py`.
+- **GraphRAG Community Detection Clustering & Metadata Persistence (`vault/graph.py`) [EXT-9]**:
+  - Wired `CONFIG["graphrag_community_detection"]` in `detect_communities(persist_metadata=True)` and `extract_and_store_graph()`.
+  - Persists clustered `community_id` directly to `kg_entities.metadata` JSON payload.
+  - Verified with unit tests in `tests/test_neural_graph.py`.
+- **GraphRAG Multi-Hop Confidence Propagation & Branch Pruning (`vault/graph.py`) [EXT-10]**:
+  - Wired `CONFIG["graphrag_confidence_propagation"]` into `graph_traverse(min_confidence)`.
+  - Propagates compound confidence $C_{path} = \prod C_i$ along traversal paths and prunes branches below `min_confidence`.
+  - Verified with unit tests in `tests/test_neural_graph.py`.
+- **Temporal Knowledge Relationship Decay & Related Node Discovery (`vault/graph.py`, `vault/__init__.py`) [EXT-11]**:
+  - Wired `CONFIG["graphrag_relationship_decay_days"]` into `get_entity_relationships()` and `find_related_nodes()`.
+  - Attenuates edge confidence exponentially by elapsed calendar days ($\exp(-\Delta t / \tau)$).
+  - Exported `find_related_nodes()` in `vault/__init__.py`.
+  - Verified with unit tests in `tests/test_neural_graph.py`.
+- **Hardened File Writing & Explicit Backup Logging (`plugins/write_file.py`) [EXT-20]**:
+  - Added explicit parameter handling for `append: bool = False` and `create_backup: bool = False`.
+  - Replaced silent pass in backup copy failure with structured debug logging.
+  - Verified with 8 passing unit tests in `tests/test_plugin_execute.py`.
+- **Word Document Markdown Table Parsing (`plugins/generate_docx.py`) [EXT-22]**:
+  - Converted markdown pipe-delimited tables (`| Header | ... |`) into native Word document tables with bold headers and styled borders.
+  - Verified with unit test in `tests/test_plugin_execute.py`.
+- **Pre-Compiled Topological Dependency Graph (`workflow_engine.py`) [ENH-25]**:
+  - Pre-computed step adjacency and dependency resolution dictionaries in `WorkflowDefinition` for $O(1)$ step lookups.
+  - Verified with 32 passing unit tests in `tests/test_workflow_engine.py`.
+- **Dynamic Controller Fallback API URL Resolution (`kokertechController.py`) [ENH-27]**:
+  - Synchronized fallback URL with `CONFIG["api_port"]` (defaulting to 8080) and `CONFIG["api_url"]` before defaulting to hardcoded port.
+  - Verified with 3 unit tests in `tests/test_kokertechController.py`.
+- **Telemetry Sparkline Sample Clamping (`tabs/telemetry_sparkline.py`) [ENH-43]**:
+  - Sanitized tokens-per-second inputs to clamp negative, NaN, Inf, and non-numeric inputs safely to 0.0.
+  - Verified with unit tests in `tests/test_ambient_telemetry.py`.
+- **Full-Text Search Self-Healing Startup Rebuild (`vault/search.py`, `app_core.py`) [EXT-14]**:
+  - Implemented `init_search()` in `vault.search` wired to `CONFIG["fts_rebuild_on_start"]`.
+  - Rebuilds both `core_memories_fts` and `episodic_journal_fts` index tables upon startup or search initialization after crash/corruption, and cleanly resets the flag.
+  - Exported `init_search` in `vault/__init__.py`.
+  - Verified with 2 unit tests in `tests/test_modular_vault.py`.
+- **Web Search Retry & Rate-Limit Resilience (`plugins/search_web.py`) [ENH-44]**:
+  - Added bounded retry loop (up to 3 attempts) with backoff and User-Agent rotation for DuckDuckGo HTTP 202/429 rate limits and transient connection drops.
+  - Verified with 2 unit tests in `tests/test_plugin_execute.py`.
+
+---
+
 ## [0.33.0] - 2026-11-01 — Sprint 20: Plugin Safety, Soft Delete & Search Analytics
 
 - **Soft Delete and Trash Quarantine in File Deletion (`plugins/delete_file.py`) [ENH-12]**:

@@ -499,6 +499,44 @@ steps:
         self.assertEqual(r.status, "failed")
         self.assertIn("Provider timeout", r.error)
 
+
+class TestWorkflowDependencyGraph(unittest.TestCase):
+    """ANTI-FRAGILITY: [ENH-25] Unit tests for pre-compiled workflow dependency graph."""
+
+    def test_precompiled_dependency_graph_and_successors(self):
+        from workflow_engine import WorkflowDefinition, WorkflowStep
+        steps = [
+            WorkflowStep(name="init", action="INIT"),
+            WorkflowStep(name="build", action="BUILD", depends_on=["init"]),
+            WorkflowStep(name="test", action="TEST", depends_on=["build"]),
+            WorkflowStep(name="deploy", action="DEPLOY", depends_on=["build"]),
+        ]
+        wf = WorkflowDefinition(name="Pipeline", steps=steps)
+
+        # Verify dependency_graph
+        self.assertEqual(wf.dependency_graph["init"], [])
+        self.assertEqual(wf.dependency_graph["build"], ["init"])
+        self.assertEqual(wf.dependency_graph["test"], ["build"])
+        self.assertEqual(wf.dependency_graph["deploy"], ["build"])
+
+        # Verify successors mapping
+        self.assertEqual(wf.get_successors("init"), {"build"})
+        self.assertEqual(wf.get_successors("build"), {"test", "deploy"})
+        self.assertEqual(wf.get_successors("test"), set())
+        self.assertEqual(wf.get_successors("deploy"), set())
+
+    def test_get_dependencies_helper(self):
+        from workflow_engine import WorkflowDefinition, WorkflowStep
+        steps = [
+            WorkflowStep(name="a", action="A"),
+            WorkflowStep(name="b", action="B", depends_on=["a"]),
+        ]
+        wf = WorkflowDefinition(name="Pipe", steps=steps)
+        self.assertEqual(wf.get_dependencies("a"), [])
+        self.assertEqual(wf.get_dependencies("b"), ["a"])
+        self.assertEqual(wf.get_dependencies("nonexistent"), [])
+
+
 if __name__ == "__main__":
     unittest.main()
 

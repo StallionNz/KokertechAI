@@ -19,6 +19,7 @@ import re
 import json
 import math
 import time
+import heapq
 import importlib.util
 from datetime import datetime, timezone
 from typing import Optional
@@ -209,6 +210,8 @@ def semantic_search(query: str, top_k: int = 5, candidate_limit: int = 50) -> li
     """
     ensure_tables_exist()
     cfg = _get_config()
+    if cfg.get("fts_rebuild_on_start", False):
+        init_search()
     start_time = time.perf_counter()
     results = None
     hybrid_enabled = cfg.get("hybrid_search_enabled", True)
@@ -434,6 +437,31 @@ def heal_fts_index_if_needed(tolerance: int = 0) -> bool:
     except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
         _get_logger().error(f"FTS self-healing rebuild failed: {e}")
         return False
+
+
+def init_search() -> bool:
+    """Initialize search subsystem on startup and rebuild FTS if configured [EXT-14].
+
+    Checks CONFIG['fts_rebuild_on_start']. If True, runs rebuild_fts_index()
+    inside a try/finally block, resets the flag in CONFIG (and persists if save_settings
+    is available), and returns True. Otherwise returns False.
+    """
+    ensure_tables_exist()
+    cfg = _get_config()
+    if not cfg.get("fts_rebuild_on_start", False):
+        return False
+
+    _get_logger().info("fts_rebuild_on_start is enabled. Executing FTS rebuild on startup...")
+    try:
+        rebuild_fts_index()
+        return True
+    finally:
+        cfg["fts_rebuild_on_start"] = False
+        try:
+            from config import save_settings
+            save_settings()
+        except (ImportError, OSError, ValueError, RuntimeError, TypeError) as e:
+            _get_logger().debug(f"Could not persist reset fts_rebuild_on_start: {e}")
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -743,18 +771,25 @@ def log_search(
 def hybrid_search(
     query: str, top_k: int = 5, alpha: float = 0.6, candidate_limit: int = 50
 ) -> list:
-    """Hybrid search combining semantic (vector) and FTS5 (keyword) with RRF."""
+    """Hybrid search combining semantic (vector) and FTS5 (keyword) with RRF [ENH-28]."""
     ensure_tables_exist()
     k = 60
     rrf_scores = defaultdict(float)
+    doc_meta = {}
+
+    limit = max(top_k, min(100, int(candidate_limit if candidate_limit is not None else 50)))
 
     query_emb = _call_get_embedding(query)
     semantic_results = []
     if query_emb is not None:
-        semantic_results = _search_vectors_by_embedding(query_emb, top_k)
+        semantic_results = _search_vectors_by_embedding(query_emb, limit)
+        if len(semantic_results) > limit:
+            semantic_results = semantic_results[:limit]
 
     try:
-        keyword_results = fts5_search(expand_query(query), top_k)
+        keyword_results = fts5_search(expand_query(query), limit)
+        if len(keyword_results) > limit:
+            keyword_results = keyword_results[:limit]
     except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError) as e:
         _get_logger().debug(f"FTS5 keyword search failed in hybrid_search (graceful fallback): {e}")
         keyword_results = []
@@ -762,35 +797,35 @@ def hybrid_search(
     for rank, result in enumerate(semantic_results):
         doc_id = f"core:{result[0]}"
         rrf_scores[doc_id] += alpha * (1.0 / (k + rank + 1))
-        rrf_scores[f"{doc_id}_content"] = result[2]
-        rrf_scores[f"{doc_id}_type"] = result[1]
+        if doc_id not in doc_meta:
+            doc_meta[doc_id] = (result[0], result[1], result[2])
 
     for rank, result in enumerate(keyword_results):
         doc_id = f"{result[1]}:{result[0]}"
         rrf_scores[doc_id] += (1.0 - alpha) * (1.0 / (k + rank + 1))
-        if f"{doc_id}_content" not in rrf_scores:
-            rrf_scores[f"{doc_id}_content"] = result[2]
-        if f"{doc_id}_type" not in rrf_scores:
-            rrf_scores[f"{doc_id}_type"] = result[1]
+        if doc_id not in doc_meta:
+            doc_meta[doc_id] = (result[0], result[1], result[2])
 
-    final = []
-    for doc_id in sorted(rrf_scores.keys()):
-        if doc_id.endswith("_content") or doc_id.endswith("_type"):
-            continue
-        score = rrf_scores[doc_id]
+    # Extract top_k using min-heap (O(N log K) instead of O(N log N) full sort) [ENH-28]
+    candidates = []
+    for doc_id, score in rrf_scores.items():
         if score <= 0:
             continue
-        content = rrf_scores.get(f"{doc_id}_content", "")
-        src = rrf_scores.get(f"{doc_id}_type", "core")
-        try:
-            _, row_id = doc_id.split(":", 1)
-            row_id = int(row_id)
-        except (ValueError, IndexError):
-            row_id = 0
-        final.append((row_id, src, content, score))
+        if doc_id in doc_meta:
+            row_id, src, content = doc_meta[doc_id]
+        else:
+            try:
+                src, row_id_str = doc_id.split(":", 1)
+                row_id = int(row_id_str)
+            except (ValueError, IndexError):
+                src, row_id = "core", 0
+            content = ""
+        candidates.append((row_id, src, content, score))
 
-    final.sort(key=lambda x: x[3], reverse=True)
-    return final[:top_k]
+    if not candidates:
+        return []
+
+    return heapq.nlargest(top_k, candidates, key=lambda x: x[3])
 
 
 # ═══════════════════════════════════════════════════════════════════════

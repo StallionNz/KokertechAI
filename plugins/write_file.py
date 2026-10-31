@@ -1,5 +1,6 @@
 import os
 import shutil
+import logging
 
 from config import WORKSPACE_DIR, is_within_workspace
 
@@ -26,11 +27,12 @@ def execute(intent_json):
     raw_path = intent_json.get("path") or intent_json.get("filename")
     content = intent_json.get("content", "")
     mode = str(intent_json.get("mode", "overwrite")).strip().lower()
-    backup = intent_json.get("backup", True)
+    is_append = bool(intent_json.get("append", False)) or mode == "append"
+    backup = intent_json.get("create_backup", intent_json.get("backup", True))
     
     if not raw_path or not str(raw_path).strip(): 
         return "❌ Missing 'path' parameter."
-    if not content and mode != "append":
+    if not content and not is_append:
         return "⚠️ Warning: 'content' parameter is empty. Writing a blank file."
     
     clean_path = str(raw_path).strip().lstrip("\\/")
@@ -50,19 +52,18 @@ def execute(intent_json):
         os.makedirs(os.path.dirname(full_path), exist_ok=True)
         
         backup_created = False
-        if mode == "overwrite" and backup and os.path.isfile(full_path):
+        if not is_append and backup and os.path.isfile(full_path):
             try:
                 shutil.copy2(full_path, full_path + ".bak")
                 backup_created = True
-            except (OSError, RuntimeError):
-                # graceful fallback if backup copy fails
-                pass
+            except (OSError, RuntimeError) as err:
+                logging.getLogger("WriteFilePlugin").debug(f"Backup copy skipped: {err}")
 
-        file_mode = "a" if mode == "append" else "w"
+        file_mode = "a" if is_append else "w"
         with open(full_path, file_mode, encoding="utf-8") as f:
             f.write(content)
             
-        action_verb = "appended to" if mode == "append" else "wrote to"
+        action_verb = "appended to" if is_append else "wrote to"
         backup_note = f" (backup saved to {full_path}.bak)" if backup_created else ""
         return f"✅ Successfully {action_verb} {full_path}{backup_note}"
     except (OSError, ValueError, RuntimeError, TypeError) as e:

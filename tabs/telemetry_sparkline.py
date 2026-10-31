@@ -10,6 +10,7 @@ Renders real-time hardware telemetry in the desktop status bar:
 
 from __future__ import annotations
 
+import math
 from collections import deque
 from typing import Deque, Optional
 
@@ -47,8 +48,15 @@ class TelemetrySparklineWidget(QWidget):
         self._update_tooltip()
 
     def add_tps_sample(self, tps: float):
-        """Append a token-per-second measurement and trigger visual repaint."""
-        val = max(0.0, float(tps))
+        """Append a token-per-second measurement and trigger visual repaint [ENH-43]."""
+        try:
+            val = float(tps)
+            if math.isnan(val) or math.isinf(val):
+                val = 0.0
+            else:
+                val = max(0.0, val)
+        except (ValueError, TypeError):
+            val = 0.0
         self._samples.append(val)
         self._update_tooltip()
         self.update()

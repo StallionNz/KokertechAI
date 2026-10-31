@@ -56,6 +56,25 @@ class WorkflowDefinition:
         self.steps = steps or []
         self.parallel = parallel
         self.description = description
+        self.step_map = {getattr(s, "name", ""): s for s in self.steps}
+        # Pre-compile dependency graph: step_name -> list of dependency step names [ENH-25]
+        self.dependency_graph = {
+            getattr(s, "name", ""): list(getattr(s, "depends_on", []) or [])
+            for s in self.steps
+        }
+        # Successors adjacency mapping: dep_name -> set of dependent step names [ENH-25]
+        self.successors = {}
+        for s_name, deps in self.dependency_graph.items():
+            for d in deps:
+                self.successors.setdefault(d, set()).add(s_name)
+
+    def get_dependencies(self, step_name: str) -> list:
+        """Return direct dependencies for a given step name [ENH-25]."""
+        return self.dependency_graph.get(step_name, [])
+
+    def get_successors(self, step_name: str) -> set:
+        """Return steps that depend on the given step name [ENH-25]."""
+        return self.successors.get(step_name, set())
 
 class StepResult:
     """
@@ -422,8 +441,8 @@ def execute_workflow(workflow, progress_callback=None, stop_event=None):
                     )
 
     else:
-        # Sequential execution with dependency resolution and conditional branching
-        step_map = {s.name: s for s in workflow.steps}
+        # Sequential execution with pre-compiled dependency resolution and conditional branching [ENH-25]
+        step_map = getattr(workflow, "step_map", None) or {s.name: s for s in workflow.steps}
         stopped_due_to_failure = False
 
         for s in workflow.steps:
@@ -449,9 +468,10 @@ def execute_workflow(workflow, progress_callback=None, stop_event=None):
                     completed_map[s.name] = "skipped"
                     continue
 
-            # Check dependencies
+            # Check dependencies via pre-compiled graph [ENH-25]
             deps_met = True
-            for dep_name in s.depends_on:
+            dep_names = workflow.get_dependencies(s.name) if hasattr(workflow, "get_dependencies") else s.depends_on
+            for dep_name in dep_names:
                 if dep_name not in step_map:
                     deps_met = False
                     break

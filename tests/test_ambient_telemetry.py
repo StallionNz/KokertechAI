@@ -47,8 +47,16 @@ class TestTelemetrySparklineWidget(unittest.TestCase):
         self.assertEqual(self.widget._samples[-1], 28.5)
         self.assertIn("28.5 tokens/sec", self.widget.toolTip())
 
-        # Negative tps is clamped to 0.0
+        # Negative tps is clamped to 0.0 [ENH-43]
         self.widget.add_tps_sample(-5.0)
+        self.assertEqual(self.widget._samples[-1], 0.0)
+
+        # NaN, Inf, None and non-numeric inputs clamp safely to 0.0 [ENH-43]
+        self.widget.add_tps_sample(float('nan'))
+        self.assertEqual(self.widget._samples[-1], 0.0)
+        self.widget.add_tps_sample(float('inf'))
+        self.assertEqual(self.widget._samples[-1], 0.0)
+        self.widget.add_tps_sample("invalid")
         self.assertEqual(self.widget._samples[-1], 0.0)
 
     def test_set_vram(self):

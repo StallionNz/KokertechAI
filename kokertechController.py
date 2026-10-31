@@ -106,7 +106,9 @@ class KokertechController:
         self._stream_svc = get_provider_stream_service()
 
         self.workspace = WORKSPACE_DIR
-        self.api_url = os.getenv("KOKERTECH_API_URL", "http://127.0.0.1:1234/v1/chat/completions")
+        fallback_port = CONFIG.get("api_port", 8080)
+        default_url = CONFIG.get("api_url") or f"http://127.0.0.1:{fallback_port}/v1/chat/completions"
+        self.api_url = os.getenv("KOKERTECH_API_URL") or default_url
         self.api_key = os.getenv("KOKERTECH_API_KEY", "")
         self.summary_file = os.environ.get("KOKERTECH_TEST_SUMMARY_FILE") or os.path.join(self.workspace, "context_summary.txt")
         self.memory_limit = 2

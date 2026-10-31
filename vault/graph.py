@@ -15,6 +15,7 @@ import sqlite3
 import json
 import copy
 import re
+import math
 from datetime import datetime, timezone
 from typing import Union, Optional
 from collections import deque, defaultdict
@@ -190,17 +191,17 @@ ws ::= [ \t\n\r]*
 '''
 
 _SEMANTIC_TRIPLE_PATTERNS = [
-    (re.compile(r'\b([A-Z][A-Za-z0-9_\-\s]{1,40}?)\s+(?:is\s+an?|are\s+an?|is\s+a\s+type\s+of|are\s+types?\s+of)\s+([A-Za-z0-9_\-\s]{2,40})\b', re.IGNORECASE), "IS_A"),
-    (re.compile(r'\b([A-Z][A-Za-z0-9_\-\s]{1,40}?)\s+(?:depends?\s+on|relies?\s+on|requires?|needs?)\s+([A-Za-z0-9_\-\s]{2,40})\b', re.IGNORECASE), "DEPENDS_ON"),
-    (re.compile(r'\b([A-Z][A-Za-z0-9_\-\s]{1,40}?)\s+(?:causes?|leads?\s+to|results?\s+in|triggers?)\s+([A-Za-z0-9_\-\s]{2,40})\b', re.IGNORECASE), "CAUSES"),
-    (re.compile(r'\b([A-Z][A-Za-z0-9_\-\s]{1,40}?)\s+(?:uses?|utilizes?|operates?\s+with)\s+([A-Za-z0-9_\-\s]{2,40})\b', re.IGNORECASE), "USES"),
-    (re.compile(r'\b([A-Z][A-Za-z0-9_\-\s]{1,40}?)\s+(?:implements?|supports?|enables?)\s+([A-Za-z0-9_\-\s]{2,40})\b', re.IGNORECASE), "IMPLEMENTS"),
-    (re.compile(r'\b([A-Z][A-Za-z0-9_\-\s]{1,40}?)\s+(?:is\s+part\s+of|are\s+parts?\s+of|belongs?\s+to|is\s+a?\s*components?\s+of|are\s+components?\s+of)\s+([A-Za-z0-9_\-\s]{2,40})\b', re.IGNORECASE), "PART_OF"),
-    (re.compile(r'\b([A-Z][A-Za-z0-9_\-\s]{1,40}?)\s+(?:was\s+created\s+by|were\s+created\s+by|is\s+built\s+by|are\s+built\s+by|authored\s+by)\s+([A-Za-z0-9_\-\s]{2,40})\b', re.IGNORECASE), "CREATED_BY"),
-    (re.compile(r'\b([A-Z][A-Za-z0-9_\-\s]{1,40}?)\s+(?:is\s+located\s+in|are\s+located\s+in|runs?\s+on|hosted\s+at)\s+([A-Za-z0-9_\-\s]{2,40})\b', re.IGNORECASE), "LOCATED_IN"),
-    (re.compile(r'\b([A-Z][A-Za-z0-9_\-\s]{1,40}?)\s+(?:has\s+attribute|has\s+property|has\s+feature|features)\s+([A-Za-z0-9_\-\s]{2,40})\b', re.IGNORECASE), "HAS_ATTRIBUTE"),
-    (re.compile(r'\b([A-Z][A-Za-z0-9_\-\s]{1,40}?)\s+(?:precedes?|runs?\s+before|followed\s+by)\s+([A-Za-z0-9_\-\s]{2,40})\b', re.IGNORECASE), "PRECEDES"),
-    (re.compile(r'\b([A-Z][A-Za-z0-9_\-\s]{1,40}?)\s+(?:relates?\s+to|associated\s+with|linked\s+to)\s+([A-Za-z0-9_\-\s]{2,40})\b', re.IGNORECASE), "RELATES_TO"),
+    (re.compile(r'\b([A-Za-z0-9]+(?:[\-_][A-Za-z0-9\.]+)+|[A-Z][A-Za-z0-9_\-\.\s]{1,40}?)\s+(?:is\s+an?|are\s+an?|is\s+a\s+type\s+of|are\s+types?\s+of)\s+([A-Za-z0-9_\-\.\s]{2,40})\b', re.IGNORECASE), "IS_A"),
+    (re.compile(r'\b([A-Za-z0-9]+(?:[\-_][A-Za-z0-9\.]+)+|[A-Z][A-Za-z0-9_\-\.\s]{1,40}?)\s+(?:depends?\s+on|relies?\s+on|requires?|needs?)\s+([A-Za-z0-9_\-\.\s]{2,40})\b', re.IGNORECASE), "DEPENDS_ON"),
+    (re.compile(r'\b([A-Za-z0-9]+(?:[\-_][A-Za-z0-9\.]+)+|[A-Z][A-Za-z0-9_\-\.\s]{1,40}?)\s+(?:causes?|leads?\s+to|results?\s+in|triggers?)\s+([A-Za-z0-9_\-\.\s]{2,40})\b', re.IGNORECASE), "CAUSES"),
+    (re.compile(r'\b([A-Za-z0-9]+(?:[\-_][A-Za-z0-9\.]+)+|[A-Z][A-Za-z0-9_\-\.\s]{1,40}?)\s+(?:uses?|utilizes?|operates?\s+with)\s+([A-Za-z0-9_\-\.\s]{2,40})\b', re.IGNORECASE), "USES"),
+    (re.compile(r'\b([A-Za-z0-9]+(?:[\-_][A-Za-z0-9\.]+)+|[A-Z][A-Za-z0-9_\-\.\s]{1,40}?)\s+(?:implements?|supports?|enables?)\s+([A-Za-z0-9_\-\.\s]{2,40})\b', re.IGNORECASE), "IMPLEMENTS"),
+    (re.compile(r'\b([A-Za-z0-9]+(?:[\-_][A-Za-z0-9\.]+)+|[A-Z][A-Za-z0-9_\-\.\s]{1,40}?)\s+(?:is\s+part\s+of|are\s+parts?\s+of|belongs?\s+to|is\s+a?\s*components?\s+of|are\s+components?\s+of)\s+([A-Za-z0-9_\-\.\s]{2,40})\b', re.IGNORECASE), "PART_OF"),
+    (re.compile(r'\b([A-Za-z0-9]+(?:[\-_][A-Za-z0-9\.]+)+|[A-Z][A-Za-z0-9_\-\.\s]{1,40}?)\s+(?:was\s+created\s+by|were\s+created\s+by|is\s+built\s+by|are\s+built\s+by|authored\s+by)\s+([A-Za-z0-9_\-\.\s]{2,40})\b', re.IGNORECASE), "CREATED_BY"),
+    (re.compile(r'\b([A-Za-z0-9]+(?:[\-_][A-Za-z0-9\.]+)+|[A-Z][A-Za-z0-9_\-\.\s]{1,40}?)\s+(?:is\s+located\s+in|are\s+located\s+in|runs?\s+on|hosted\s+at)\s+([A-Za-z0-9_\-\.\s]{2,40})\b', re.IGNORECASE), "LOCATED_IN"),
+    (re.compile(r'\b([A-Za-z0-9]+(?:[\-_][A-Za-z0-9\.]+)+|[A-Z][A-Za-z0-9_\-\.\s]{1,40}?)\s+(?:has\s+attribute|has\s+property|has\s+feature|features)\s+([A-Za-z0-9_\-\.\s]{2,40})\b', re.IGNORECASE), "HAS_ATTRIBUTE"),
+    (re.compile(r'\b([A-Za-z0-9]+(?:[\-_][A-Za-z0-9\.]+)+|[A-Z][A-Za-z0-9_\-\.\s]{1,40}?)\s+(?:precedes?|runs?\s+before|followed\s+by)\s+([A-Za-z0-9_\-\.\s]{2,40})\b', re.IGNORECASE), "PRECEDES"),
+    (re.compile(r'\b([A-Za-z0-9]+(?:[\-_][A-Za-z0-9\.]+)+|[A-Z][A-Za-z0-9_\-\.\s]{1,40}?)\s+(?:relates?\s+to|associated\s+with|linked\s+to)\s+([A-Za-z0-9_\-\.\s]{2,40})\b', re.IGNORECASE), "RELATES_TO"),
 ]
 
 
@@ -996,8 +997,9 @@ def search_entities(query: str, entity_type: str = None, top_k: int = 10) -> lis
 
 
 def get_entity_relationships(entity_id: int, direction: str = "both",
-                              rel_type: str = None, top_k: int = 50) -> list:
-    """Get relationships involving an entity."""
+                              rel_type: str = None, top_k: int = 50,
+                              apply_decay: Optional[bool] = None) -> list:
+    """Get relationships involving an entity, optionally attenuated by temporal decay [EXT-11]."""
     ensure_tables_exist()
     results = []
     with get_conn() as conn:
@@ -1041,37 +1043,95 @@ def get_entity_relationships(entity_id: int, direction: str = "both",
                 d = dict(r)
                 d["direction"] = "incoming"
                 results.append(d)
+
+    decay_days = int(CONFIG.get("graphrag_relationship_decay_days", 90))
+    if apply_decay is None:
+        apply_decay = decay_days > 0
+
+    if apply_decay and decay_days > 0 and results:
+        now_utc = datetime.now(timezone.utc)
+        for d in results:
+            created_val = d.get("created_at")
+            if not created_val:
+                continue
+            try:
+                c_str = str(created_val).strip()
+                if "T" in c_str:
+                    c_dt = datetime.fromisoformat(c_str.replace("Z", "+00:00"))
+                else:
+                    c_dt = datetime.strptime(c_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+                delta_days = max(0.0, (now_utc - c_dt).total_seconds() / 86400.0)
+                decay_mult = math.exp(-delta_days / float(decay_days))
+                base_c = float(d.get("confidence", 1.0) if d.get("confidence") is not None else 1.0)
+                d["base_confidence"] = base_c
+                d["confidence"] = round(base_c * decay_mult, 4)
+            except (ValueError, TypeError, OverflowError):
+                pass
+        results.sort(key=lambda x: x.get("confidence", 0.0), reverse=True)
+
     return results
 
 
+def find_related_nodes(entity_id: int, top_k: int = 10, rel_type: str = None) -> list:
+    """Find related entities applying temporal relationship decay [EXT-11]."""
+    rels = get_entity_relationships(entity_id, rel_type=rel_type, top_k=top_k * 2, apply_decay=True)
+    related = []
+    seen = {entity_id}
+    for r in rels:
+        target_id = r["target_entity_id"] if r["source_entity_id"] == entity_id else r["source_entity_id"]
+        if target_id not in seen:
+            seen.add(target_id)
+            target = get_entity(entity_id=target_id)
+            if target:
+                t_dict = dict(target)
+                t_dict["relationship"] = r.get("relationship_type")
+                t_dict["relationship_confidence"] = r.get("confidence", 1.0)
+                related.append(t_dict)
+        if len(related) >= top_k:
+            break
+    return related
+
+
 def graph_traverse(start_entity_id: int, depth: int = 2,
-                   rel_type: str = None) -> dict:
-    """BFS traversal from a starting entity."""
+                   rel_type: str = None, min_confidence: float = 0.0) -> dict:
+    """BFS traversal from a starting entity with confidence propagation [EXT-10]."""
     ensure_tables_exist()
+    propagate_conf = bool(CONFIG.get("graphrag_confidence_propagation", False))
     seen_entities = set()
     seen_rels = set()
     entities = []
     relationships = []
-    queue = deque([(start_entity_id, 0)])
+    queue = deque([(start_entity_id, 0, 1.0)])
     while queue:
-        eid, d = queue.popleft()
+        eid, d, curr_conf = queue.popleft()
         if eid in seen_entities or d > depth:
             continue
         seen_entities.add(eid)
         ent = get_entity(entity_id=eid)
         if ent:
+            ent = dict(ent)
+            if propagate_conf:
+                ent["path_confidence"] = round(curr_conf, 4)
             entities.append(ent)
         rels = get_entity_relationships(eid, rel_type=rel_type)
         for r in rels:
             rid = r["id"]
+            rel_conf = float(r.get("confidence", 1.0) if r.get("confidence") is not None else 1.0)
+            step_conf = round(curr_conf * rel_conf, 4) if propagate_conf else rel_conf
+            if step_conf < min_confidence:
+                continue
             if rid not in seen_rels:
                 seen_rels.add(rid)
-                relationships.append(r)
+                r_copy = dict(r)
+                if propagate_conf:
+                    r_copy["path_confidence"] = step_conf
+                relationships.append(r_copy)
             if d < depth:
+                next_conf = step_conf if propagate_conf else 1.0
                 if r.get("direction") == "outgoing" and r["target_entity_id"] not in seen_entities:
-                    queue.append((r["target_entity_id"], d + 1))
+                    queue.append((r["target_entity_id"], d + 1, next_conf))
                 elif r.get("direction") == "incoming" and r["source_entity_id"] not in seen_entities:
-                    queue.append((r["source_entity_id"], d + 1))
+                    queue.append((r["source_entity_id"], d + 1, next_conf))
     return {"entities": entities, "relationships": relationships}
 
 
@@ -1127,6 +1187,11 @@ def extract_and_store_graph(text: str, source_memory_id: int = None,
                                source_memory_id=source_memory_id,
                                source_type=source_type)
             rel_count += 1
+    if bool(CONFIG.get("graphrag_community_detection", False)) and rel_count > 0:
+        try:
+            detect_communities(persist_metadata=True)
+        except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
+            _get_logger().debug(f"Auto community detection skipped: {e}")
     return {
         "entities_found": len(entities),
         "entities_stored": entity_count,
@@ -1184,14 +1249,21 @@ def path_confidence(path: list) -> float:
     return conf
 
 
-def detect_communities(min_cluster_size: int = 3) -> list:
-    """Detect entity communities/clusters in the knowledge graph."""
+def detect_communities(min_cluster_size: int = 3, persist_metadata: Optional[bool] = None) -> list:
+    """Detect entity communities/clusters in the knowledge graph.
+
+    When persist_metadata is True (or CONFIG['graphrag_community_detection'] is True),
+    updates each entity's JSON metadata in kg_entities with 'community_id' [EXT-9].
+    """
     ensure_tables_exist()
+    if persist_metadata is None:
+        persist_metadata = bool(CONFIG.get("graphrag_community_detection", False))
+
     with get_conn() as conn:
         rels = conn.execute(
             "SELECT source_entity_id, target_entity_id FROM kg_relationships"
         ).fetchall()
-        entities = conn.execute("SELECT id, name, entity_type FROM kg_entities").fetchall()
+        entities = conn.execute("SELECT id, name, entity_type, metadata FROM kg_entities").fetchall()
     adj = defaultdict(set)
     for r in rels:
         adj[r["source_entity_id"]].add(r["target_entity_id"])
@@ -1217,12 +1289,28 @@ def detect_communities(min_cluster_size: int = 3) -> list:
         if len(component) >= min_cluster_size:
             community_id += 1
             member_entities = [entity_map[cid] for cid in component if cid in entity_map]
-            communities.append({
+            comm = {
                 "id": community_id,
                 "members": [e["id"] for e in member_entities],
                 "size": len(member_entities),
                 "entities": member_entities,
-            })
+            }
+            communities.append(comm)
+            if persist_metadata:
+                with get_conn() as conn:
+                    for cid in component:
+                        try:
+                            ent_row = entity_map.get(cid)
+                            meta_str = ent_row.get("metadata") if ent_row else "{}"
+                            meta = json.loads(meta_str) if meta_str else {}
+                        except (json.JSONDecodeError, TypeError):
+                            meta = {}
+                        meta["community_id"] = community_id
+                        conn.execute(
+                            "UPDATE kg_entities SET metadata = ? WHERE id = ?",
+                            (json.dumps(meta), cid),
+                        )
+                    conn.commit()
     return communities
 
 

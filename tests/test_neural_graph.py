@@ -1376,6 +1376,114 @@ class TestGraphRAGCascadeCleanup(unittest.TestCase):
             self.assertEqual(len(remaining_links), 0)
 
 
+class TestCommunityDetectionWiring(unittest.TestCase):
+    """ANTI-FRAGILITY: [EXT-9] Verify graphrag_community_detection clusters entities and updates metadata."""
+
+    def setUp(self):
+        import vault
+        vault.ensure_tables_exist()
+
+    def test_detect_communities_persists_metadata(self):
+        """detect_communities persists community_id in entity JSON metadata when enabled."""
+        import json
+        from config import CONFIG
+        from vault.graph import store_entity, store_relationship, detect_communities
+        from vault.db import get_conn
+
+        e1 = store_entity("CommNet Alpha", "concept")
+        e2 = store_entity("CommNet Beta", "concept")
+        e3 = store_entity("CommNet Gamma", "concept")
+
+        store_relationship(e1, e2, "RELATES_TO")
+        store_relationship(e2, e3, "RELATES_TO")
+
+        with patch.dict(CONFIG, {"graphrag_community_detection": True}):
+            comms = detect_communities(min_cluster_size=3)
+            self.assertGreaterEqual(len(comms), 1)
+
+            with get_conn() as conn:
+                row = conn.execute("SELECT metadata FROM kg_entities WHERE id = ?", (e1,)).fetchone()
+                meta = json.loads(row["metadata"] or "{}")
+                self.assertIn("community_id", meta)
+                self.assertEqual(meta["community_id"], comms[0]["id"])
+
+
+class TestConfidencePropagation(unittest.TestCase):
+    """ANTI-FRAGILITY: [EXT-10] Verify graphrag_confidence_propagation compounds confidence and prunes weak paths."""
+
+    def setUp(self):
+        import vault
+        vault.ensure_tables_exist()
+
+    def test_graph_traverse_propagates_and_prunes(self):
+        """graph_traverse compounds edge confidence and prunes paths below min_confidence."""
+        from config import CONFIG
+        from vault.graph import store_entity, store_relationship, graph_traverse
+
+        e1 = store_entity("PropRoot", "concept")
+        e2 = store_entity("PropHop1", "concept")
+        e3 = store_entity("PropHop2", "concept")
+
+        # Step 1: 0.5 confidence, Step 2: 0.4 confidence -> Compound = 0.20
+        store_relationship(e1, e2, "RELATES_TO", confidence=0.5)
+        store_relationship(e2, e3, "RELATES_TO", confidence=0.4)
+
+        with patch.dict(CONFIG, {"graphrag_confidence_propagation": True}):
+            # min_confidence=0.10: should include e3
+            res_pass = graph_traverse(e1, depth=2, min_confidence=0.10)
+            e_ids_pass = [e["id"] for e in res_pass["entities"]]
+            self.assertIn(e2, e_ids_pass)
+            self.assertIn(e3, e_ids_pass)
+
+            # min_confidence=0.30: should prune e3 (compound=0.20 < 0.30)
+            res_pruned = graph_traverse(e1, depth=2, min_confidence=0.30)
+            e_ids_pruned = [e["id"] for e in res_pruned["entities"]]
+            self.assertIn(e2, e_ids_pruned)
+            self.assertNotIn(e3, e_ids_pruned)
+
+
+class TestRelationshipDecayDays(unittest.TestCase):
+    """ANTI-FRAGILITY: [EXT-11] Verify graphrag_relationship_decay_days attenuates edge confidence temporally."""
+
+    def setUp(self):
+        import vault
+        vault.ensure_tables_exist()
+
+    def test_relationship_decay_attenuation(self):
+        """Older relationships receive lower confidence when decay is applied."""
+        from datetime import datetime, timezone, timedelta
+        from config import CONFIG
+        from vault.graph import store_entity, store_relationship, get_entity_relationships, find_related_nodes
+        from vault.db import get_conn
+
+        root = store_entity("DecayRoot", "concept")
+        fresh = store_entity("FreshNeighbor", "concept")
+        stale = store_entity("StaleNeighbor", "concept")
+
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        old_str = (datetime.now(timezone.utc) - timedelta(days=180)).strftime("%Y-%m-%d %H:%M:%S")
+
+        r_fresh = store_relationship(root, fresh, "RELATES_TO", confidence=1.0)
+        r_stale = store_relationship(root, stale, "RELATES_TO", confidence=1.0)
+
+        with get_conn() as conn:
+            conn.execute("UPDATE kg_relationships SET created_at = ? WHERE id = ?", (now_str, r_fresh))
+            conn.execute("UPDATE kg_relationships SET created_at = ? WHERE id = ?", (old_str, r_stale))
+            conn.commit()
+
+        with patch.dict(CONFIG, {"graphrag_relationship_decay_days": 90}):
+            rels = get_entity_relationships(root, apply_decay=True)
+            self.assertEqual(len(rels), 2)
+            # Fresh edge confidence should be ~1.0, stale edge (~180 days) should be decayed to ~0.135
+            self.assertEqual(rels[0]["target_entity_id"], fresh)
+            self.assertGreater(rels[0]["confidence"], rels[1]["confidence"])
+
+            related = find_related_nodes(root, top_k=5)
+            self.assertEqual(len(related), 2)
+            self.assertEqual(related[0]["id"], fresh)
+            self.assertEqual(related[1]["id"], stale)
+
+
 if __name__ == "__main__":
     unittest.main()
 

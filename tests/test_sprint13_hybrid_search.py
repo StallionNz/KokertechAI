@@ -131,6 +131,24 @@ class TestReciprocalRankFusion:
         rrf[("A", "core")]["score"] += (1 - alpha) / (k + 1)
         assert rrf[("A", "core")]["score"] > rrf[("B", "core")]["score"]
 
+    def test_rrf_candidate_truncation_and_heap_extraction(self):
+        """ANTI-FRAGILITY: verify candidate limiting and min-heap top-K extraction [ENH-28]."""
+        from unittest.mock import patch
+        from vault.search import hybrid_search
+
+        mock_vec = [(i, "core", f"content_{i}", 0.9 - (i * 0.001)) for i in range(150)]
+        mock_fts = [(i + 200, "core", f"fts_content_{i}", 0.8) for i in range(150)]
+
+        with patch("vault.search._call_get_embedding", return_value=[0.1, 0.2]), \
+             patch("vault.search._search_vectors_by_embedding", return_value=mock_vec) as p_vec, \
+             patch("vault.search.fts5_search", return_value=mock_fts) as p_fts:
+            results = hybrid_search("query", top_k=5, candidate_limit=40)
+            assert p_vec.call_args[0][1] == 40
+            assert p_fts.call_args[0][1] == 40
+            assert len(results) == 5
+            scores = [r[3] for r in results]
+            assert scores == sorted(scores, reverse=True)
+
 
 class TestFTSIndexSync:
     def test_insert_syncs_core_fts(self):

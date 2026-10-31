@@ -11,6 +11,7 @@ Tests submodules directly:
 """
 
 import unittest
+from unittest.mock import patch, MagicMock
 
 import vault
 import vault.core
@@ -175,7 +176,6 @@ class TestVaultSearchSubmodule(unittest.TestCase):
     def test_cross_encoder_cached(self):
         vault.search._clear_cross_encoder_cache()
         import sys
-        from unittest.mock import MagicMock
         mock_st = MagicMock()
         mock_ce_cls = MagicMock()
         mock_inst = MagicMock()
@@ -265,6 +265,29 @@ class TestVaultDefaultDenyIsolation(unittest.TestCase):
             cs.shutdown()
             import shutil
             shutil.rmtree(temp_ws, ignore_errors=True)
+
+
+class TestVaultInitSearch(unittest.TestCase):
+    """ANTI-FRAGILITY: [EXT-14] Test fts_rebuild_on_start self-healing."""
+
+    def test_init_search_disabled_returns_false(self):
+        """When fts_rebuild_on_start is False, init_search returns False without rebuilding."""
+        with patch.dict(vault.search._get_config(), {"fts_rebuild_on_start": False}):
+            with patch("vault.search.rebuild_fts_index") as mock_rebuild:
+                res = vault.search.init_search()
+                self.assertFalse(res)
+                mock_rebuild.assert_not_called()
+
+    def test_init_search_enabled_triggers_rebuild_and_resets_config(self):
+        """When fts_rebuild_on_start is True, init_search triggers rebuild and clears flag."""
+        cfg = vault.search._get_config()
+        with patch.dict(cfg, {"fts_rebuild_on_start": True}):
+            with patch("vault.search.rebuild_fts_index") as mock_rebuild, \
+                 patch("config.save_settings"):
+                res = vault.search.init_search()
+                self.assertTrue(res)
+                mock_rebuild.assert_called_once()
+                self.assertFalse(cfg.get("fts_rebuild_on_start"))
 
 
 if __name__ == "__main__":

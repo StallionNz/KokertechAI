@@ -5,6 +5,7 @@ Refactored: orchestrates mixins from app_ui, app_hotkeys, app_plugins, app_lifec
 import os
 import sys
 import threading
+import sqlite3
 
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QIcon
@@ -304,6 +305,12 @@ class KokertechDashboard(
             self.startup_api_check()
         if CONFIG.get("discovery_probe_on_startup", False):
             self.setup_discovery_probe(self)
+        if CONFIG.get("fts_rebuild_on_start", False):
+            try:
+                import vault.search
+                vault.search.init_search()
+            except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError) as e:
+                self.file_logger.warning(f"Deferred FTS index rebuild failed: {e}")
 
     def _run_onboarding_or_show(self):
         try:
