@@ -57,6 +57,13 @@ _PERSONA_PROMPTS = {
         "You are a Synthesizer Agent. Your role is to compile, integrate, "
         "and harmonize findings and outputs from multiple sources into a coherent whole."
     ),
+    "DataAnalyst": (
+        "You are a Data Analyst Agent. Your role is to inspect, validate, "
+        "and reason over tabular datasets (CSV, JSON, SQL tables), compute descriptive "
+        "statistics, detect anomalies and outliers, and generate robust data processing "
+        "and transformation code (e.g. pandas, polars, or standard Python). "
+        "Provide clear statistical summaries, actionable insights, and structured findings."
+    ),
 }
 
 PERSONA_CONFIGS = {
@@ -67,6 +74,7 @@ PERSONA_CONFIGS = {
     "Synthesizer": {"temperature": 0.3, "max_tokens": 2000},
     "Orchestrator": {"temperature": 0.3, "max_tokens": 2000},
     "ToolUser": {"temperature": 0.3, "max_tokens": 2000},
+    "DataAnalyst": {"temperature": 0.2, "max_tokens": 2500},
 }
 
 VALID_PERSONAS = frozenset(_PERSONA_PROMPTS.keys())
@@ -215,6 +223,13 @@ class SynthesizerAgent(SubAgent):
 
     def __init__(self, **kwargs):
         super().__init__(persona="Synthesizer", **kwargs)
+
+
+class DataAnalystAgent(SubAgent):
+    """DataAnalyst — inspect tabular datasets, statistics, anomaly detection, and data processing [EXT-33]."""
+
+    def __init__(self, **kwargs):
+        super().__init__(persona="DataAnalyst", **kwargs)
 
 
 class ToolUserAgent(SubAgent):

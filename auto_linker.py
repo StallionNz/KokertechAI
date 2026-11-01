@@ -9,7 +9,7 @@ import json
 import os
 import sqlite3
 from datetime import datetime, timezone
-from typing import List, Dict, Tuple, Any
+from typing import List, Dict, Tuple, Any, Callable, Optional
 from contextlib import contextmanager
 
 from logging_config import get_logger
@@ -113,7 +113,9 @@ def get_unlinked_node_ids() -> Tuple[List[int], Dict[int, str], set]:
 
 
 def suggest_links(
-    threshold: float = 0.5, max_results: int = 10
+    threshold: float = 0.5,
+    max_results: int = 10,
+    check_interrupted: Optional[Callable[[], bool]] = None,
 ) -> List[Dict[str, Any]]:
     """Find semantically similar but disconnected node pairs.
 
@@ -151,7 +153,13 @@ def suggest_links(
 
     results = []
     for i in range(len(valid_ids)):
+        if check_interrupted and check_interrupted():
+            logger.debug("suggest_links interrupted during outer pairwise loop [ENH-22]")
+            return []
         for j in range(i + 1, len(valid_ids)):
+            if check_interrupted and (j % 20 == 0) and check_interrupted():
+                logger.debug("suggest_links interrupted during inner pairwise loop [ENH-22]")
+                return []
             pair = (valid_ids[i], valid_ids[j])
             rev_pair = (valid_ids[j], valid_ids[i])
             if pair in linked or rev_pair in linked:

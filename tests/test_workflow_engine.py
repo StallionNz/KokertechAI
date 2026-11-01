@@ -1,5 +1,5 @@
 """Unit tests for workflow_engine.py."""
-import sys, threading, unittest
+import os, threading, unittest
 from unittest.mock import MagicMock, patch
 
 
@@ -535,6 +535,160 @@ class TestWorkflowDependencyGraph(unittest.TestCase):
         self.assertEqual(wf.get_dependencies("a"), [])
         self.assertEqual(wf.get_dependencies("b"), ["a"])
         self.assertEqual(wf.get_dependencies("nonexistent"), [])
+
+
+class TestWorkflowCheckpointAndResume(unittest.TestCase):
+    """ANTI-FRAGILITY: [EXT-26] Unit tests for workflow execution checkpointing and resumption."""
+
+    def setUp(self):
+        import tempfile
+        self._tmpdir = tempfile.mkdtemp(prefix="wf_cp_test_")
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+    def test_save_and_load_workflow_checkpoint(self):
+        from workflow_engine import (
+            StepResult,
+            save_workflow_checkpoint,
+            load_workflow_checkpoint,
+        )
+        srs = [
+            StepResult(step_name="s1", status="success", output="ok1"),
+            StepResult(step_name="s2", status="failed", error="err2"),
+        ]
+        cp_path = save_workflow_checkpoint(
+            checkpoint_id="cp_123",
+            workflow_name="TestPipe",
+            step_results=srs,
+            workflow_path=os.path.join(self._tmpdir, "pipe.yaml"),
+            checkpoint_dir=self._tmpdir,
+        )
+        self.assertTrue(os.path.isfile(cp_path))
+
+        loaded = load_workflow_checkpoint("cp_123", checkpoint_dir=self._tmpdir)
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded["checkpoint_id"], "cp_123")
+        self.assertEqual(loaded["workflow_name"], "TestPipe")
+        self.assertEqual(len(loaded["step_results"]), 2)
+        self.assertEqual(loaded["step_results"][0]["status"], "success")
+        self.assertEqual(loaded["step_results"][1]["error"], "err2")
+
+    def test_execute_workflow_creates_checkpoint(self):
+        from workflow_engine import WorkflowDefinition, WorkflowStep, execute_workflow, load_workflow_checkpoint
+        steps = [
+            WorkflowStep(name="s1", action="CMD1"),
+            WorkflowStep(name="s2", action="CMD2"),
+        ]
+        wf = WorkflowDefinition(name="CheckpointedPipe", steps=steps)
+
+        with patch("workflow_engine.execute_step") as mock_exec:
+            from workflow_engine import StepResult
+            mock_exec.side_effect = [
+                StepResult(step_name="s1", status="success", output="done1"),
+                StepResult(step_name="s2", status="success", output="done2"),
+            ]
+            res = execute_workflow(
+                wf,
+                checkpoint_id="auto_cp_01",
+                checkpoint_dir=self._tmpdir,
+            )
+
+        self.assertEqual(res.overall, "success")
+        loaded = load_workflow_checkpoint("auto_cp_01", checkpoint_dir=self._tmpdir)
+        self.assertIsNotNone(loaded)
+        self.assertEqual(len(loaded["step_results"]), 2)
+        self.assertEqual(loaded["step_results"][0]["step_name"], "s1")
+        self.assertEqual(loaded["step_results"][1]["step_name"], "s2")
+
+    def test_resume_from_failed_step_preserves_completed_and_runs_remaining(self):
+        import os
+        from workflow_engine import WorkflowEngine, StepResult
+
+        # Create a sample yaml workflow in temp directory
+        wf_content = """name: ResumePipeline
+steps:
+  - name: step1
+    action: A1
+  - name: step2
+    action: A2
+    depends_on: [step1]
+  - name: step3
+    action: A3
+    depends_on: [step2]
+"""
+        wf_file = os.path.join(self._tmpdir, "resume_wf.yaml")
+        with open(wf_file, "w", encoding="utf-8") as f:
+            f.write(wf_content)
+
+        engine = WorkflowEngine(workflows_dir=self._tmpdir)
+
+        # First run: step1 succeeds, step2 fails, step3 is skipped
+        with patch("workflow_engine.execute_step") as mock_exec:
+            mock_exec.side_effect = [
+                StepResult(step_name="step1", status="success", output="out1"),
+                StepResult(step_name="step2", status="failed", error="out2 failure"),
+            ]
+            run1 = engine.execute(
+                "resume_wf.yaml",
+                checkpoint_id="res_001",
+                checkpoint_dir=self._tmpdir,
+            )
+
+        self.assertFalse(run1["ok"])
+        self.assertEqual(run1["overall"], "failed")
+        self.assertEqual(len(run1["steps"]), 3)
+        self.assertEqual(run1["steps"][0]["status"], "success")
+        self.assertEqual(run1["steps"][1]["status"], "failed")
+        self.assertEqual(run1["steps"][2]["status"], "skipped")
+
+        # Second run (resume): step1 is loaded from checkpoint, step2 runs and succeeds, step3 runs and succeeds
+        with patch("workflow_engine.execute_step") as mock_exec:
+            mock_exec.side_effect = [
+                StepResult(step_name="step2", status="success", output="out2 repaired"),
+                StepResult(step_name="step3", status="success", output="out3 done"),
+            ]
+            resumed = engine.resume("res_001", checkpoint_dir=self._tmpdir)
+
+        self.assertTrue(resumed["ok"])
+        self.assertEqual(resumed["overall"], "success")
+        self.assertEqual(len(resumed["steps"]), 3)
+        self.assertEqual(resumed["steps"][0]["name"], "step1")
+        self.assertEqual(resumed["steps"][0]["status"], "success")
+        self.assertEqual(resumed["steps"][0]["output"], "out1")  # Preserved from checkpoint
+        self.assertEqual(resumed["steps"][1]["name"], "step2")
+        self.assertEqual(resumed["steps"][1]["status"], "success")
+        self.assertEqual(resumed["steps"][1]["output"], "out2 repaired")
+        self.assertEqual(resumed["steps"][2]["name"], "step3")
+        self.assertEqual(resumed["steps"][2]["status"], "success")
+
+    def test_resume_nonexistent_checkpoint_returns_error(self):
+        from workflow_engine import WorkflowEngine
+        engine = WorkflowEngine(workflows_dir=self._tmpdir)
+        res = engine.resume("missing_checkpoint_id", checkpoint_dir=self._tmpdir)
+        self.assertFalse(res["ok"])
+        self.assertIn("Checkpoint not found", res["error"])
+
+    def test_resume_already_succeeded_checkpoint(self):
+        from workflow_engine import WorkflowEngine, save_workflow_checkpoint, StepResult
+        srs = [StepResult(step_name="done_step", status="success", output="all done")]
+        wf_file = os.path.join(self._tmpdir, "done_wf.yaml")
+        with open(wf_file, "w", encoding="utf-8") as f:
+            f.write("name: DoneWF\nsteps:\n  - name: done_step\n    action: NOP\n")
+
+        save_workflow_checkpoint(
+            checkpoint_id="all_done_cp",
+            workflow_name="DoneWF",
+            step_results=srs,
+            workflow_path=wf_file,
+            checkpoint_dir=self._tmpdir,
+        )
+
+        engine = WorkflowEngine(workflows_dir=self._tmpdir)
+        res = engine.resume("all_done_cp", checkpoint_dir=self._tmpdir)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["overall"], "success")
 
 
 if __name__ == "__main__":

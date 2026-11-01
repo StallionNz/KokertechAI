@@ -142,5 +142,48 @@ class TestSessionLogTabMixin(unittest.TestCase):
         finally: pr.stop()
         pr_mock.assert_called_once()
 
+    def test_render_data_preserves_selected_session_row(self):
+        """ANTI-FRAGILITY: [ENH-45] Selection on session table is preserved across UI rebuild."""
+        from tabs.session_log_tab import SessionLogTabMixin
+        import tabs.session_log_tab as slt
+        slt._count_files = lambda s: (1, 0, [], [])
+        obj = SessionLogTabMixin()
+        self._mk(obj)
+        obj.findChild = MagicMock()
+        obj._slog_stats = {
+            "sessions": 2, "hours": 4, "created": 0, "modified": 0, "changed": 0,
+            "session_list": [
+                {"session": 1, "date": "2026-07-09", "duration": "2h", "focus": "s1"},
+                {"session": 2, "date": "2026-07-10", "duration": "2h", "focus": "s2"},
+            ],
+            "sprint_hours": {}, "tag_frequency": {},
+            "created_files": [], "modified_files": [], "date_range": ("a", "b"),
+        }
+        obj._slog_update_ui()
+        self.assertEqual(obj.slog_table.rowCount(), 2)
+
+        # Find row containing Session 2 and select it
+        row_for_s2 = -1
+        for r in range(obj.slog_table.rowCount()):
+            if obj.slog_table.item(r, 0).text() == "2":
+                row_for_s2 = r
+                break
+        self.assertGreaterEqual(row_for_s2, 0)
+        obj.slog_table.setCurrentCell(row_for_s2, 0)
+        self.assertEqual(obj.slog_table.item(obj.slog_table.currentRow(), 0).text(), "2")
+
+        # Re-render UI with updated session data
+        obj._slog_stats["session_list"] = [
+            {"session": 3, "date": "2026-07-11", "duration": "1h", "focus": "s3"},
+            {"session": 2, "date": "2026-07-10", "duration": "2h", "focus": "s2"},
+            {"session": 1, "date": "2026-07-09", "duration": "2h", "focus": "s1"},
+        ]
+        obj._slog_update_ui()
+
+        # Selection should remain pinned to Session 2 across the rebuild
+        self.assertIsNotNone(obj.slog_table.currentItem())
+        self.assertEqual(obj.slog_table.item(obj.slog_table.currentRow(), 0).text(), "2")
+
+
 if __name__ == "__main__":
     unittest.main()

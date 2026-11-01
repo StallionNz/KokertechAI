@@ -12,6 +12,7 @@ import sys
 import sqlite3
 import json
 import threading
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
 from config import CONFIG
@@ -134,7 +135,7 @@ def list_recent_sessions(limit: int = 10) -> list:
 
 
 def get_session_context(limit: int = 10) -> str:
-    """Get a formatted context string that groups episodic entries by session."""
+    """Get a formatted context string that groups episodic entries by session [ENH-30]."""
     ensure_tables_exist()
     with get_conn() as conn:
         try:
@@ -146,20 +147,30 @@ def get_session_context(limit: int = 10) -> str:
             return "No episodic journal entries yet."
         if not sessions:
             return "No episodic journal entries yet."
+
+        session_ids = [s["session_id"] for s in sessions if s["session_id"]]
+        entries_by_session = defaultdict(list)
+        if session_ids:
+            placeholders = ",".join("?" * len(session_ids))
+            all_entries = conn.execute(
+                f"SELECT session_id, summary, importance_score FROM episodic_journal "  # noqa: S608
+                f"WHERE session_id IN ({placeholders}) ORDER BY id DESC",
+                session_ids,
+            ).fetchall()
+            for row in all_entries:
+                sid = row["session_id"]
+                if len(entries_by_session[sid]) < 5:
+                    entries_by_session[sid].append(row)
+
     parts = []
     for s in sessions:
         sid = s["session_id"]
         parts.append(f"--- Session: {sid} ---")
         if s["summary"]:
             parts.append(f"Summary: {s['summary']}")
-        with get_conn() as conn:
-            entries = conn.execute(
-                "SELECT summary, importance_score FROM episodic_journal "
-                "WHERE session_id = ? ORDER BY id DESC LIMIT 5",
-                (sid,),
-            ).fetchall()
-            for e in entries:
-                parts.append(f"  [{e['summary'][:100]}] (importance={e['importance_score']})")
+        entries = entries_by_session.get(sid, [])
+        for e in entries:
+            parts.append(f"  [{e['summary'][:100]}] (importance={e['importance_score']})")
     return "\n".join(parts)
 
 
@@ -392,15 +403,16 @@ def generate_daily_summary(log_callback=None) -> int:
             importance=9,
             metadata={"summarized_in_daily": "true"},
         )
-        for e in unsummarized:
+        if unsummarized:
             try:
                 with get_conn() as conn:
-                    old_meta = json.loads(e["metadata"]) if e["metadata"] else {}
-                    old_meta["summarized_in_daily"] = "true"
-                    conn.execute(
-                        "UPDATE episodic_journal SET metadata = ? WHERE id = ?",
-                        (json.dumps(old_meta), e["id"])
-                    )
+                    for e in unsummarized:
+                        old_meta = json.loads(e["metadata"]) if e["metadata"] else {}
+                        old_meta["summarized_in_daily"] = "true"
+                        conn.execute(
+                            "UPDATE episodic_journal SET metadata = ? WHERE id = ?",
+                            (json.dumps(old_meta), e["id"])
+                        )
                     conn.commit()
             except (sqlite3.Error, OSError, ValueError, KeyError) as e_write:
                 _get_logger().warning(f"Daily summary metadata update failed (vault write — possible data loss): {e_write}")

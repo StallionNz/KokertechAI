@@ -120,6 +120,25 @@ class TestSubAgent(unittest.TestCase):
         self.assertEqual(s.temperature, 0.3)
         self.assertEqual(s.max_tokens, 2000)
 
+    def test_dataanalyst_default_persona(self):
+        """ANTI-FRAGILITY: [EXT-33] DataAnalystAgent config and persona validation."""
+        from sub_agents import DataAnalystAgent, VALID_PERSONAS
+        self.assertIn("DataAnalyst", VALID_PERSONAS)
+        d = DataAnalystAgent()
+        self.assertEqual(d.persona, "DataAnalyst")
+        self.assertEqual(d.temperature, 0.2)
+        self.assertEqual(d.max_tokens, 2500)
+        self.assertIn("tabular datasets", d._system_prompt())
+
+    def test_dataanalyst_prompt_builder_config(self):
+        """ANTI-FRAGILITY: [EXT-33] PromptBuilder SUB_AGENT_PERSONAS contains DataAnalyst."""
+        from prompt_builder import get_persona_config, list_personas
+        self.assertIn("DataAnalyst", list_personas())
+        cfg = get_persona_config("DataAnalyst")
+        self.assertEqual(cfg["temperature"], 0.2)
+        self.assertEqual(cfg["max_tokens"], 2500)
+        self.assertIn("tabular data structures", cfg["system"])
+
     def test_tooluser_default_persona(self):
         from sub_agents import ToolUserAgent
         t = ToolUserAgent()

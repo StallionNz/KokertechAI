@@ -93,15 +93,39 @@ class AutoLinkWorker(QThread):
         super().__init__(parent)
         self.threshold = threshold
         self.max_results = max_results
+        self._interrupted = False
+
+    def requestInterruption(self):
+        """Request thread interruption defensively tracking python state [ENH-22]."""
+        self._interrupted = True
+        try:
+            super().requestInterruption()
+        except (RuntimeError, AttributeError):
+            # intentional teardown guard: C++ QThread object may already be deleted
+            pass
+
+    def isInterruptionRequested(self) -> bool:
+        """Check if cooperative cancellation was requested [ENH-22]."""
+        if self._interrupted:
+            return True
+        try:
+            return super().isInterruptionRequested()
+        except (RuntimeError, AttributeError):
+            return False
 
     def run(self):
         try:
+            if self.isInterruptionRequested():
+                return
             self.status_signal.emit("🔗 Computing semantic link suggestions…")
             import auto_linker
             suggestions = auto_linker.suggest_links(
                 threshold=self.threshold,
                 max_results=self.max_results,
+                check_interrupted=self.isInterruptionRequested,
             )
+            if self.isInterruptionRequested():
+                return
             self.suggestions_ready.emit(suggestions)
         except ImportError:
             self.error_signal.emit("❌ auto_linker module not available.")

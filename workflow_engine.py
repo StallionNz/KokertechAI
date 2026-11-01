@@ -384,9 +384,97 @@ def _evaluate_if_condition(
     return True
 
 
-def execute_workflow(workflow, progress_callback=None, stop_event=None):
+DEFAULT_CHECKPOINT_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    ".scratch",
+    "workflow_checkpoints",
+)
+
+
+def save_workflow_checkpoint(
+    checkpoint_id: str,
+    workflow_name: str,
+    step_results: List[StepResult],
+    workflow_path: Optional[str] = None,
+    checkpoint_dir: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Save workflow execution state to a JSON checkpoint file [EXT-26].
+
+    Returns the absolute file path to the saved checkpoint.
     """
-    Execute a workflow definition, respecting dependencies and conditional branching.
+    safe_id = "".join(c for c in checkpoint_id if c.isalnum() or c in ("-", "_", "."))
+    if not safe_id:
+        safe_id = f"cp_{int(time.time())}"
+    target_dir = checkpoint_dir or DEFAULT_CHECKPOINT_DIR
+    os.makedirs(target_dir, exist_ok=True)
+    checkpoint_file = os.path.join(target_dir, f"{safe_id}.json")
+
+    data = {
+        "checkpoint_id": safe_id,
+        "workflow_name": workflow_name,
+        "workflow_path": workflow_path,
+        "timestamp": time.time(),
+        "step_results": [
+            {
+                "step_name": getattr(sr, "step_name", ""),
+                "status": getattr(sr, "status", ""),
+                "output": getattr(sr, "output", ""),
+                "error": getattr(sr, "error", ""),
+            }
+            for sr in step_results
+        ],
+        "metadata": metadata or {},
+    }
+
+    temp_file = f"{checkpoint_file}.tmp_{os.getpid()}_{int(time.time() * 1000)}"
+    try:
+        with open(temp_file, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(temp_file, checkpoint_file)
+    except (OSError, ValueError, TypeError) as err:
+        logger.error("Failed to save checkpoint %s: %s", safe_id, err)
+        if os.path.exists(temp_file):
+            try:
+                os.remove(temp_file)
+            except OSError as rm_err:
+                logger.debug("Failed to remove temp file %s: %s", temp_file, rm_err)
+    return checkpoint_file
+
+
+def load_workflow_checkpoint(
+    checkpoint_id: str,
+    checkpoint_dir: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Load workflow execution state from a JSON checkpoint file [EXT-26]."""
+    safe_id = "".join(c for c in checkpoint_id if c.isalnum() or c in ("-", "_", "."))
+    if not safe_id:
+        return None
+    target_dir = checkpoint_dir or DEFAULT_CHECKPOINT_DIR
+    checkpoint_file = os.path.join(target_dir, f"{safe_id}.json")
+    if not os.path.isfile(checkpoint_file):
+        return None
+    try:
+        with open(checkpoint_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError, TypeError) as e:
+        logger.error("Failed to load checkpoint %s: %s", checkpoint_id, e)
+    return None
+
+
+def execute_workflow(
+    workflow,
+    progress_callback=None,
+    stop_event=None,
+    checkpoint_id: Optional[str] = None,
+    resume_from_step: Optional[str] = None,
+    workflow_path: Optional[str] = None,
+    checkpoint_dir: Optional[str] = None,
+):
+    """
+    Execute a workflow definition, respecting dependencies and conditional branching [EXT-26].
     """
     result = WorkflowResult()
     step_results = []
@@ -440,15 +528,54 @@ def execute_workflow(workflow, progress_callback=None, stop_event=None):
                         )
                     )
 
+        if checkpoint_id:
+            save_workflow_checkpoint(
+                checkpoint_id=checkpoint_id,
+                workflow_name=getattr(workflow, "name", ""),
+                step_results=step_results,
+                workflow_path=workflow_path,
+                checkpoint_dir=checkpoint_dir,
+            )
+
     else:
-        # Sequential execution with pre-compiled dependency resolution and conditional branching [ENH-25]
+        # Sequential execution with pre-compiled dependency resolution and conditional branching [ENH-25, EXT-26]
         step_map = getattr(workflow, "step_map", None) or {s.name: s for s in workflow.steps}
         stopped_due_to_failure = False
+
+        cached_results: Dict[str, StepResult] = {}
+        resuming = bool(resume_from_step)
+
+        if checkpoint_id and resume_from_step:
+            cp_data = load_workflow_checkpoint(checkpoint_id, checkpoint_dir=checkpoint_dir)
+            if cp_data and isinstance(cp_data.get("step_results"), list):
+                for raw_sr in cp_data["step_results"]:
+                    s_name = raw_sr.get("step_name", "")
+                    if s_name:
+                        cached_results[s_name] = StepResult(
+                            step_name=s_name,
+                            status=raw_sr.get("status", ""),
+                            output=raw_sr.get("output", ""),
+                            error=raw_sr.get("error", ""),
+                        )
 
         for s in workflow.steps:
             if stop_event and stop_event.is_set():
                 step_results.append(StepResult(step_name=s.name, status="skipped"))
                 continue
+
+            # Check resume-from-step handling [EXT-26]
+            if resuming:
+                if s.name == resume_from_step:
+                    resuming = False
+                elif s.name in cached_results:
+                    cached_sr = cached_results[s.name]
+                    step_results.append(cached_sr)
+                    completed_map[s.name] = cached_sr.status
+                    if cached_sr.status == "failed" and s.on_failure == "stop":
+                        stopped_due_to_failure = True
+                    if progress_callback:
+                        progress_callback(cached_sr)
+                    continue
 
             is_failure_handler = bool(
                 s.if_condition
@@ -459,6 +586,14 @@ def execute_workflow(workflow, progress_callback=None, stop_event=None):
             if stopped_due_to_failure and not is_failure_handler:
                 step_results.append(StepResult(step_name=s.name, status="skipped"))
                 completed_map[s.name] = "skipped"
+                if checkpoint_id:
+                    save_workflow_checkpoint(
+                        checkpoint_id=checkpoint_id,
+                        workflow_name=getattr(workflow, "name", ""),
+                        step_results=step_results,
+                        workflow_path=workflow_path,
+                        checkpoint_dir=checkpoint_dir,
+                    )
                 continue
 
             # Check if_condition
@@ -466,6 +601,14 @@ def execute_workflow(workflow, progress_callback=None, stop_event=None):
                 if not _evaluate_if_condition(s.if_condition, step_results, completed_map):
                     step_results.append(StepResult(step_name=s.name, status="skipped"))
                     completed_map[s.name] = "skipped"
+                    if checkpoint_id:
+                        save_workflow_checkpoint(
+                            checkpoint_id=checkpoint_id,
+                            workflow_name=getattr(workflow, "name", ""),
+                            step_results=step_results,
+                            workflow_path=workflow_path,
+                            checkpoint_dir=checkpoint_dir,
+                        )
                     continue
 
             # Check dependencies via pre-compiled graph [ENH-25]
@@ -483,11 +626,28 @@ def execute_workflow(workflow, progress_callback=None, stop_event=None):
             if not deps_met:
                 step_results.append(StepResult(step_name=s.name, status="skipped"))
                 completed_map[s.name] = "skipped"
+                if checkpoint_id:
+                    save_workflow_checkpoint(
+                        checkpoint_id=checkpoint_id,
+                        workflow_name=getattr(workflow, "name", ""),
+                        step_results=step_results,
+                        workflow_path=workflow_path,
+                        checkpoint_dir=checkpoint_dir,
+                    )
                 continue
 
             sr = execute_step(s)
             step_results.append(sr)
             completed_map[s.name] = sr.status
+
+            if checkpoint_id:
+                save_workflow_checkpoint(
+                    checkpoint_id=checkpoint_id,
+                    workflow_name=getattr(workflow, "name", ""),
+                    step_results=step_results,
+                    workflow_path=workflow_path,
+                    checkpoint_dir=checkpoint_dir,
+                )
 
             if sr.status == "failed" and s.on_failure == "stop":
                 stopped_due_to_failure = True
@@ -508,12 +668,29 @@ def execute_workflow(workflow, progress_callback=None, stop_event=None):
     return result
 
 
-def execute_workflow_async(workflow, progress_callback=None, done_callback=None, stop_event=None):
+def execute_workflow_async(
+    workflow,
+    progress_callback=None,
+    done_callback=None,
+    stop_event=None,
+    checkpoint_id: Optional[str] = None,
+    resume_from_step: Optional[str] = None,
+    workflow_path: Optional[str] = None,
+    checkpoint_dir: Optional[str] = None,
+):
     """
-    Execute a workflow asynchronously in a background thread.
+    Execute a workflow asynchronously in a background thread [EXT-26].
     """
     def _run():
-        result = execute_workflow(workflow, progress_callback=progress_callback, stop_event=stop_event)
+        result = execute_workflow(
+            workflow,
+            progress_callback=progress_callback,
+            stop_event=stop_event,
+            checkpoint_id=checkpoint_id,
+            resume_from_step=resume_from_step,
+            workflow_path=workflow_path,
+            checkpoint_dir=checkpoint_dir,
+        )
         if done_callback:
             done_callback(result)
 
@@ -524,7 +701,7 @@ def execute_workflow_async(workflow, progress_callback=None, done_callback=None,
 
 class WorkflowEngine:
     """
-    High-level interface for listing and executing workflows.
+    High-level interface for listing, executing, and resuming workflows [EXT-26].
     """
 
     def __init__(self, workflows_dir: Optional[str] = None):
@@ -550,9 +727,14 @@ class WorkflowEngine:
             logger.error("Failed to list workflows in %s: %s", self.workflows_dir, e)
             return []
 
-    def execute(self, name_or_path: str) -> Dict[str, Any]:
+    def execute(
+        self,
+        name_or_path: str,
+        checkpoint_id: Optional[str] = None,
+        checkpoint_dir: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
-        Execute a workflow by name or file path and return a summary result dictionary.
+        Execute a workflow by name or file path and return a summary result dictionary [EXT-26].
         """
         path = name_or_path
         if not os.path.isabs(path) and not os.path.isfile(path):
@@ -567,7 +749,90 @@ class WorkflowEngine:
             with open(path, "r", encoding="utf-8") as f:
                 content = f.read()
             definition = parse_yaml(content)
-            result = execute_workflow(definition)
+            result = execute_workflow(
+                definition,
+                checkpoint_id=checkpoint_id,
+                workflow_path=path,
+                checkpoint_dir=checkpoint_dir,
+            )
+            is_ok = result.overall == "success"
+            res = {
+                "ok": is_ok,
+                "overall": result.overall,
+                "error": None if is_ok else "Workflow execution failed or skipped steps",
+                "steps": [
+                    {"name": s.step_name, "status": s.status, "output": s.output, "error": s.error}
+                    for s in result.steps
+                ],
+            }
+            if checkpoint_id:
+                res["checkpoint_id"] = checkpoint_id
+            return res
+        except (ValueError, OSError, RuntimeError, TypeError, KeyError) as e:
+            logger.error("WorkflowEngine execution error: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    def resume(
+        self,
+        checkpoint_id: str,
+        checkpoint_dir: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Resume a previously interrupted or failed workflow from its checkpoint [EXT-26].
+        """
+        try:
+            cp = load_workflow_checkpoint(checkpoint_id, checkpoint_dir=checkpoint_dir)
+            if not cp:
+                return {"ok": False, "error": f"Checkpoint not found: {checkpoint_id}"}
+
+            workflow_path = cp.get("workflow_path")
+            workflow_name = cp.get("workflow_name")
+
+            # Resolve workflow file path
+            path = None
+            if workflow_path and os.path.isfile(workflow_path):
+                path = workflow_path
+            elif workflow_name:
+                for ext in (".yaml", ".yml", ""):
+                    cand = os.path.join(self.workflows_dir, f"{workflow_name}{ext}")
+                    if os.path.isfile(cand):
+                        path = cand
+                        break
+
+            if not path or not os.path.isfile(path):
+                return {"ok": False, "error": f"Workflow definition file not found for checkpoint: {checkpoint_id}"}
+
+            with open(path, "r", encoding="utf-8") as f:
+                content = f.read()
+            definition = parse_yaml(content)
+
+            # Determine resumption target step: first step that failed or was skipped
+            raw_steps = cp.get("step_results", [])
+            completed_status = {s.get("step_name"): s.get("status") for s in raw_steps}
+
+            resume_step = None
+            for s in definition.steps:
+                st = completed_status.get(s.name)
+                if st != "success":
+                    resume_step = s.name
+                    break
+
+            if not resume_step:
+                return {
+                    "ok": True,
+                    "overall": "success",
+                    "error": None,
+                    "steps": raw_steps,
+                    "checkpoint_id": checkpoint_id,
+                }
+
+            result = execute_workflow(
+                definition,
+                checkpoint_id=checkpoint_id,
+                resume_from_step=resume_step,
+                workflow_path=path,
+                checkpoint_dir=checkpoint_dir,
+            )
             is_ok = result.overall == "success"
             return {
                 "ok": is_ok,
@@ -577,9 +842,10 @@ class WorkflowEngine:
                     {"name": s.step_name, "status": s.status, "output": s.output, "error": s.error}
                     for s in result.steps
                 ],
+                "checkpoint_id": checkpoint_id,
             }
         except (ValueError, OSError, RuntimeError, TypeError, KeyError) as e:
-            logger.error("WorkflowEngine execution error: %s", e)
+            logger.error("WorkflowEngine resume error: %s", e)
             return {"ok": False, "error": str(e)}
 
 

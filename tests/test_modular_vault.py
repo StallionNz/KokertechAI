@@ -290,6 +290,40 @@ class TestVaultInitSearch(unittest.TestCase):
                 self.assertFalse(cfg.get("fts_rebuild_on_start"))
 
 
+class TestSessionContextBatching(unittest.TestCase):
+    """ANTI-FRAGILITY: [ENH-30] Test batched session context generation without N+1 queries."""
+
+    def test_get_session_context_batched(self):
+        vault.ensure_tables_exist()
+        sid1 = vault.sessions.start_new_session()
+        sid2 = vault.sessions.start_new_session()
+
+        with vault.db.get_conn() as conn:
+            conn.execute(
+                "UPDATE session_metadata SET summary = ? WHERE session_id = ?",
+                ("Session One Summary", sid1),
+            )
+            conn.execute(
+                "UPDATE session_metadata SET summary = ? WHERE session_id = ?",
+                ("Session Two Summary", sid2),
+            )
+            conn.execute(
+                "INSERT INTO episodic_journal (timestamp, session_id, summary, importance_score) VALUES (?, ?, ?, ?)",
+                ("2026-11-01 10:00:00", sid1, "Task A accomplished in session 1", 8)
+            )
+            conn.execute(
+                "INSERT INTO episodic_journal (timestamp, session_id, summary, importance_score) VALUES (?, ?, ?, ?)",
+                ("2026-11-01 10:05:00", sid2, "Task B accomplished in session 2", 9)
+            )
+            conn.commit()
+
+        ctx = vault.sessions.get_session_context(limit=5)
+        self.assertIn("Session One Summary", ctx)
+        self.assertIn("Task A accomplished", ctx)
+        self.assertIn("Session Two Summary", ctx)
+        self.assertIn("Task B accomplished", ctx)
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -208,20 +208,35 @@ class TestSessionJournalTabMixin(unittest.TestCase):
 
 
     @patch("tabs.session_journal_tab.get_session_events")
-
     def test_search_no_match_returns_empty(self, mock_get_events):
-
         mock_get_events.return_value = [
-
             {"timestamp": "2026-07-12T14:30:00", "session_offset_s": 100, "category": "session", "message": "Started", "data": {}},
-
         ]
-
         self.sj._sj_search.text.return_value = "nonexistent"
-
         self.sj._sj_refresh()
-
         self.sj._sj_table.setRowCount.assert_called_with(0)
+
+    @patch("tabs.session_journal_tab.get_session_events")
+    def test_search_regex_pattern_match(self, mock_get_events):
+        """ANTI-FRAGILITY: [EXT-31] Search matches using compiled regular expressions."""
+        mock_get_events.return_value = [
+            {"timestamp": "2026-07-12T14:30:00", "session_offset_s": 100, "category": "session", "message": "Task 123 completed", "data": {}},
+            {"timestamp": "2026-07-12T14:35:00", "session_offset_s": 400, "category": "task", "message": "Task abc failed", "data": {}},
+        ]
+        self.sj._sj_search.text.return_value = r"task\s+\d+"
+        self.sj._sj_refresh()
+        self.sj._sj_table.setRowCount.assert_called_with(1)
+
+    @patch("tabs.session_journal_tab.get_session_events")
+    def test_search_invalid_regex_falls_back_to_substring(self, mock_get_events):
+        """ANTI-FRAGILITY: [EXT-31] Invalid regex syntax falls back to substring matching without crashing."""
+        mock_get_events.return_value = [
+            {"timestamp": "2026-07-12T14:30:00", "session_offset_s": 100, "category": "session", "message": "Note [unclosed bracket in text", "data": {}},
+            {"timestamp": "2026-07-12T14:35:00", "session_offset_s": 400, "category": "task", "message": "Normal message", "data": {}},
+        ]
+        self.sj._sj_search.text.return_value = "[unclosed"
+        self.sj._sj_refresh()
+        self.sj._sj_table.setRowCount.assert_called_with(1)
 
 
     @patch("tabs.session_journal_tab.get_session_events")

@@ -291,5 +291,61 @@ class TestPluginStoreTabMixin(unittest.TestCase):
         self.assertEqual(obj._ps_table.currentRow(), 0)
 
 
+    def test_toggle_disabling_plugin_with_dependents_cancels_on_reject(self):
+        """ANTI-FRAGILITY: [ENH-40] Disabling a plugin with active dependents shows confirmation dialog and cancels on No."""
+        from PyQt6.QtWidgets import QMessageBox
+        from tabs.plugin_store_tab import PluginStoreTabMixin
+        obj = PluginStoreTabMixin()
+        obj.log_to_audit = MagicMock()
+        with patch.object(obj, "_ps_refresh_table"):
+            obj._tab = obj.create_plugin_store_tab()
+
+        mock_pr = MagicMock()
+        mock_pr.plugins = {"read_file": {}, "index_document": {}}
+        mock_pr.metadata = {
+            "read_file": {"name": "Read File", "description": "Read", "version": "1.0", "tags": []},
+            "index_document": {"name": "Index Document", "description": "Index", "version": "1.0", "tags": []},
+        }
+        mock_pr.get_execution_errors.return_value = {}
+        mock_pr.get_plugin_health_scores.return_value = {}
+        mock_pr.is_enabled.side_effect = lambda cmd: True
+
+        with patch.object(obj, "_ps_get_registry", return_value=mock_pr):
+            obj._ps_refresh_table()
+            obj._ps_select_by_command("read_file")
+            with patch("tabs.plugin_store_tab.QMessageBox.question", return_value=QMessageBox.StandardButton.No) as mock_dialog:
+                obj._ps_toggle_selected()
+                mock_dialog.assert_called_once()
+                mock_pr.toggle.assert_not_called()
+
+    def test_toggle_disabling_plugin_with_dependents_proceeds_on_accept(self):
+        """ANTI-FRAGILITY: [ENH-40] Disabling a plugin with active dependents proceeds when user clicks Yes."""
+        from PyQt6.QtWidgets import QMessageBox
+        from tabs.plugin_store_tab import PluginStoreTabMixin
+        obj = PluginStoreTabMixin()
+        obj.log_to_audit = MagicMock()
+        with patch.object(obj, "_ps_refresh_table"):
+            obj._tab = obj.create_plugin_store_tab()
+
+        mock_pr = MagicMock()
+        mock_pr.plugins = {"read_file": {}, "index_document": {}}
+        mock_pr.metadata = {
+            "read_file": {"name": "Read File", "description": "Read", "version": "1.0", "tags": []},
+            "index_document": {"name": "Index Document", "description": "Index", "version": "1.0", "tags": []},
+        }
+        mock_pr.get_execution_errors.return_value = {}
+        mock_pr.get_plugin_health_scores.return_value = {}
+        mock_pr.is_enabled.side_effect = lambda cmd: True
+        mock_pr.toggle.return_value = False
+
+        with patch.object(obj, "_ps_get_registry", return_value=mock_pr):
+            obj._ps_refresh_table()
+            obj._ps_select_by_command("read_file")
+            with patch("tabs.plugin_store_tab.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes) as mock_dialog:
+                obj._ps_toggle_selected()
+                mock_dialog.assert_called_once()
+                mock_pr.toggle.assert_called_once_with("read_file")
+
+
 if __name__ == "__main__":
     unittest.main()

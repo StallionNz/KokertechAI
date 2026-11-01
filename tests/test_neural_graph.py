@@ -888,7 +888,7 @@ class TestAutoLinkWorker(unittest.TestCase):
         ]
         with patch("auto_linker.suggest_links", return_value=mock_suggestions) as mock_suggest:
             worker.run()
-            mock_suggest.assert_called_once_with(threshold=0.6, max_results=5)
+            mock_suggest.assert_called_once_with(threshold=0.6, max_results=5, check_interrupted=worker.isInterruptionRequested)
 
         self.assertEqual(len(suggestions_received), 1)
         self.assertEqual(suggestions_received[0], mock_suggestions)
@@ -905,6 +905,32 @@ class TestAutoLinkWorker(unittest.TestCase):
 
         self.assertEqual(len(errors_received), 1)
         self.assertIn("Database lock", errors_received[0])
+
+    def test_run_aborts_promptly_when_interruption_requested(self):
+        """ANTI-FRAGILITY: [ENH-22] AutoLinkWorker checks interruption and returns without emitting."""
+        worker = AutoLinkWorker()
+        worker.requestInterruption()
+        suggestions_received = []
+        worker.suggestions_ready.connect(suggestions_received.append)
+
+        with patch("auto_linker.suggest_links") as mock_suggest:
+            worker.run()
+            mock_suggest.assert_not_called()
+
+        self.assertEqual(len(suggestions_received), 0)
+
+    def test_auto_linker_suggest_links_cooperative_cancellation(self):
+        """ANTI-FRAGILITY: [ENH-22] suggest_links stops pairwise loop when check_interrupted returns True."""
+        import auto_linker
+        mock_model = MagicMock()
+        mock_model.encode.return_value = [[1.0, 0.0], [1.0, 0.0], [1.0, 0.0]]
+        unlinked = ([1, 2, 3], {1: "Node 1", 2: "Node 2", 3: "Node 3"}, set())
+
+        with patch("auto_linker.get_unlinked_node_ids", return_value=unlinked), \
+             patch.object(auto_linker.memory_vault, "_get_model", return_value=mock_model):
+            # check_interrupted returns True immediately
+            res = auto_linker.suggest_links(check_interrupted=lambda: True)
+            self.assertEqual(res, [])
 
 
 class _MockDashboard(_MockParent, NeuralGraphTabMixin):
@@ -1375,6 +1401,27 @@ class TestGraphRAGCascadeCleanup(unittest.TestCase):
             ).fetchall()
             self.assertEqual(len(remaining_links), 0)
 
+    def test_delete_memory_links_for_node_direct(self):
+        """delete_memory_links_for_node severs both inbound and outbound memory links [EXT-12]."""
+        from vault.core import store_memory
+        from vault.graph import link_memories, delete_memory_links_for_node, get_memory_links
+
+        m1 = store_memory("Direct Link Node A")
+        m2 = store_memory("Direct Link Node B")
+        m3 = store_memory("Direct Link Node C")
+
+        link_memories(m1, m2, "RELATES_TO")
+        link_memories(m3, m1, "REFERENCES")
+
+        links_before = get_memory_links(node_id=m1)
+        self.assertEqual(len(links_before), 2)
+
+        deleted_count = delete_memory_links_for_node(m1)
+        self.assertEqual(deleted_count, 2)
+
+        links_after = get_memory_links(node_id=m1)
+        self.assertEqual(len(links_after), 0)
+
 
 class TestCommunityDetectionWiring(unittest.TestCase):
     """ANTI-FRAGILITY: [EXT-9] Verify graphrag_community_detection clusters entities and updates metadata."""
@@ -1482,6 +1529,47 @@ class TestRelationshipDecayDays(unittest.TestCase):
             self.assertEqual(len(related), 2)
             self.assertEqual(related[0]["id"], fresh)
             self.assertEqual(related[1]["id"], stale)
+
+
+class TestGraphRAGEntityEmbeddings(unittest.TestCase):
+    """ANTI-FRAGILITY: [EXT-16] Dedicated entity embedding model configuration."""
+
+    def test_embed_entity_alias_exported(self):
+        from vault.graph import compute_entity_embedding, embed_entity
+        from vault import embed_entity as exported_embed
+        self.assertIs(embed_entity, compute_entity_embedding)
+        self.assertIs(exported_embed, compute_entity_embedding)
+
+    def test_compute_entity_embedding_routes_to_specialized_model(self):
+        import vault.graph as vg
+        mock_model = MagicMock()
+        mock_model.encode.return_value = [0.123, 0.456, 0.789]
+
+        with patch.object(vg, "_get_entity_embedding_model", return_value=mock_model), \
+             patch.object(vg, "_call_get_embedding") as mock_fallback:
+            res = vg.compute_entity_embedding("PyQt6", "GUI toolkit")
+            mock_model.encode.assert_called_once_with("PyQt6: GUI toolkit")
+            mock_fallback.assert_not_called()
+            self.assertEqual(res, [0.123, 0.456, 0.789])
+
+    def test_compute_entity_embedding_falls_back_when_model_none(self):
+        import vault.graph as vg
+        with patch.object(vg, "_get_entity_embedding_model", return_value=None), \
+             patch.object(vg, "_call_get_embedding", return_value=[0.9, 0.8]) as mock_fallback:
+            res = vg.compute_entity_embedding("KokertechAI")
+            mock_fallback.assert_called_once_with("KokertechAI")
+            self.assertEqual(res, [0.9, 0.8])
+
+    def test_compute_entity_embedding_falls_back_on_encode_exception(self):
+        import vault.graph as vg
+        mock_model = MagicMock()
+        mock_model.encode.side_effect = RuntimeError("GPU out of memory")
+
+        with patch.object(vg, "_get_entity_embedding_model", return_value=mock_model), \
+             patch.object(vg, "_call_get_embedding", return_value=[0.5, 0.5]) as mock_fallback:
+            res = vg.compute_entity_embedding("FallbackEntity")
+            mock_fallback.assert_called_once_with("FallbackEntity")
+            self.assertEqual(res, [0.5, 0.5])
 
 
 if __name__ == "__main__":

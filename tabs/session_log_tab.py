@@ -428,6 +428,13 @@ class SessionLogTabMixin:
                 lbl.setText(str(val))
 
         # ── Per-session table ────────────────────────────────────
+        selected_session = None
+        current_row = self.slog_table.currentRow()
+        if current_row >= 0:
+            item = self.slog_table.item(current_row, 0)
+            if item:
+                selected_session = item.text()
+
         self.slog_table.setSortingEnabled(False)
         self.slog_table.setRowCount(len(stats.get("session_list", [])))
 
@@ -446,6 +453,12 @@ class SessionLogTabMixin:
             self.slog_table.setItem(i, 5, QTableWidgetItem(focus))
 
         self.slog_table.setSortingEnabled(True)
+        if selected_session is not None:
+            for r in range(self.slog_table.rowCount()):
+                it = self.slog_table.item(r, 0)
+                if it and it.text() == selected_session:
+                    self.slog_table.setCurrentCell(r, 0)
+                    break
 
         # ── Sprint hours ─────────────────────────────────────────
         sprint_lines = []

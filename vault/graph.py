@@ -11,6 +11,8 @@ Provides:
 """
 
 import sys
+import os
+import threading
 import sqlite3
 import json
 import copy
@@ -31,6 +33,31 @@ logger = get_logger(name="MemoryVault")
 # ── Module-level flags & state ─────────────────────────────────────────
 _GRAPHRAG_ENABLED: bool = True
 _graph_extraction_count: int = 0
+_entity_model_lock = threading.RLock()
+_entity_model_state = {"model": None, "model_name": None, "load_attempted": False}
+
+
+def _get_entity_embedding_model():
+    """Retrieve or load specialized named-entity embedding model [EXT-16]."""
+    model_name = CONFIG.get("graphrag_entity_embedding_model")
+    if not model_name:
+        return None
+    with _entity_model_lock:
+        if _entity_model_state.get("model") is not None and _entity_model_state.get("model_name") == model_name:
+            return _entity_model_state.get("model")
+        if os.environ.get("KOKERTECH_SKIP_EMBEDDINGS"):
+            return None
+        try:
+            from sentence_transformers import SentenceTransformer
+            dev = CONFIG.get("embedding_device", "cpu")
+            model = SentenceTransformer(model_name, local_files_only=True, device=dev)
+            _entity_model_state["model"] = model
+            _entity_model_state["model_name"] = model_name
+            _entity_model_state["load_attempted"] = True
+            return model
+        except (ImportError, OSError, ValueError, RuntimeError, TypeError, KeyError) as e:
+            _get_logger().debug(f"Failed to load specialized entity embedding model '{model_name}': {e}")
+            return None
 
 
 def _get_mv():
@@ -312,6 +339,24 @@ def apply_link_decay(decay_factor: float = 0.95, min_weight: float = 0.05,
         conn.commit()
         auto_checkpoint_wal(conn)
         return updated_count
+
+
+def delete_memory_links_for_node(node_id: int) -> int:
+    """Delete all inbound and outbound memory links connected to node_id [EXT-12].
+
+    Returns the count of deleted memory_links rows.
+    """
+    ensure_tables_exist()
+    if node_id is None:
+        return 0
+    with get_conn() as conn:
+        cursor = conn.execute(
+            "DELETE FROM memory_links WHERE source_id = ? OR target_id = ?",
+            (int(node_id), int(node_id)),
+        )
+        conn.commit()
+        auto_checkpoint_wal(conn)
+        return cursor.rowcount
 
 
 def get_memory_links(node_id: int = None, direction: str = "both",
@@ -895,7 +940,7 @@ def store_entity(name: str, entity_type: str = "concept",
     embedding = None
     if CONFIG.get("graphrag_entity_embeddings", False):
         try:
-            embedding = _call_get_embedding(name)
+            embedding = compute_entity_embedding(name)
         except (ValueError, TypeError, OSError, RuntimeError) as e:
             _get_logger().debug(f"Entity embedding failed for '{name}' (graceful fallback): {e}")
             embedding = None
@@ -1201,9 +1246,26 @@ def extract_and_store_graph(text: str, source_memory_id: int = None,
 
 
 def compute_entity_embedding(name: str, description: str = "") -> list:
-    """Compute and return an embedding vector for a KG entity."""
+    """Compute and return an embedding vector for a KG entity [EXT-16].
+
+    Uses specialized entity embedding model from CONFIG['graphrag_entity_embedding_model']
+    when configured; otherwise delegates to the canonical vault embedding provider.
+    """
     text = f"{name}: {description}" if description else name
+    entity_model = _get_entity_embedding_model()
+    if entity_model is not None:
+        try:
+            emb = entity_model.encode(text[:2000])
+            if hasattr(emb, "tolist"):
+                return emb.tolist()
+            return list(emb)
+        except (OSError, ValueError, RuntimeError, TypeError) as e:
+            _get_logger().debug(f"Entity model encode failed for '{name}': {e}")
     return _call_get_embedding(text)
+
+
+# Canonical alias for entity embedding consumers [EXT-16]
+embed_entity = compute_entity_embedding
 
 
 def fuzzy_merge_entities(threshold: Optional[float] = None) -> int:

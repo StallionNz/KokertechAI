@@ -15,7 +15,7 @@ from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QTableWidget, QTableWidgetItem, QHeaderView, QGroupBox,
-    QTextEdit, QLineEdit, QComboBox,
+    QTextEdit, QLineEdit, QComboBox, QMessageBox,
 )
 
 from logging_config import get_logger
@@ -26,8 +26,30 @@ if TYPE_CHECKING:
 logger = get_logger(name="PluginStoreTab")
 
 
+# Core plugin dependency map to guard against workflow disruptions [ENH-40]
+CORE_PLUGIN_DEPENDENCIES = {
+    "read_file": ["index_document", "generate_docx", "doc_pipeline"],
+    "write_file": ["generate_docx", "patch_file"],
+    "list_files": ["index_document", "doc_pipeline"],
+    "search_web": ["research_topic"],
+    "mcp_client": ["mcp_tools"],
+}
+
+
 class PluginStoreTabMixin:
     """Mixin that adds a Plugin Store / Browser tab for plugin management."""
+
+    def _ps_get_dependent_plugins(self, cmd: str) -> list:
+        """Return list of currently active plugins that depend on cmd [ENH-40]."""
+        pr = self._ps_get_registry()
+        if not pr:
+            return []
+        potential_deps = CORE_PLUGIN_DEPENDENCIES.get(cmd, [])
+        active_deps = []
+        for dep in potential_deps:
+            if dep in pr.plugins and pr.is_enabled(dep):
+                active_deps.append(dep)
+        return active_deps
 
     @property
     def context(self) -> "DashboardContext":
@@ -424,6 +446,21 @@ class PluginStoreTabMixin:
             return
 
         cmd = data["command"]
+        if data.get("enabled", False):
+            dependents = self._ps_get_dependent_plugins(cmd)
+            if dependents:
+                reply = QMessageBox.question(
+                    self._ps_table,
+                    "Confirm Plugin Deactivation",
+                    f"Disabling '{cmd}' may affect active dependent plugins:\n\n"
+                    f"  • {', '.join(dependents)}\n\n"
+                    "Do you still want to disable it?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    return
+
         new_state = pr.toggle(cmd)
         self._ps_refresh_table()
         self._ps_select_by_command(cmd)

@@ -41,17 +41,33 @@ class AudioWaveformWidget(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(40)  # ~25 FPS
         self._timer.timeout.connect(self._advance_animation)
-        self._timer.start()
+        # Timer remains paused in STATE_IDLE to eliminate background raster cycles [ENH-42]
 
     @property
     def state(self) -> str:
         return self._state
 
+    def is_active(self) -> bool:
+        """Return True if currently active (recording or speaking) [ENH-42]."""
+        return self._state in (self.STATE_RECORDING, self.STATE_SPEAKING)
+
+    def is_playing(self) -> bool:
+        """Alias for is_active for audio playback monitoring [ENH-42]."""
+        return self.is_active()
+
     def set_state(self, state: str):
-        """Set visualizer state ('idle', 'recording', 'speaking')."""
+        """Set visualizer state ('idle', 'recording', 'speaking') [ENH-42]."""
         if state not in (self.STATE_IDLE, self.STATE_RECORDING, self.STATE_SPEAKING):
             return
         self._state = state
+        if state in (self.STATE_RECORDING, self.STATE_SPEAKING):
+            if not self._timer.isActive():
+                self._timer.start()
+        else:
+            # Idle: reset heights and pause timer to eliminate idle GPU raster cycles
+            self._bar_heights = [4.0] * self._num_bars
+            if self._timer.isActive():
+                self._timer.stop()
         self.update()
 
     def set_amplitude(self, amp: float):
@@ -155,3 +171,7 @@ class AudioWaveformWidget(QWidget):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QBrush(grad))
             painter.drawRoundedRect(bar_rect, 1.5, 1.5)
+
+
+# Canonical alias for advisory and visualizer consumers [ENH-42]
+AudioWaveformVisualizer = AudioWaveformWidget

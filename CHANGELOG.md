@@ -4,9 +4,43 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 
 ---
 
-## [0.34.0] - 2026-11-01 — Sprint 21: GraphRAG Reasoning, RRF Search Optimization & Safe Workflow Execution
+## [0.35.0] - 2026-11-01 — Sprint 22: Session Batching, Workflow Checkpointing & Sub-Agent Expansion
 
-- **Early Termination & Heap Top-K Extraction in Hybrid RRF Search (`vault/search.py`) [ENH-28]**:
+- **Batch Session Context Querying (`vault/sessions.py`) [ENH-30]**:
+  - Refactored `get_session_context(limit)` to query all active sessions' episodic entries using a single parameterized SQL `WHERE session_id IN (...)` statement.
+  - Eliminated repetitive per-session database connections and roundtrips ($O(N) \to O(1)$ DB queries), grouping results by `session_id` in-memory.
+  - Verified with 31/31 passing tests in `tests/test_session_stats.py` and dedicated unit test `TestSessionContextBatching` in `tests/test_modular_vault.py`.
+- **Workflow Execution Checkpointing & Resumption (`workflow_engine.py`) [EXT-26]**:
+  - Implemented checkpoint persistence with atomic temp-file replace via `save_workflow_checkpoint()` and `load_workflow_checkpoint()`.
+  - Wired `checkpoint_id`, `resume_from_step`, `workflow_path`, and `checkpoint_dir` into `execute_workflow()` and `execute_workflow_async()`.
+  - Added high-level `resume(checkpoint_id)` method to `WorkflowEngine` to resume failed/interrupted pipelines without re-running successful prior steps.
+  - Added 5 unit tests in `TestWorkflowCheckpointAndResume` in `tests/test_workflow_engine.py`.
+- **Regular Expression Filtering in Session Journal Dashboard (`tabs/session_journal_tab.py`) [EXT-31]**:
+  - Upgraded search filter in `_sj_refresh()` to compile and evaluate regular expressions (case-insensitive) against event messages and serialized data payloads.
+  - Provided graceful fallback to substring search on `re.error` for invalid pattern queries without crashing or degrading UI state.
+  - Added unit tests for regex matching, case-insensitivity, and syntax error fallback in `tests/test_session_journal_tab.py`.
+- **Dedicated 'DataAnalyst' Sub-Agent Persona (`sub_agents.py`, `prompt_builder.py`) [EXT-33]**:
+  - Added `DataAnalyst` persona configuration and prompt specialization to `_PERSONA_PROMPTS` and `PERSONA_CONFIGS` in `sub_agents.py` and `SUB_AGENT_PERSONAS` in `prompt_builder.py`.
+  - Implemented `DataAnalystAgent` subclass of `SubAgent` specializing in tabular data inspection, CSV/JSON structures, descriptive statistics, anomaly detection, and data processing code generation.
+  - Added unit tests in `tests/test_sub_agents.py`.
+- **Memory Links Deletion for Graph Nodes (`vault/graph.py`, `vault/__init__.py`) [EXT-12]**:
+  - Implemented `delete_memory_links_for_node(node_id)` to atomically prune inbound and outbound memory links connected to a deleted or merged node.
+  - Exported `delete_memory_links_for_node` in `vault/__init__.py`.
+- **Specialized Entity Embedding Model Support (`vault/graph.py`, `vault/__init__.py`) [EXT-16]**:
+  - Implemented `_get_entity_embedding_model()` and upgraded `compute_entity_embedding()` / `embed_entity` alias to utilize `CONFIG["graphrag_entity_embedding_model"]` when available.
+  - Thread-safe lazy loading guarded by `RLock`.
+- **Off-Screen Audio Waveform Visualizer Idle Timer Pause (`tabs/audio_waveform.py`) [ENH-42]**:
+  - Paused animation timer during `STATE_IDLE` and dynamically started timer only during active recording or playback, eliminating background CPU/GPU raster cycles.
+  - Added unit tests in `tests/test_audio_waveform.py`.
+- **Cooperative Worker Thread Interruption in Semantic Auto-Linker (`tabs/neural_graph_tab.py`, `auto_linker.py`) [ENH-22]**:
+  - Added `check_interrupted` polling callback in `suggest_links()` pairwise loops to abort large graph computation instantly upon user cancellation.
+  - Added unit tests in `tests/test_neural_graph.py`.
+- **Plugin Dependency Confirmation Warning Dialog (	abs/plugin_store_tab.py) [ENH-40]**:
+  - Added safety confirmation dialog before disabling plugins that have active dependents via _ps_get_dependent_plugins(), preventing broken downstream plugin dependencies.
+  - Verified with 20/20 passing tests in 	ests/test_plugin_store_tab.py.
+- **Session Log Table Selection Preservation Across Refresh (	abs/session_log_tab.py) [ENH-45]**:
+  - Tracked and restored active session row selection across UI refreshes and sorting via _slog_render_data(), avoiding visual jump and lost selection state.
+  - Verified with 13/13 passing tests in 	ests/test_session_log_tab.py.
   - Bound semantic vector and FTS5 keyword candidate pools to `candidate_limit` (clamped between `top_k` and 100) before rank calculation.
   - Replaced $O(N \log N)$ sorting of all combined keys with `heapq.nlargest(top_k, ...)` for $O(N \log K)$ performance.
   - Verified with dedicated unit test in `tests/test_sprint13_hybrid_search.py`.

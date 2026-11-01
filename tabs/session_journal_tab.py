@@ -5,6 +5,7 @@ from session_journal.jsonl.
 """
 import json
 import csv
+import re
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
@@ -313,13 +314,27 @@ class SessionJournalTabMixin:
                         filtered.append(e)
                 events = filtered
 
-        search = self._sj_search.text().strip().lower()
-        if search:
-            events = [
-                e for e in events
-                if search in e.get("message", "").lower()
-                or search in json.dumps(e.get("data", {}), default=str).lower()
-            ]
+        raw_search = self._sj_search.text().strip()
+        if raw_search:
+            # [EXT-31] Regex pattern search with case-insensitive fallback
+            pattern = None
+            try:
+                pattern = re.compile(raw_search, re.IGNORECASE)
+            except re.error:
+                pattern = None
+
+            search_lower = raw_search.lower()
+            filtered_events = []
+            for e in events:
+                msg = e.get("message", "")
+                data_str = json.dumps(e.get("data", {}), default=str)
+                if pattern is not None:
+                    if pattern.search(msg) or pattern.search(data_str):
+                        filtered_events.append(e)
+                else:
+                    if search_lower in msg.lower() or search_lower in data_str.lower():
+                        filtered_events.append(e)
+            events = filtered_events
 
         # Sort order — events arrive newest-first from _sj_load_events;
         # reverse for oldest-first display.
