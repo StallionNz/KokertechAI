@@ -4,7 +4,7 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 
 ---
 
-## [0.35.0] - 2026-11-01 — Sprint 22: Session Batching, Workflow Checkpointing & Sub-Agent Expansion
+## [0.35.0] - 2026-11-01 — Sprint 22: Audio Idle Power, GraphRAG Entity Embeddings, AutoLink Cancellation, Plugin Safety & Session Stability
 
 - **Batch Session Context Querying (`vault/sessions.py`) [ENH-30]**:
   - Refactored `get_session_context(limit)` to query all active sessions' episodic entries using a single parameterized SQL `WHERE session_id IN (...)` statement.
