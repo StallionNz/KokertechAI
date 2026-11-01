@@ -189,6 +189,19 @@ class SettingsCacheService:
                     f"(non-fatal): {e}"
                 )
 
+    def invalidate(self, path: Optional[str] = None) -> None:
+        """Invalidate cached entries with strict mutex protection [ENH-34].
+
+        If ``path`` is provided, removes only that cached file entry.
+        If ``path`` is None, clears the entire JSON cache dictionary.
+        Thread-safe: mutation is serialized under ``self._json_cache_lock``.
+        """
+        with self._json_cache_lock:
+            if path is None:
+                self._json_cache.clear()
+            else:
+                self._json_cache.pop(path, None)
+
 
 # Module-level lazy singleton + init lock (matches SkillService /
 # CodeIntelligenceFactory pattern per ``KNOWLEDGE.md`` section 10 R12).

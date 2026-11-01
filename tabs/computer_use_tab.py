@@ -175,15 +175,33 @@ class ComputerUseTabMixin:
         event.wait(timeout=60)
         return result[0]
 
+    def _scale_coords(self, x: int, y: int) -> tuple[int, int]:
+        """Scale logical screen coordinates by devicePixelRatio for High-DPI displays [ENH-41]."""
+        dpr = 1.0
+        try:
+            if hasattr(self, "devicePixelRatio"):
+                val = self.devicePixelRatio()
+                if isinstance(val, (int, float)) and val > 0:
+                    dpr = float(val)
+            elif hasattr(self, "screen") and self.screen():
+                val = self.screen().devicePixelRatio()
+                if isinstance(val, (int, float)) and val > 0:
+                    dpr = float(val)
+        except (AttributeError, RuntimeError):
+            dpr = 1.0
+        if dpr != 1.0:
+            return int(round(x * dpr)), int(round(y * dpr))
+        return x, y
+
     def _cu_move(self):
         import computer_use as cu
-        x, y = self.cu_x.value(), self.cu_y.value()
+        x, y = self._scale_coords(self.cu_x.value(), self.cu_y.value())
         result = cu.move_to(x, y)
         self._cu_log(result)
 
     def _cu_click(self):
         import computer_use as cu
-        x, y = self.cu_x.value(), self.cu_y.value()
+        x, y = self._scale_coords(self.cu_x.value(), self.cu_y.value())
         result = cu.click(x, y)
         self._cu_log(result)
 

@@ -157,6 +157,20 @@ def _monitor_memory_worker(pid: int, memory_mb: float, stop_event: threading.Eve
 # Main API
 # ---------------------------------------------------------------------------
 
+def sanitize_shell_command(cmd: Union[str, List[str]]) -> str:
+    """Convert and sanitize a command for shell execution [ENH-49].
+
+    If cmd is a sequence of tokens, uses ``subprocess.list2cmdline`` to properly
+    quote arguments containing spaces or metacharacters. If cmd is a string,
+    strips dangerous leading/trailing control characters.
+    """
+    if isinstance(cmd, (list, tuple)):
+        return subprocess.list2cmdline(list(cmd))
+    if isinstance(cmd, str):
+        return cmd.strip()
+    raise TypeError(f"cmd must be str or list of str, got {type(cmd).__name__}")
+
+
 def run_with_limits(
     cmd: Union[str, List[str]],
     *,
@@ -211,6 +225,7 @@ def run_with_limits(
         kwargs["creationflags"] = creationflags
     if shell:
         kwargs["shell"] = True
+        cmd = sanitize_shell_command(cmd)
 
     # Launch the process
     proc = subprocess.Popen(cmd, **kwargs)

@@ -66,8 +66,10 @@ def _check_pyautogui():
 # Action functions
 # -------------------------------------------------------------------
 
-def click(x: int, y: int, button: str = "left") -> str:
-    """Click at screen coordinates (x, y)."""
+def click(x: int, y: int, button: str = "left", scale: float = 1.0) -> str:
+    """Click at screen coordinates (x, y), applying scale if provided."""
+    if scale > 0 and scale != 1.0:
+        x, y = int(round(x * scale)), int(round(y * scale))
     if not _confirm(f"click at ({x}, {y})"):
         return "Click blocked by safety gate."
     try:
@@ -111,8 +113,10 @@ def scroll(clicks: int) -> str:
     return f"Scrolled {clicks} clicks"
 
 
-def move_to(x: int, y: int) -> str:
-    """Move the mouse cursor to (x, y)."""
+def move_to(x: int, y: int, scale: float = 1.0) -> str:
+    """Move the mouse cursor to (x, y), applying scale if provided."""
+    if scale > 0 and scale != 1.0:
+        x, y = int(round(x * scale)), int(round(y * scale))
     if not _confirm(f"move mouse to ({x}, {y})"):
         return "Move blocked by safety gate."
     try:

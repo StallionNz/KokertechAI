@@ -246,5 +246,56 @@ class TestSingletonPattern(unittest.TestCase):
         self.assertIsNot(a, b)
 
 
+class TestInvalidate(SettingsCacheServiceTmpFileMixin, unittest.TestCase):
+    """ANTI-FRAGILITY: [ENH-34] Thread-safe invalidate() clears single paths or full cache."""
+
+    def setUp(self):
+        super().setUp()
+        self.svc = SettingsCacheService()
+
+    def test_invalidate_single_path(self):
+        p1, _ = self._write_json({"k": 1})
+        p2, _ = self._write_json({"k": 2})
+        self.svc.read_cached_json(p1)
+        self.svc.read_cached_json(p2)
+        self.assertIn(p1, self.svc._json_cache)
+        self.assertIn(p2, self.svc._json_cache)
+
+        self.svc.invalidate(p1)
+        self.assertNotIn(p1, self.svc._json_cache)
+        self.assertIn(p2, self.svc._json_cache)
+
+    def test_invalidate_all(self):
+        p1, _ = self._write_json({"k": 1})
+        p2, _ = self._write_json({"k": 2})
+        self.svc.read_cached_json(p1)
+        self.svc.read_cached_json(p2)
+        self.assertEqual(len(self.svc._json_cache), 2)
+
+        self.svc.invalidate()
+        self.assertEqual(len(self.svc._json_cache), 0)
+
+    def test_invalidate_thread_safety(self):
+        import threading
+        p, _ = self._write_json({"k": 42})
+        errors = []
+
+        def worker():
+            try:
+                for _ in range(50):
+                    self.svc.read_cached_json(p)
+                    self.svc.invalidate(p)
+            except Exception as e:
+                errors.append(e)
+
+        threads = [threading.Thread(target=worker) for _ in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(errors, [])
+
+
 if __name__ == "__main__":
     unittest.main()

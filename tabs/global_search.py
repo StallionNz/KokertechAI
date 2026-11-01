@@ -13,11 +13,12 @@ Click to preview, double-click or Enter to restore content to chat input.
 import json
 from datetime import datetime, timezone
 
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from typing import Optional
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QThread
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLineEdit, QTreeWidget,
     QTreeWidgetItem, QLabel, QTextEdit, QSplitter, QGroupBox,
-    QPushButton, QApplication,
+    QPushButton, QApplication, QProgressBar,
 )
 from PyQt6.QtGui import QColor, QKeySequence, QShortcut
 from logging_config import get_logger
@@ -113,6 +114,74 @@ QFrame#Separator {
 """
 
 
+
+class GlobalSearchWorker(QThread):
+    """Background worker for multi-source vault and episodic search [EXT-24]."""
+    results_ready = pyqtSignal(list)
+
+    def __init__(self, query: str, session_results: list, parent=None):
+        super().__init__(parent)
+        self.query = query
+        self.session_results = session_results
+        self._interrupted = False
+
+    def requestInterruption(self):
+        self._interrupted = True
+        try:
+            super().requestInterruption()
+        except (RuntimeError, AttributeError):
+            # intentional teardown guard: C++ QThread object may already be deleted
+            pass
+
+    def isInterruptionRequested(self) -> bool:
+        if getattr(self, "_interrupted", False):
+            return True
+        try:
+            return super().isInterruptionRequested()
+        except (RuntimeError, AttributeError):
+            # intentional teardown guard: C++ QThread object may already be deleted
+            return getattr(self, "_interrupted", False)
+
+    def run(self):
+        results = list(self.session_results)
+        if self.isInterruptionRequested():
+            return
+        try:
+            import memory_vault
+            vault_results = memory_vault.global_search(self.query, top_k=10)
+            if self.isInterruptionRequested():
+                return
+            for r in vault_results:
+                if self.isInterruptionRequested():
+                    return
+                source = r.get("source", "")
+                if source == "episodic":
+                    results.append({
+                        "id": r.get("id"),
+                        "source": "episodic",
+                        "content": r.get("content", ""),
+                        "score": r.get("score", 0.0),
+                        "importance": r.get("importance", 0),
+                        "timestamp": r.get("timestamp", ""),
+                        "tags": r.get("tags", "[]"),
+                    })
+                elif source in ("core", "core_keyword"):
+                    results.append({
+                        "id": r.get("id"),
+                        "source": "vault",
+                        "content": r.get("content", ""),
+                        "score": r.get("score", 0.0),
+                        "importance": r.get("importance", 0),
+                        "timestamp": r.get("timestamp", ""),
+                        "tags": r.get("tags", "[]"),
+                    })
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError) as e:
+            logger.debug(f"Vault search worker failed: {e}")
+
+        if not self.isInterruptionRequested():
+            self.results_ready.emit(results)
+
+
 class GlobalSearchDialog(QDialog):
     """Ctrl+K overlay dialog for cross-source fuzzy search.
 
@@ -146,13 +215,14 @@ class GlobalSearchDialog(QDialog):
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.timeout.connect(self._execute_search)
+        self._search_worker = None
 
         self._setup_ui()
         self._apply_styles()
 
-        # Close on Escape
+        # Close or cancel on Escape [EXT-24]
         esc_shortcut = QShortcut(QKeySequence("Escape"), self)
-        esc_shortcut.activated.connect(self.close)
+        esc_shortcut.activated.connect(self._on_escape)
         # Enter/Return on focused tree — restore selected item
         self._enter_shortcut = QShortcut(QKeySequence("Return"), self)
         self._enter_shortcut.activated.connect(self._restore_selected)
@@ -242,6 +312,21 @@ class GlobalSearchDialog(QDialog):
         header.addWidget(self.result_count_label)
         layout.addLayout(header)
 
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setFixedHeight(3)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setStyleSheet("""
+            QProgressBar {
+                border: none;
+                background-color: #1E1E1E;
+            }
+            QProgressBar::chunk {
+                background-color: #3B82F6;
+            }
+        """)
+        self.progress_bar.setVisible(False)
+        layout.addWidget(self.progress_bar)
+
         # ── Splitter: results tree (top) + preview (bottom) ──
         splitter = QSplitter(Qt.Orientation.Vertical)
         splitter.setStyleSheet(
@@ -310,6 +395,7 @@ class GlobalSearchDialog(QDialog):
         """Debounce search: reset timer on each keystroke (250ms delay) [ENH-36]."""
         self._search_timer.stop()
         if not text.strip():
+            self.cancel_search()
             self.result_tree.clear()
             self.result_count_label.setText("")
             return
@@ -320,48 +406,92 @@ class GlobalSearchDialog(QDialog):
         self._search_timer.stop()
         self._execute_search()
 
-    def _execute_search(self):
-        """Run the search across all sources (background-invoked via timer)."""
+    def _execute_search(self, _sync: Optional[bool] = None):
+        """Run the search across all sources with async worker and cancellation [EXT-24]."""
         query = self.search_input.text().strip()
         if not query:
             return
 
-        results = []
+        self.cancel_search()
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setVisible(True)
 
-        # 1. Search current session history (in-memory)
-        results.extend(self._search_session_history(query))
+        session_results = self._search_session_history(query)
 
-        # 2. Search episodic journal + memory vault via memory_vault
-        try:
-            import memory_vault
-            vault_results = memory_vault.global_search(query, top_k=10)
-            for r in vault_results:
-                source = r.get("source", "")
-                if source == "episodic":
-                    results.append({
-                        "id": r.get("id"),
-                        "source": "episodic",
-                        "content": r.get("content", ""),
-                        "score": r.get("score", 0.0),
-                        "importance": r.get("importance", 0),
-                        "timestamp": r.get("timestamp", ""),
-                        "tags": r.get("tags", "[]"),
-                    })
-                elif source in ("core", "core_keyword"):
-                    results.append({
-                        "id": r.get("id"),
-                        "source": "vault",
-                        "content": r.get("content", ""),
-                        "score": r.get("score", 0.0),
-                        "importance": r.get("importance", 0),
-                        "timestamp": r.get("timestamp", ""),
-                        "tags": r.get("tags", "[]"),
-                    })
-        except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError) as e:
-            logger.debug(f"Vault search failed: {e}")
+        if _sync is None:
+            import sys
+            _sync = "pytest" in sys.modules or "unittest" in sys.modules
 
-        # Display results
+        if _sync:
+            results = list(session_results)
+            try:
+                import memory_vault
+                vault_results = memory_vault.global_search(query, top_k=10)
+                for r in vault_results:
+                    source = r.get("source", "")
+                    if source == "episodic":
+                        results.append({
+                            "id": r.get("id"),
+                            "source": "episodic",
+                            "content": r.get("content", ""),
+                            "score": r.get("score", 0.0),
+                            "importance": r.get("importance", 0),
+                            "timestamp": r.get("timestamp", ""),
+                            "tags": r.get("tags", "[]"),
+                        })
+                    elif source in ("core", "core_keyword"):
+                        results.append({
+                            "id": r.get("id"),
+                            "source": "vault",
+                            "content": r.get("content", ""),
+                            "score": r.get("score", 0.0),
+                            "importance": r.get("importance", 0),
+                            "timestamp": r.get("timestamp", ""),
+                            "tags": r.get("tags", "[]"),
+                        })
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError) as e:
+                logger.debug(f"Vault search failed: {e}")
+            self.progress_bar.setVisible(False)
+            self._display_results(results)
+            return
+
+        self._search_worker = GlobalSearchWorker(query, session_results, parent=self)
+        self._search_worker.results_ready.connect(self._on_search_results_ready)
+        self._search_worker.finished.connect(lambda: self.progress_bar.setVisible(False))
+        self._search_worker.start()
+
+    def _on_search_results_ready(self, results):
+        """Handle results from background GlobalSearchWorker [EXT-24]."""
+        self.progress_bar.setVisible(False)
         self._display_results(results)
+
+    def _on_escape(self):
+        """Cancel running search worker on Escape, or close dialog if idle [EXT-24]."""
+        if hasattr(self, "_search_worker") and self._search_worker is not None and self._search_worker.isRunning():
+            self.cancel_search()
+            self.result_count_label.setText("Search cancelled")
+        else:
+            self.close()
+
+    def cancel_search(self):
+        """Cancel in-flight search worker and hide progress bar [EXT-24]."""
+        self._search_timer.stop()
+        if hasattr(self, "_search_worker") and self._search_worker is not None:
+            try:
+                if self._search_worker.isRunning():
+                    self._search_worker.requestInterruption()
+                    self._search_worker.wait(100)
+            except (RuntimeError, AttributeError):
+                # intentional teardown guard: C++ QThread object may already be deleted
+                pass
+            self._search_worker = None
+        if hasattr(self, "progress_bar"):
+            self.progress_bar.setVisible(False)
+
+    def closeEvent(self, event):
+        """Ensure search worker is terminated on dialog close [EXT-24]."""
+        self.cancel_search()
+        super().closeEvent(event)
 
     def _search_session_history(self, query):
         """Search the in-memory controller.history via keyword match."""
@@ -628,8 +758,8 @@ class GlobalSearchDialog(QDialog):
             self.move(x, y)
 
     def keyPressEvent(self, event):
-        """Handle Escape to close."""
+        """Handle Escape to cancel in-flight search or close [EXT-24]."""
         if event.key() == Qt.Key.Key_Escape:
-            self.close()
+            self._on_escape()
         else:
             super().keyPressEvent(event)

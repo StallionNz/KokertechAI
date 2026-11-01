@@ -254,5 +254,44 @@ class TestComputerUseTabMixin(unittest.TestCase):
         self.assertTrue(obj.chk_safety.isChecked(),
             msg="REGRESSION: safety checkbox should be checked by default")
 
+    def test_scale_coords_default_dpr_1(self):
+        """ANTI-FRAGILITY: [ENH-41] _scale_coords leaves coordinates unchanged at 1.0 DPR."""
+        from tabs.computer_use_tab import ComputerUseTabMixin
+        obj = ComputerUseTabMixin()
+        obj.devicePixelRatio = lambda: 1.0
+        self.assertEqual(obj._scale_coords(100, 200), (100, 200))
+
+    def test_scale_coords_high_dpi_150(self):
+        """ANTI-FRAGILITY: [ENH-41] _scale_coords scales coordinates at 1.5 High-DPI DPR."""
+        from tabs.computer_use_tab import ComputerUseTabMixin
+        obj = ComputerUseTabMixin()
+        obj.devicePixelRatio = lambda: 1.5
+        self.assertEqual(obj._scale_coords(100, 200), (150, 300))
+
+    def test_cu_move_scales_coords_on_high_dpi(self):
+        """ANTI-FRAGILITY: [ENH-41] _cu_move sends DPR-scaled coordinates to computer_use."""
+        from tabs.computer_use_tab import ComputerUseTabMixin
+        obj = ComputerUseTabMixin()
+        with patch("computer_use.set_confirm_callback"):
+            obj._tab = obj.create_computer_use_tab()
+        obj.devicePixelRatio = lambda: 1.25
+        obj.cu_x.setValue(400)
+        obj.cu_y.setValue(200)
+        with patch("computer_use.move_to", return_value="Moved") as mock_move:
+            obj._cu_move()
+        mock_move.assert_called_once_with(500, 250)
+
+    def test_computer_use_scale_param(self):
+        """ANTI-FRAGILITY: [ENH-41] computer_use module functions scale coordinates when scale != 1.0."""
+        import computer_use as cu
+        mock_pa = MagicMock()
+        with patch("computer_use._check_pyautogui", return_value=mock_pa), patch("computer_use._confirm", return_value=True):
+            cu.click(100, 200, scale=1.5)
+            mock_pa.click.assert_called_once_with(150, 300, button="left")
+            mock_pa.reset_mock()
+            cu.move_to(200, 400, scale=2.0)
+            mock_pa.moveTo.assert_called_once_with(400, 800)
+
+
 if __name__ == "__main__":
     unittest.main()

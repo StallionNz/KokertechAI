@@ -339,5 +339,61 @@ class TestGlobalSearchDashboardContext(unittest.TestCase):
         self.assertIsNotNone(dialog.context)
 
 
+class TestGlobalSearchWorkerAndCancellation(unittest.TestCase):
+    """ANTI-FRAGILITY: [EXT-24] Progress bar and async cancellation tests."""
+
+    def setUp(self):
+        import importlib, tabs.global_search as gs
+        importlib.reload(gs)
+        self._p = patch.object(gs.GlobalSearchDialog, "restore_requested", MagicMock())
+        self._p.start()
+        self.dialog = gs.GlobalSearchDialog(parent=None, controller=None)
+
+    def tearDown(self):
+        self.dialog.cancel_search()
+        self._p.stop()
+
+    def test_progress_bar_exists_and_hidden_by_default(self):
+        """ANTI-FRAGILITY: [EXT-24] Indeterminate progress bar is initialized hidden."""
+        self.assertTrue(hasattr(self.dialog, "progress_bar"))
+        self.assertFalse(self.dialog.progress_bar.isVisible())
+
+    def test_cancel_search_stops_timer_and_hides_progress_bar(self):
+        """ANTI-FRAGILITY: [EXT-24] cancel_search resets search state cleanly."""
+        self.dialog._search_timer.start(250)
+        self.dialog.progress_bar.setVisible(True)
+        self.dialog.cancel_search()
+        self.assertFalse(self.dialog._search_timer.isActive())
+        self.assertFalse(self.dialog.progress_bar.isVisible())
+        self.assertIsNone(self.dialog._search_worker)
+
+    def test_escape_cancels_running_worker(self):
+        """ANTI-FRAGILITY: [EXT-24] Escape key cancels active search worker without closing dialog."""
+        mock_worker = MagicMock()
+        mock_worker.isRunning.return_value = True
+        self.dialog._search_worker = mock_worker
+        self.dialog._on_escape()
+        mock_worker.requestInterruption.assert_called_once()
+        self.assertEqual(self.dialog.result_count_label.text(), "Search cancelled")
+
+    def test_escape_closes_dialog_when_idle(self):
+        """ANTI-FRAGILITY: [EXT-24] Escape key closes dialog when no worker is running."""
+        self.dialog._search_worker = None
+        with patch.object(self.dialog, "close") as mock_close:
+            self.dialog._on_escape()
+            mock_close.assert_called_once()
+
+    def test_worker_interruption_cooperative(self):
+        """ANTI-FRAGILITY: [EXT-24] GlobalSearchWorker checks interruption flag before emitting."""
+        from tabs.global_search import GlobalSearchWorker
+        worker = GlobalSearchWorker(query="test", session_results=[{"id": 1}], parent=None)
+        worker.requestInterruption()
+        emitted = []
+        worker.results_ready.connect(lambda res: emitted.append(res))
+        with patch("memory_vault.global_search", return_value=[{"id": 2, "source": "vault", "content": "c"}]):
+            worker.run()
+        self.assertEqual(emitted, [])
+
+
 if __name__ == "__main__":
     unittest.main()
