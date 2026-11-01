@@ -35,12 +35,18 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 - **Cooperative Worker Thread Interruption in Semantic Auto-Linker (`tabs/neural_graph_tab.py`, `auto_linker.py`) [ENH-22]**:
   - Added `check_interrupted` polling callback in `suggest_links()` pairwise loops to abort large graph computation instantly upon user cancellation.
   - Added unit tests in `tests/test_neural_graph.py`.
-- **Plugin Dependency Confirmation Warning Dialog (	abs/plugin_store_tab.py) [ENH-40]**:
-  - Added safety confirmation dialog before disabling plugins that have active dependents via _ps_get_dependent_plugins(), preventing broken downstream plugin dependencies.
-  - Verified with 20/20 passing tests in 	ests/test_plugin_store_tab.py.
-- **Session Log Table Selection Preservation Across Refresh (	abs/session_log_tab.py) [ENH-45]**:
-  - Tracked and restored active session row selection across UI refreshes and sorting via _slog_render_data(), avoiding visual jump and lost selection state.
-  - Verified with 13/13 passing tests in 	ests/test_session_log_tab.py.
+- **Plugin Dependency Confirmation Warning Dialog (`tabs/plugin_store_tab.py`) [ENH-40]**:
+  - Added safety confirmation dialog before disabling plugins that have active dependents via `_ps_get_dependent_plugins()`, preventing broken downstream plugin dependencies.
+  - Verified with 20/20 passing tests in `tests/test_plugin_store_tab.py`.
+- **Session Log Table Selection Preservation Across Refresh (`tabs/session_log_tab.py`) [ENH-45]**:
+  - Tracked and restored active session row selection across UI refreshes and sorting via `_slog_render_data()`, avoiding visual jump and lost selection state.
+  - Verified with 13/13 passing tests in `tests/test_session_log_tab.py`.
+
+---
+
+## [0.34.0] - 2026-11-01 — Sprint 21: GraphRAG Reasoning, RRF Search Optimization & Safe Workflow Execution
+
+- **Early Termination & Heap Top-K Extraction in Hybrid RRF Search (`vault/search.py`) [ENH-28]**:
   - Bound semantic vector and FTS5 keyword candidate pools to `candidate_limit` (clamped between `top_k` and 100) before rank calculation.
   - Replaced $O(N \log N)$ sorting of all combined keys with `heapq.nlargest(top_k, ...)` for $O(N \log K)$ performance.
   - Verified with dedicated unit test in `tests/test_sprint13_hybrid_search.py`.
