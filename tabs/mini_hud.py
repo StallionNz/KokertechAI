@@ -33,6 +33,7 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import (
     QAction,
+    QGuiApplication,
     QColor,
     QCursor,
     QFont,
@@ -1126,6 +1127,51 @@ class NeonCompanionWidget(QWidget):
         self.context_requested.emit(event.globalPos())
         event.accept()
 
+    def snap_to_screen(self, screen_index: int = 0, corner: str = "bottom_right", margin: int = 24) -> bool:
+        """Snap companion widget to a specified screen and corner [EXT-27].
+
+        Args:
+            screen_index: Target monitor index in QGuiApplication.screens().
+            corner: One of 'top_left', 'top_right', 'bottom_left', 'bottom_right'.
+            margin: Pixel inset margin from screen edge.
+
+        Returns:
+            True if snap was successful, False if screen_index is invalid.
+        """
+        screens = QGuiApplication.screens()
+        if screen_index < 0 or screen_index >= len(screens):
+            return False
+
+        target_screen = screens[screen_index]
+        area = target_screen.availableGeometry()
+
+        comp_w = self.width()
+        comp_h = self.height()
+
+        if corner == "top_left":
+            x = area.left() + margin
+            y = area.top() + margin
+        elif corner == "top_right":
+            x = area.right() - comp_w - margin
+            y = area.top() + margin
+        elif corner == "bottom_left":
+            x = area.left() + margin
+            y = area.bottom() - comp_h - margin
+        else:  # bottom_right
+            x = area.right() - comp_w - margin
+            y = area.bottom() - comp_h - margin
+
+        max_x = area.right() - comp_w
+        max_y = area.bottom() - comp_h
+        clamped_x = max(area.left(), min(x, max_x))
+        clamped_y = max(area.top(), min(y, max_y))
+
+        self.move(round(clamped_x), round(clamped_y))
+        self.setProperty("initialPositioned", True)
+        if hasattr(self, "set_roaming"):
+            self.set_roaming(False)
+        return True
+
 
 class MiniHudDialog(QDialog):
     """Desktop Mini-Jarvis HUD / Floating Command Palette overlay.
@@ -1646,6 +1692,7 @@ class MiniHudDialog(QDialog):
         click_through_action.setChecked(self._click_through)
         menu.addAction(click_through_action)
         menu.addAction(self._create_roaming_action(menu))
+        self._create_dock_snap_menu(menu)
         self._create_character_pack_menu(menu)
         pause_action = QAction("Pause mascot animation", menu)
         pause_action.setCheckable(True)
@@ -1656,6 +1703,59 @@ class MiniHudDialog(QDialog):
         hide_action.triggered.connect(self._hide_companion)
         menu.addAction(hide_action)
         menu.exec(global_pos)
+
+    def _create_dock_snap_menu(self, parent_menu: QMenu):
+        """Create 'Snap to Screen...' submenu for multi-monitor dock placement [EXT-27]."""
+        screens = QGuiApplication.screens()
+        if not screens:
+            return None
+
+        snap_menu = parent_menu.addMenu("Snap to Screen...")
+        primary_screen = QGuiApplication.primaryScreen()
+
+        corners = [
+            ("Top-Left", "top_left"),
+            ("Top-Right", "top_right"),
+            ("Bottom-Left", "bottom_left"),
+            ("Bottom-Right", "bottom_right"),
+        ]
+
+        for idx, scr in enumerate(screens):
+            geo = scr.availableGeometry()
+            is_primary = (scr == primary_screen)
+            scr_title = f"Screen {idx + 1}"
+            if is_primary:
+                scr_title += " (Primary)"
+            scr_title += f" [{geo.width()}x{geo.height()}]"
+
+            screen_menu = snap_menu.addMenu(scr_title)
+            for corner_name, corner_key in corners:
+                action = QAction(corner_name, screen_menu)
+                action.triggered.connect(
+                    lambda _checked=False, s_idx=idx, c_key=corner_key: self.snap_companion_to(s_idx, c_key)
+                )
+                screen_menu.addAction(action)
+
+        return snap_menu
+
+    def snap_companion_to(self, screen_index: int, corner: str):
+        """Snap companion widget to a specified screen and corner [EXT-27].
+
+        Args:
+            screen_index: Target monitor index in QGuiApplication.screens().
+            corner: One of 'top_left', 'top_right', 'bottom_left', 'bottom_right'.
+        """
+        if self.companion is None:
+            return
+        if not self.companion.snap_to_screen(screen_index, corner):
+            return
+
+        try:
+            self._companion_settings.setValue("companion/dock_screen", screen_index)
+            self._companion_settings.setValue("companion/dock_corner", corner)
+        except (AttributeError, RuntimeError):
+            # intentional: settings persistence error fallback
+            pass
 
     def _on_tray_activated(self, reason):
         if reason in (QSystemTrayIcon.ActivationReason.Trigger,

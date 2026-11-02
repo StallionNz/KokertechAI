@@ -24,9 +24,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt, QThread
+from PyQt6.QtCore import QEvent, QPoint, QPointF, QSettings, Qt, QThread
 from PyQt6.QtGui import QPixmap
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QMenu
 
 from tabs.mini_hud import (
     CommandWorker,
@@ -1099,4 +1099,74 @@ class TestHudSignalParameterAbsorption(unittest.TestCase):
         mixin._toggle_mini_hud(False)
         mixin._do_toggle_hud.assert_called_once_with(False)
 
+
+class TestMiniHudDockSnapping(unittest.TestCase):
+    """Verify multi-monitor dock snapping functionality [EXT-27]."""
+
+    def setUp(self):
+        settings = QSettings("KokertechAITest", f"test_dock_snap_{id(self)}")
+        with patch("PyQt6.QtCore.QSettings", return_value=settings):
+            self.dialog = MiniHudDialog(parent=None, controller=None)
+        self.dialog._companion_settings = settings
+        self.addCleanup(self.dialog.close)
+        self.addCleanup(settings.clear)
+
+    def test_create_dock_snap_menu_structure(self):
+        menu = QMenu()
+        snap_menu = self.dialog._create_dock_snap_menu(menu)
+        self.assertIsNotNone(snap_menu)
+        screen_actions = snap_menu.actions()
+        self.assertGreaterEqual(len(screen_actions), 1)
+
+    def test_snap_companion_to_corners(self):
+        self.dialog.companion.resize(100, 100)
+        # Snap to top-left
+        self.dialog.snap_companion_to(0, "top_left")
+        pos_tl = self.dialog.companion.pos()
+        self.assertGreaterEqual(pos_tl.x(), 0)
+        self.assertGreaterEqual(pos_tl.y(), 0)
+
+        # Snap to top-right
+        self.dialog.snap_companion_to(0, "top_right")
+        pos_tr = self.dialog.companion.pos()
+        self.assertGreater(pos_tr.x(), pos_tl.x())
+
+        # Snap to bottom-right
+        self.dialog.snap_companion_to(0, "bottom_right")
+        pos_br = self.dialog.companion.pos()
+        self.assertGreater(pos_br.y(), pos_tr.y())
+
+    def test_snap_companion_out_of_range_screen_ignored(self):
+        orig_pos = self.dialog.companion.pos()
+        self.dialog.snap_companion_to(999, "top_left")
+        self.assertEqual(self.dialog.companion.pos(), orig_pos)
+
+    def test_neon_companion_snap_to_screen_direct(self):
+        """ANTI-FRAGILITY: [EXT-27] Direct NeonCompanionWidget.snap_to_screen functionality."""
+        companion = NeonCompanionWidget()
+        companion.resize(120, 120)
+        self.addCleanup(companion.close)
+
+        # Invalid screen index returns False
+        self.assertFalse(companion.snap_to_screen(-1, "top_left"))
+        self.assertFalse(companion.snap_to_screen(999, "bottom_right"))
+
+        # Valid screen index 0 snaps successfully
+        self.assertTrue(companion.snap_to_screen(0, "top_left", margin=10))
+        pos_tl = companion.pos()
+        self.assertGreaterEqual(pos_tl.x(), 0)
+        self.assertGreaterEqual(pos_tl.y(), 0)
+        self.assertTrue(companion.property("initialPositioned"))
+
+        # Snap to bottom-left
+        self.assertTrue(companion.snap_to_screen(0, "bottom_left", margin=10))
+        pos_bl = companion.pos()
+        self.assertGreater(pos_bl.y(), pos_tl.y())
+
+    def test_snap_companion_persists_settings(self):
+        self.dialog.snap_companion_to(0, "bottom_left")
+        screen_val = self.dialog._companion_settings.value("companion/dock_screen")
+        corner_val = self.dialog._companion_settings.value("companion/dock_corner")
+        self.assertEqual(int(screen_val), 0)
+        self.assertEqual(str(corner_val), "bottom_left")
 

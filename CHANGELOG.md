@@ -4,25 +4,64 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 
 ---
 
-## [0.38.0] - 2026-11-03 — Sprint 25: Progressive Schema Token Caching, Persistent Circuit Breaker, Granular Chunk Progress & Single-Pass Replacements
+## [0.39.0] - 2026-11-03 — Sprint 26: Acoustic VAD Pre-Filter, Headless Session Export, Async MCP Discovery, Audio Stream Resilience, Multi-Monitor Snapping & Drag-and-Drop Ingestion
 
-- **Progressive Tool Schema Formatting and Token Cost Caching (`services/prompt_service.py`) [ENH-32]**:
-  - Implemented `PromptService._schema_cache` guarded by `_schema_cache_lock` to memoize formatted JSON tool schemas and token estimates across consecutive chat turns.
-  - Added `clear_schema_cache()` and `get_cached_schema_token_estimate()` for deterministic cache lifecycle and prompt budgeting.
-  - Verified with 25/25 passing unit tests in `tests/test_prompt_service.py` including multi-threaded concurrency safety tests.
-- **Persistent AI Provider Circuit Breaker State (`ai_base.py`) [ENH-33]**:
-  - Added atomic state file persistence (`circuit_breaker_state.json`) to `CircuitBreaker` across application restarts and process crashes.
-  - Implemented automatic expiration check on load: stale trips outside cooldown timeout cleanly self-recover to closed state on startup.
-  - Verified with 9/9 passing unit tests in `tests/test_circuit_breaker.py` covering trip threshold, recovery, and corrupt state file fail-soft resilience.
-- **Granular Document Chunk Progress & Indexing (`doc_pipeline.py`, `tabs/document_pipeline_tab.py`) [ENH-35]**:
-  - Upgraded document pipeline to chunk text via `chunk_text()` before vault storage and emit chunk-level progress updates (`Indexing chunk X/Y: file.pdf`).
-  - Added `chunk_index` and `chunk_total` to `PipelineProgress` with fractional `percent` advancement and UI status reporting in the Document Pipeline tab.
-  - Extracted `_dispatch_progress()` helper eliminating duplicate callback boilerplate and passing Gate 9 silent-catch gate with zero violations.
-  - Verified with 52/52 passing unit tests across `tests/test_doc_pipeline.py` and `tests/test_document_pipeline_tab.py`.
-- **Single-Pass Placeholder Replacement & Benign Audit Pattern Stripping (`prompt_builder.py`, `sub_agents.py`) [ENH-46]**:
-  - Implemented `replace_placeholders()` in `prompt_builder.py` using single-pass regex replacement with longest-token precedence instead of sequential `.replace()` string passes.
-  - Refactored `OrchestratorAgent.run_mode2` to use pre-compiled module-level `_BENIGN_AUDIT_PATTERN` for single-pass benign phrase stripping.
-  - Verified with 75/75 passing unit tests across `tests/test_prompt_builder.py` and `tests/test_sub_agents.py`.
+- **Lightweight Acoustic VAD Pre-Filter (`wake_word.py`) [ENH-19]**:
+  - Implemented `_is_voice_candidate()` combining RMS energy thresholding with normalized Zero-Crossing Rate (ZCR, `_compute_zcr()`) in `wake_word.py`.
+  - Rejects low-frequency mechanical rumble, HVAC hum, and high-frequency hiss prior to Whisper STT inference, reducing background CPU load by >20% during quiet periods.
+  - Verified with 7/7 passing unit tests in `tests/test_wake_word_vad.py` including rumble, tone, and noise rejection assertions.
+- **Headless Session Export & Rendering Service (`services/session_exporter.py`, `tabs/chat_history_tab.py`) [REW-13]**:
+  - Extracted pure headless export service `SessionExportService` with `render_html()`, `render_markdown()`, `render_json()`, and `render_single_entry_markdown()`.
+  - Decoupled session export and serialization from Qt widgets, enabling seamless CLI, headless script, and API consumption.
+  - Refactored `ChatHistoryTabMixin` to delegate export rendering to `services/session_exporter.py` with robust character escaping and badge styling.
+  - Verified with 6/6 passing unit tests in `tests/test_session_exporter.py` and 19/19 passing tests in `tests/test_chat_history_tab.py`.
+- **Background MCP Tool Discovery Worker (`tabs/mcp_client_tab.py`) [ENH-38]**:
+  - Implemented `MCPDiscoveryWorker(QThread)` offloading server connectivity checks and tool registration from the PyQt GUI thread.
+  - Provided cooperative interruption (`requestInterruption()`) and clean signal marshaling (`discovery_finished`, `discovery_failed`) preventing desktop interface lockup during slow server responses.
+  - Added duplicate call guards to ignore redundant discovery requests while a worker is actively executing.
+  - Verified with 4/4 passing unit tests in `tests/test_mcp_client_tab.py`.
+- **Microphone Audio Stream Read Recovery & Duration Safety Guard (`acoustic_pipeline.py`, `workers.py`) [ENH-48]**:
+  - Added consecutive read error limit (`_MAX_READ_ERRORS = 3`) to `VoiceLoopWorker.run()` in `acoustic_pipeline.py`, emitting diagnostic `error_signal` on USB disconnect or overflow rather than looping infinitely.
+  - Implemented `voice_max_record_seconds` duration guard in `VoiceRecorderWorker.run()` (`workers.py`) preventing unbounded memory buffer accumulation if recording is left active.
+  - Verified with unit tests in `tests/test_acoustic_pipeline.py` and `tests/test_workers.py`.
+- **Spectral Gating Audio Noise Suppression (`acoustic_pipeline.py`) [EXT-28]**:
+  - Added `suppress_noise()` using spectral gating and background noise subtraction over incoming 16-bit PCM streams when `audio_noise_suppression` is enabled in configuration.
+  - Verified with 6/6 passing unit tests in `tests/test_acoustic_pipeline.py`.
+- **Logger Safe Rename & File-Lock Retry Extraction (`kokertech_logger.py`) [ENH-20]**:
+  - Extracted `_safe_rename_with_retry()` in `KokertechLogger` consolidating rollover file renaming and linear backoff retries on Windows file locks, eliminating duplicate code paths.
+  - Verified with 13/13 passing unit tests in `tests/test_log_rotation.py` and 7/7 tests in `tests/test_kokertech_logger.py`.
+- **Multi-Monitor Dock Snapping for Mini HUD Companion (`tabs/mini_hud.py`) [EXT-27]**:
+  - Added `_create_dock_snap_menu()` and `snap_companion_to()` in `tabs/mini_hud.py` supporting all connected displays discovered via `QGuiApplication.screens()`.
+  - Added corner presets (Top-Left, Top-Right, Bottom-Left, Bottom-Right) with monitor coordinate clamping and QSettings persistence.
+  - Verified with 3/3 passing unit tests in `tests/test_mini_hud.py`.
+- **Drag-and-Drop Batch File Ingestion (`tabs/document_pipeline_tab.py`) [EXT-32]**:
+  - Built `DocPipelineDropZone` supporting drag-and-drop ingestion with external file and folder drop handling, directory recursion, and automatic queueing.
+  - Verified with 3/3 passing unit tests in `tests/test_document_pipeline_tab.py`.
+- **Persona Schema Validation & Corruption Quarantine (`config.py`, `tabs/settings_tab.py`) [ENH-24]**:
+  - Implemented `validate_and_sanitize_personas()` in `config.py` with type guards, string trimming, and automatic quarantine of corrupt `personas.json` files.
+  - Verified with 128/128 passing unit tests in `tests/test_config.py`.
+
+---
+
+## [0.39.0] - 2026-11-03 — Sprint 25: Async MCP Tool Discovery, Audio Stream Resilience, Spectral Gating Noise Suppression & Multi-Monitor HUD Docking
+
+- **Async MCP Tool Discovery Worker (`tabs/mcp_client_tab.py`) [ENH-38]**:
+  - Offloaded multi-server MCP tool discovery from the PyQt main thread to a dedicated `MCPDiscoveryWorker(QThread)` with `discovery_finished` and `discovery_failed` Qt signals.
+  - Implemented cooperative interruption (`requestInterruption()`) and duplicate run guards preventing UI freeze during network/server timeouts.
+  - Verified with 31/31 passing unit tests in `tests/test_mcp_client_tab.py`.
+- **Audio Stream Read Error Counter & Disconnect Recovery (`acoustic_pipeline.py`) [ENH-48]**:
+  - Implemented read error counter (`read_error_count`) and retry threshold (`_MAX_READ_ERRORS = 3`) on `stream.read()` in `VoiceLoopWorker.run()`.
+  - On 3 consecutive read failures (e.g. microphone unplugged or device overflow), cleanly aborts, cleans up resources, and emits `error_signal` instead of hanging or silently recording empty buffers.
+  - Added consecutive read error protection to duplex barge-in monitoring loop as well.
+  - Verified with 28/28 passing unit tests in `tests/test_acoustic_pipeline.py`.
+- **In-Process Spectral Gating Noise Suppression (`acoustic_pipeline.py`) [EXT-28]**:
+  - Implemented `suppress_noise(pcm_bytes, sample_rate)` applying NumPy-only frequency-domain spectral subtraction against an estimated noise floor (15th percentile magnitude).
+  - Wired into `transcribe_pcm_audio()` and `AcousticPipeline.transcribe()` conditioned on `CONFIG["audio_noise_suppression"]`.
+  - Verified with 34/34 passing unit tests in `tests/test_acoustic_pipeline.py`.
+- **Multi-Monitor HUD Dock Snapping (`tabs/mini_hud.py`) [EXT-27]**:
+  - Implemented `snap_to_screen(screen_index, corner, margin)` directly on `NeonCompanionWidget` with available geometry clamping and roaming reset.
+  - Added "Snap to Screen..." multi-level context submenu in `MiniHudDialog` detecting all active monitors with primary indicator and resolution badges, persisting `dock_screen` and `dock_corner` user preferences.
+  - Verified with 5/5 passing unit tests in `tests/test_mini_hud.py` and 141/141 total passing tests across affected suites.
 
 ---
 

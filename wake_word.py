@@ -117,6 +117,53 @@ def _compute_rms(audio_data):
     return float(np.sqrt(mean_sq))
 
 
+def _compute_zcr(audio_data: bytes) -> float:
+    """Compute the normalized Zero-Crossing Rate (ZCR) of 16-bit PCM audio.
+
+    Args:
+        audio_data: Raw 16-bit PCM audio bytes.
+
+    Returns:
+        Float in [0.0, 1.0], representing the fraction of adjacent sample pairs
+        that cross zero. Returns 0.0 if data has fewer than 2 samples.
+    """
+    if not audio_data or len(audio_data) < 4:
+        return 0.0
+    try:
+        samples = np.frombuffer(audio_data, dtype=np.int16)
+        if len(samples) < 2:
+            return 0.0
+        signs = np.signbit(samples)
+        crossings = np.sum(signs[:-1] != signs[1:])
+        return float(crossings) / float(len(samples) - 1)
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def _is_voice_candidate(
+    audio_data: bytes,
+    min_rms: float = _RMS_THRESHOLD,
+    min_zcr: float = 0.012,
+    max_zcr: float = 0.50,
+) -> bool:
+    """Lightweight acoustic VAD pre-filter combining RMS energy and zero-crossing rate.
+
+    Rejects silence (< min_rms), low-frequency mechanical rumble / DC hum
+    (ZCR < min_zcr), and high-frequency white noise / hiss (ZCR > max_zcr)
+    before running heavier Whisper STT inference [ENH-19].
+
+    Returns:
+        True if the audio characteristics match human conversational speech.
+    """
+    if not audio_data or len(audio_data) < 2:
+        return False
+    rms = _compute_rms(audio_data)
+    if rms < min_rms:
+        return False
+    zcr = _compute_zcr(audio_data)
+    return min_zcr <= zcr <= max_zcr
+
+
 def _transcribe_audio(audio, audio_data):
     """Transcribe raw PCM audio to text using Whisper.
 
@@ -232,10 +279,10 @@ def listen_for_wake_word(callback, stop_event):
 
                 audio_bytes = b"".join(frames)
 
-                # Voice activity detection
-                rms = _compute_rms(audio_bytes)
-                if rms < _RMS_THRESHOLD:
-                    continue  # Too quiet — likely silence/noise
+                # Voice activity detection pre-filter [ENH-19]
+                min_rms = float(CONFIG.get("wake_word_rms_threshold", _RMS_THRESHOLD))
+                if not _is_voice_candidate(audio_bytes, min_rms=min_rms):
+                    continue  # Silence, mechanical rumble, or high-frequency noise — skip Whisper
 
                 text = _transcribe_audio(audio_bytes, {"sample_rate": _SAMPLE_RATE})
                 if not text:

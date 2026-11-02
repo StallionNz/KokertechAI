@@ -3,7 +3,7 @@
 import json, os, sys, tempfile, unittest, zipfile
 from unittest.mock import patch, MagicMock, call
 import config
-from config import _is_valid_json, _write_save_marker, check_last_save_integrity, save_settings, save_identity, _load_dotenv, _load_settings, _load_identity, _load_personas, reload, _snapshot_backups, list_backups, restore_backup, export_backup, import_backup, CONFIG, IDENTITY_CONFIG, SETTINGS_PATH, IDENTITY_PATH, SETTINGS_BACKUP_DIR, LOG_DIR, SAVE_MARKER_PATH
+from config import _is_valid_json, _write_save_marker, check_last_save_integrity, save_settings, save_identity, _load_dotenv, _load_settings, _load_identity, _load_personas, reload, _snapshot_backups, list_backups, restore_backup, export_backup, import_backup, CONFIG, IDENTITY_CONFIG, SETTINGS_PATH, IDENTITY_PATH, SETTINGS_BACKUP_DIR, LOG_DIR, SAVE_MARKER_PATH, DEFAULT_SYSTEM_PERSONAS, validate_and_sanitize_personas, quarantine_corrupt_personas, seed_default_personas
 
 class TestIsValidJson(unittest.TestCase):
     def setUp(self):
@@ -1285,6 +1285,94 @@ class TestLoadPersonas(unittest.TestCase):
         self._call()
         self.assertEqual(CONFIG.get("active_persona"), old_active)
         self.assertEqual(CONFIG.get("saved_personas"), [])
+
+    def test_loads_dict_entries_in_list(self):
+        """[ENH-24] Dict entries with prompt/system/name are sanitized and loaded."""
+        CONFIG["saved_personas"] = []
+        self._write([
+            {"prompt": "Custom Prompt 1"},
+            {"name": "Agent Name 2"},
+            "Plain string 3",
+        ])
+        self._call()
+        self.assertEqual(CONFIG["saved_personas"], [
+            "Custom Prompt 1",
+            "Agent Name 2",
+            "Plain string 3",
+        ])
+
+    def test_corrupt_structure_quarantined(self):
+        """[ENH-24] Malformed structure is quarantined."""
+        CONFIG["saved_personas"] = []
+        self._write({"invalid": 123})
+        self._call()
+        self.assertEqual(CONFIG["saved_personas"], [])
+        quarantined = [f for f in os.listdir(self.td) if "personas.json.corrupted_" in f]
+        self.assertTrue(len(quarantined) >= 1)
+
+
+class TestPersonaSchemaValidation(unittest.TestCase):
+    """[ENH-24] Tests for validate_and_sanitize_personas, quarantine, and seeding."""
+
+    def test_sanitize_list_of_strings(self):
+        raw = ["  helper  ", "coder", "", "   ", "helper", "analyst"]
+        result = validate_and_sanitize_personas(raw)
+        self.assertEqual(result, ["helper", "coder", "analyst"])
+
+    def test_sanitize_list_of_dicts(self):
+        raw = [
+            {"prompt": "You are a pirate"},
+            {"system": "You are a robot"},
+            {"persona": "You are a teacher"},
+            {"name": "Auditor"},
+            {"invalid_key": 123},
+        ]
+        result = validate_and_sanitize_personas(raw)
+        self.assertEqual(result, [
+            "You are a pirate",
+            "You are a robot",
+            "You are a teacher",
+            "Auditor",
+        ])
+
+    def test_sanitize_dict_container(self):
+        raw = {"personas": ["coder", "researcher", "coder"]}
+        result = validate_and_sanitize_personas(raw)
+        self.assertEqual(result, ["coder", "researcher"])
+
+    def test_sanitize_invalid_types_returns_empty(self):
+        self.assertEqual(validate_and_sanitize_personas(None), [])
+        self.assertEqual(validate_and_sanitize_personas(12345), [])
+        self.assertEqual(validate_and_sanitize_personas([]), [])
+        self.assertEqual(validate_and_sanitize_personas({}), [])
+
+    def test_quarantine_corrupt_file(self):
+        td = tempfile.mkdtemp()
+        try:
+            corrupt_file = os.path.join(td, "personas.json")
+            with open(corrupt_file, "w") as f:
+                f.write("{broken json:")
+            quarantine_path = quarantine_corrupt_personas(corrupt_file)
+            self.assertIsNotNone(quarantine_path)
+            self.assertTrue(os.path.exists(quarantine_path))
+            self.assertIn("personas.json.corrupted_", quarantine_path)
+        finally:
+            import shutil
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_seed_default_personas(self):
+        td = tempfile.mkdtemp()
+        try:
+            target_file = os.path.join(td, "personas.json")
+            seeded = seed_default_personas(target_file)
+            self.assertEqual(seeded, DEFAULT_SYSTEM_PERSONAS)
+            self.assertTrue(os.path.exists(target_file))
+            with open(target_file, encoding="utf-8") as f:
+                loaded = json.load(f)
+            self.assertEqual(loaded, DEFAULT_SYSTEM_PERSONAS)
+        finally:
+            import shutil
+            shutil.rmtree(td, ignore_errors=True)
 
 class TestKeyringImportError(unittest.TestCase):
     """Tests for module-level except ImportError: _KEYRING_AVAILABLE = False (lines 30-31).

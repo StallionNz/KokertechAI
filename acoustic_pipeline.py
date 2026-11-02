@@ -245,6 +245,29 @@ def get_shared_whisper(model_name: Optional[str] = None):
     return _WHISPER_MODEL
 
 
+def suppress_noise(pcm_bytes: bytes, sample_rate: int = DEFAULT_SAMPLE_RATE) -> bytes:
+    """Filter background hiss and ambient noise from 16-bit PCM mono audio via spectral gating [EXT-28].
+
+    Applies frequency-domain spectral subtraction against an estimated noise floor.
+    Zero external dependencies; operates purely in NumPy.
+    """
+    if not pcm_bytes:
+        return b""
+    try:
+        samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32)
+        if samples.size == 0:
+            return pcm_bytes
+        X = np.fft.rfft(samples)
+        mag = np.abs(X)
+        phase = np.angle(X)
+        noise_floor = float(np.percentile(mag, 15))
+        gated_mag = np.maximum(mag - noise_floor * 0.75, mag * 0.05)
+        filtered = np.fft.irfft(gated_mag * np.exp(1j * phase), n=len(samples))
+        return np.clip(filtered, -32768, 32767).astype(np.int16).tobytes()
+    except (ValueError, TypeError, FloatingPointError, IndexError):
+        return pcm_bytes
+
+
 def transcribe_pcm_audio(
     pcm_bytes: bytes,
     sample_rate: int = DEFAULT_SAMPLE_RATE,
@@ -262,6 +285,9 @@ def transcribe_pcm_audio(
     """
     if not pcm_bytes:
         return ""
+
+    if CONFIG.get("audio_noise_suppression", False):
+        pcm_bytes = suppress_noise(pcm_bytes, sample_rate=sample_rate)
 
     model = get_shared_whisper()
     if model is None:
@@ -541,8 +567,12 @@ class AcousticPipeline:
                 pass
 
     def transcribe(self, pcm_bytes: bytes, language: str = "en") -> str:
-        """Transcribe speech audio bytes to text."""
+        """Transcribe speech audio bytes to text with optional noise suppression [EXT-28]."""
         return transcribe_pcm_audio(pcm_bytes, language=language)
+
+    def suppress_noise(self, pcm_bytes: bytes, sample_rate: int = DEFAULT_SAMPLE_RATE) -> bytes:
+        """Filter background noise from PCM audio using spectral gating [EXT-28]."""
+        return suppress_noise(pcm_bytes, sample_rate=sample_rate)
 
     def is_mic_available(self) -> bool:
         """Return True if PyAudio and an active input device are found."""
@@ -657,6 +687,9 @@ class VoiceLoopWorker(QThread):
             start_time = time.time()
 
             # Phase 1: VAD Recording Loop
+            read_error_count = 0
+            _MAX_READ_ERRORS = 3
+
             while not self.cancel_event.is_set() and not self.isInterruptionRequested():
                 now = time.time()
                 if now - start_time > self.max_duration:
@@ -667,8 +700,17 @@ class VoiceLoopWorker(QThread):
                         break
                     try:
                         chunk = stream.read(DEFAULT_CHUNK_SIZE, exception_on_overflow=False)
-                    except (OSError, RuntimeError):
-                        break
+                        read_error_count = 0
+                    except (OSError, RuntimeError) as exc:
+                        read_error_count += 1
+                        logger.warning(
+                            f"Microphone audio read error ({read_error_count}/{_MAX_READ_ERRORS}): {exc}"
+                        )
+                        if read_error_count >= _MAX_READ_ERRORS:
+                            self.error_signal.emit(f"Microphone audio stream disconnected: {exc}")
+                            break
+                        time.sleep(0.05)
+                        continue
 
                 frames.append(chunk)
                 rms = compute_audio_rms(chunk)
@@ -727,14 +769,21 @@ class VoiceLoopWorker(QThread):
 
             def _monitor_barge_in():
                 nonlocal barge_in_detected
+                barge_read_errors = 0
                 while not self.cancel_event.is_set() and not barge_in_stop_event.is_set():
                     with stream_lock:
                         if stream is None:
                             break
                         try:
                             chunk = stream.read(DEFAULT_CHUNK_SIZE, exception_on_overflow=False)
-                        except (OSError, RuntimeError):
-                            break
+                            barge_read_errors = 0
+                        except (OSError, RuntimeError) as exc:
+                            barge_read_errors += 1
+                            if barge_read_errors >= 3:
+                                logger.warning(f"Barge-in stream read disconnected: {exc}")
+                                break
+                            time.sleep(0.05)
+                            continue
 
                     is_playing = self.pipeline.is_playing()
                     was_ducked = barge_in_controller.is_ducked
@@ -820,9 +869,11 @@ class VoiceLoopWorker(QThread):
                         stream.stop_stream()
                         stream.close()
                     except (RuntimeError, OSError):
+                        # intentional teardown guard: ignore stream close failures
                         pass
                     stream = None
             try:
                 pa.terminate()
             except (RuntimeError, OSError):
+                # intentional teardown guard: ignore pyaudio termination failures
                 pass

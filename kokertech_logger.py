@@ -27,7 +27,8 @@ class KokertechLogger:
         if log_dir:
             try:
                 os.makedirs(log_dir, exist_ok=True)
-            except Exception:
+            except OSError:
+                # best-effort directory creation
                 pass
 
     @property
@@ -122,55 +123,43 @@ class KokertechLogger:
             if os.path.exists(oldest):
                 os.remove(oldest)
         except OSError:
-            pass
+            pass  # best-effort: removal of oldest backup
 
         # Shift existing backups up: .{bc-1} → .{bc}, ..., .1 → .2
         for i in range(bc - 1, 0, -1):
             src = f"{self.log_path}.{i}"
             dst = f"{self.log_path}.{i + 1}"
-            try:
-                if os.path.exists(src):
-                    if os.path.exists(dst):
-                        os.remove(dst)
-                    os.replace(src, dst)
-            except PermissionError:
-                # Retry with linear backoff
-                for attempt in range(_PERMISSION_RETRY_ATTEMPTS):
-                    try:
-                        time.sleep(_PERMISSION_RETRY_BASE_SECONDS * (attempt + 1))
-                        if os.path.exists(dst):
-                            os.remove(dst)
-                        os.replace(src, dst)
-                        break
-                    except PermissionError:
-                        continue
-                    except OSError:
-                        break
-            except OSError:
-                pass
+            self._safe_rename_with_retry(src, dst)
 
         # Rename live log → .1
+        self._safe_rename_with_retry(self.log_path, f"{self.log_path}.1")
+
+    def _safe_rename_with_retry(self, src: str, dst: str) -> bool:
+        """Rename src to dst with linear backoff retry on Windows PermissionError [ENH-20]."""
         try:
-            if os.path.exists(self.log_path):
-                dst = f"{self.log_path}.1"
+            if os.path.exists(src):
                 if os.path.exists(dst):
                     os.remove(dst)
-                os.replace(self.log_path, dst)
+                os.replace(src, dst)
+                return True
         except PermissionError:
             for attempt in range(_PERMISSION_RETRY_ATTEMPTS):
                 try:
                     time.sleep(_PERMISSION_RETRY_BASE_SECONDS * (attempt + 1))
-                    dst = f"{self.log_path}.1"
                     if os.path.exists(dst):
                         os.remove(dst)
-                    os.replace(self.log_path, dst)
-                    break
+                    os.replace(src, dst)
+                    return True
                 except PermissionError:
+                    # best-effort retry loop
                     continue
                 except OSError:
+                    # Non-PermissionError aborts retry loop (best-effort)
                     break
         except OSError:
+            # best-effort rename failure fallback
             pass
+        return False
 
     # ── Public API ─────────────────────────────────────────────────
 

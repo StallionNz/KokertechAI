@@ -111,6 +111,48 @@ class DocPipelineDropZone(QLabel):
             self.callback(paths)
 
 
+
+class PipelineFileListWidget(QListWidget):
+    """File list supporting internal reordering and external drag-drop file ingestion [EXT-32]."""
+
+    def __init__(self, on_files_dropped=None, parent=None):
+        super().__init__(parent)
+        self.on_files_dropped = on_files_dropped
+        self.setAlternatingRowColors(True)
+        self.setDragDropMode(QListWidget.DragDropMode.DragDrop)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, event: QDragEnterEvent):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragMoveEvent(event)
+
+    def dropEvent(self, event: QDropEvent):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            paths = []
+            for url in event.mimeData().urls():
+                p = url.toLocalFile()
+                if os.path.isfile(p):
+                    paths.append(p)
+                elif os.path.isdir(p):
+                    for root, _, files in os.walk(p):
+                        for f in files:
+                            paths.append(os.path.join(root, f))
+            if paths and self.on_files_dropped:
+                self.on_files_dropped(paths)
+        else:
+            super().dropEvent(event)
+
+
 class DocumentPipelineTabMixin:
     """Mixin that adds the Document Pipeline tab."""
 
@@ -177,17 +219,12 @@ class DocumentPipelineTabMixin:
         # File list + progress
         middle = QHBoxLayout()
 
-        # File list with type badges + internal drag-to-reorder
+        # File list with type badges + internal drag-to-reorder + external drag-drop
         file_group = QGroupBox("Files Queued")
         file_layout = QVBoxLayout(file_group)
-        self.pipeline_file_list = QListWidget()
-        self.pipeline_file_list.setAlternatingRowColors(True)
-        self.pipeline_file_list.setDragDropMode(
-            QListWidget.DragDropMode.InternalMove
-        )
-        self.pipeline_file_list.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.pipeline_file_list = PipelineFileListWidget(self._pipeline_add_files)
         self.pipeline_file_list.setToolTip(
-            "Drag items to reorder | Del to remove | Ctrl+A to select all"
+            "Drag items to reorder | Del to remove | Ctrl+A to select all | Drop files to add"
         )
         file_layout.addWidget(self.pipeline_file_list)
         # Sync backing list when items are reordered via drag-drop

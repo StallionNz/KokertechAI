@@ -26,6 +26,7 @@ from acoustic_pipeline import (
     discover_available_voices,
     get_acoustic_pipeline,
     is_speech_active,
+    suppress_noise,
     synthesize_text_to_wav,
     transcribe_pcm_audio,
 )
@@ -193,6 +194,28 @@ class TestVoiceLoopWorker(unittest.TestCase):
         worker.stop()
         assert worker.cancel_event.is_set()
 
+    def test_worker_emits_error_on_consecutive_stream_read_failures(self):
+        """ANTI-FRAGILITY: [ENH-48] Worker catches consecutive read errors and emits error signal."""
+        worker = VoiceLoopWorker(controller=None)
+        errors = []
+        worker.error_signal.connect(lambda msg: errors.append(msg))
+
+        mock_stream = MagicMock()
+        mock_stream.read.side_effect = OSError("Input overflow or microphone disconnected")
+
+        mock_pa = MagicMock()
+        mock_pa.open.return_value = mock_stream
+
+        mock_pyaudio_mod = MagicMock()
+        mock_pyaudio_mod.PyAudio.return_value = mock_pa
+        mock_pyaudio_mod.paInt16 = 1
+
+        with patch.dict("sys.modules", {"pyaudio": mock_pyaudio_mod}):
+            worker.run()
+
+        self.assertTrue(len(errors) > 0)
+        self.assertIn("disconnected", errors[0])
+
 
 class TestDuplexBargeIn(unittest.TestCase):
     """REGRESSION GUARD for DuplexBargeInController and streaming audio interruption."""
@@ -329,3 +352,59 @@ class TestDuplexBargeIn(unittest.TestCase):
                     t.join(timeout=2.0)
                 mock_speaker.Speak.assert_called_once_with("Slow speaking test")
 
+
+
+class TestSpectralNoiseSuppression(unittest.TestCase):
+    """ANTI-FRAGILITY: [EXT-28] Spectral gating background noise suppression."""
+
+    def test_empty_or_zero_bytes(self):
+        self.assertEqual(suppress_noise(b""), b"")
+
+    def test_spectral_subtraction_on_sine_and_noise(self):
+        sample_rate = 16000
+        duration = 0.1
+        t = np.linspace(0, duration, int(sample_rate * duration), endpoint=False)
+        sine = (5000.0 * np.sin(2 * np.pi * 440.0 * t)).astype(np.float32)
+        noise = np.random.normal(0, 300, len(t)).astype(np.float32)
+        raw_pcm = (sine + noise).clip(-32768, 32767).astype(np.int16).tobytes()
+
+        filtered_pcm = suppress_noise(raw_pcm, sample_rate=sample_rate)
+        self.assertEqual(len(filtered_pcm), len(raw_pcm))
+        self.assertIsInstance(filtered_pcm, bytes)
+
+    def test_spectral_subtraction_error_resilience(self):
+        # Invalid odd-length byte sequence should safely return original bytes
+        invalid_bytes = b"\x01\x02\x03"
+        result = suppress_noise(invalid_bytes)
+        self.assertEqual(result, invalid_bytes)
+
+    @patch("acoustic_pipeline.get_shared_whisper")
+    @patch("acoustic_pipeline.suppress_noise")
+    def test_transcribe_invokes_suppress_noise_when_configured(self, mock_suppress, mock_whisper):
+        mock_model = MagicMock()
+        mock_model.transcribe.return_value = {"text": "hello"}
+        mock_whisper.return_value = mock_model
+        mock_suppress.return_value = b"\x00\x00" * 50
+
+        pcm = b"\x00\x00" * 50
+        with patch.dict("acoustic_pipeline.CONFIG", {"audio_noise_suppression": True}):
+            transcribe_pcm_audio(pcm)
+            mock_suppress.assert_called_once_with(pcm, sample_rate=16000)
+
+    @patch("acoustic_pipeline.get_shared_whisper")
+    @patch("acoustic_pipeline.suppress_noise")
+    def test_transcribe_skips_suppress_noise_when_disabled(self, mock_suppress, mock_whisper):
+        mock_model = MagicMock()
+        mock_model.transcribe.return_value = {"text": "hello"}
+        mock_whisper.return_value = mock_model
+
+        pcm = b"\x00\x00" * 50
+        with patch.dict("acoustic_pipeline.CONFIG", {"audio_noise_suppression": False}):
+            transcribe_pcm_audio(pcm)
+            mock_suppress.assert_not_called()
+
+    def test_pipeline_facade_delegation(self):
+        pipeline = get_acoustic_pipeline()
+        raw = np.full(100, 1000, dtype=np.int16).tobytes()
+        filtered = pipeline.suppress_noise(raw)
+        self.assertEqual(len(filtered), len(raw))

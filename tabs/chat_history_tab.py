@@ -8,7 +8,6 @@ from the episodic journal in a single navigable tree.
 Sprint 6 backlog (Feature suggestion #2).
 """
 
-import html
 import json
 import sqlite3
 from datetime import datetime, timezone
@@ -493,85 +492,8 @@ class ChatHistoryTabMixin:
             QMessageBox.information(self.chat_history_tree, "Export", "No data to export.")
             return
 
-        html_parts = [
-            "<!DOCTYPE html>",
-            '<html lang="en">',
-            "<head>",
-            '<meta charset="UTF-8">',
-            '<meta name="viewport" content="width=device-width, initial-scale=1.0">',
-            "<title>Chat History Export</title>",
-            "<style>",
-            "  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; ",
-            "         background: #0d1117; color: #c9d1d9; padding: 20px; line-height: 1.6; }",
-            "  h1 { color: #58a6ff; border-bottom: 1px solid #30363d; padding-bottom: 8px; }",
-            "  h2 { color: #f0c674; margin-top: 24px; }",
-            "  h3 { color: #8b949e; font-size: 14px; }",
-            "  .message { background: #161b22; border: 1px solid #30363d; border-radius: 6px; ",
-            "             padding: 8px; margin: 6px 0; }",
-            "  .user { border-left: 3px solid #58a6ff; }",
-            "  .assistant { border-left: 3px solid #3fb950; }",
-            "  .episodic { border-left: 3px solid #f0c674; }",
-            "  .vault { border-left: 3px solid #8b5cf6; }",
-            "  .meta { color: #8b949e; font-size: 12px; margin-bottom: 4px; }",
-            "  .content { white-space: pre-wrap; }",
-            "  .tag { display: inline-block; background: #21262d; color: #8b949e; ",
-            "         border-radius: 10px; padding: 0 6px; font-size: 11px; }",
-            "  hr { border: none; border-top: 1px solid #30363d; margin: 16px 0; }",
-            "</style>",
-            "</head>",
-            "<body>",
-            "<h1>Chat History Export</h1>",
-            f"<p style='color: #8b949e;'>Exported on "
-            f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}</p>",
-            "<hr>",
-        ]
-
-        for section in data:
-            sec_title = html.escape(str(section.get('section', '')), quote=True)
-            html_parts.append(f"<h2>{sec_title}</h2>")
-            for item in section.get("items", []):
-                msg_type = item.get("type", "")
-                role = item.get("role", "")
-                ts = html.escape(str(item.get("timestamp", "")), quote=True)
-                content = html.escape(str(item.get("content") or item.get("summary") or ""), quote=True)
-                importance = html.escape(str(item.get("importance", "")), quote=True)
-                tags = item.get("tags", [])
-                tags_str = " ".join(
-                    f'<span class="tag">{html.escape(str(t), quote=True)}</span>' for t in tags
-                ) if tags else ""
-
-                if msg_type == "message":
-                    emoji = "🤖" if role == "assistant" else "👤"
-                    role_label = html.escape(role.upper() if role else "?", quote=True)
-                    css_class = role if role in ("user", "assistant") else ""
-                    html_parts.append(
-                        f'<div class="message {css_class}">'
-                        f'<div class="meta">{emoji} {role_label} — {ts}</div>'
-                        f'{tags_str}'
-                        f'<div class="content">{content}</div>'
-                        f"</div>"
-                    )
-                elif msg_type == "episodic":
-                    html_parts.append(
-                        f'<div class="message episodic">'
-                        f'<div class="meta">📓 Episodic — {ts} '
-                        f'| Importance: {importance}/10</div>'
-                        f'{tags_str}'
-                        f'<div class="content">{content}</div>'
-                        f"</div>"
-                    )
-                elif msg_type == "vault":
-                    html_parts.append(
-                        f'<div class="message vault">'
-                        f'<div class="meta">📦 Memory Vault Entry</div>'
-                        f'<div class="content">{content}</div>'
-                        f"</div>"
-                    )
-
-            html_parts.append("<hr>")
-
-        html_parts.extend(["</body>", "</html>"])
-        html_content = "\n".join(html_parts)
+        from services.session_exporter import render_html
+        html_content = render_html(data)
 
         file_path, _ = QFileDialog.getSaveFileName(
             self.chat_history_tree,
@@ -653,53 +575,8 @@ class ChatHistoryTabMixin:
             QMessageBox.information(self.chat_history_tree, "Export", "No data to export.")
             return
 
-        lines = [
-            "# Chat History Export",
-            "",
-            f"*Exported on {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}*",
-            "",
-            "---",
-            "",
-        ]
-
-        for section in data:
-            lines.append(f"## {section['section']}")
-            lines.append("")
-
-            for item in section["items"]:
-                msg_type = item.get("type", "")
-                role = item.get("role", "")
-                ts = item.get("timestamp", "")
-                content = item.get("content") or item.get("summary") or ""
-                importance = item.get("importance", "")
-                tags = item.get("tags", [])
-
-                if msg_type == "message":
-                    emoji = "🤖" if role == "assistant" else "👤"
-                    lines.append(f"### {emoji} {role.upper()} — {ts}")
-                    lines.append("")
-                    lines.append(content)
-                    lines.append("")
-
-                elif msg_type == "episodic":
-                    tags_str = ", ".join(tags) if tags else "—"
-                    lines.append(f"### 📓 Episodic Summary — {ts}")
-                    lines.append(f"- **Importance:** {importance}/10")
-                    lines.append(f"- **Tags:** {tags_str}")
-                    lines.append("")
-                    lines.append(content)
-                    lines.append("")
-
-                elif msg_type == "vault":
-                    lines.append("### 📦 Memory Vault Entry")
-                    lines.append("")
-                    lines.append(content)
-                    lines.append("")
-
-            lines.append("---")
-            lines.append("")
-
-        md_content = "\n".join(lines)
+        from services.session_exporter import render_markdown
+        md_content = render_markdown(data)
 
         file_path, _ = QFileDialog.getSaveFileName(
             self.chat_history_tree,
@@ -734,13 +611,8 @@ class ChatHistoryTabMixin:
             QMessageBox.information(self.chat_history_tree, "Export", "No data to export.")
             return
 
-        export_obj = {
-            "exported_at": datetime.now(timezone.utc).isoformat(),
-            "version": "1.0",
-            "sessions": data,
-        }
-
-        json_content = json.dumps(export_obj, indent=2, ensure_ascii=False, default=str)
+        from services.session_exporter import render_json
+        json_content = render_json(data)
 
         file_path, _ = QFileDialog.getSaveFileName(
             self.chat_history_tree,
@@ -925,39 +797,8 @@ class ChatHistoryTabMixin:
             QMessageBox.information(self.chat_history_tree, "Export", "Nothing to export.")
             return
 
-        msg_type = data.get("type", "")
-        role = data.get("role", "")
-        ts = data.get("ts", "")
-        content = data.get("content") or data.get("summary") or ""
-
-        title = "Chat History Entry"
-        if msg_type == "message":
-            title = f"Message — {role.upper() if role else 'ROLE'}"
-        elif msg_type == "episodic":
-            title = "Episodic Summary"
-        elif msg_type == "vault":
-            title = "Memory Vault Entry"
-
-        lines = [
-            f"# {title}",
-            f"*Exported on {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}*",
-            "",
-        ]
-
-        if ts:
-            lines.append(f"- **Time:** {ts}")
-            lines.append("")
-
-        if msg_type == "episodic":
-            importance = data.get("importance", "")
-            tags = data.get("tags", [])
-            tags_str = ", ".join(tags) if tags else "—"
-            lines.append(f"- **Importance:** {importance}/10")
-            lines.append(f"- **Tags:** {tags_str}")
-            lines.append("")
-
-        lines.append(content)
-        md_content = "\n".join(lines).strip() + "\n"
+        from services.session_exporter import render_single_entry_markdown
+        md_content = render_single_entry_markdown(data)
 
         file_path, _ = QFileDialog.getSaveFileName(
             self.chat_history_tree,

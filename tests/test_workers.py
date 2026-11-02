@@ -97,6 +97,37 @@ class TestVoiceRecorderWorker(unittest.TestCase):
         v.transcription_signal.emit.assert_called_once()
         self.assertIn("Missing Audio", v.transcription_signal.emit.call_args[0][0])
 
+    def test_voice_recorder_max_duration_guard(self):
+        """ANTI-FRAGILITY: [ENH-48] Worker terminates recording when max_duration is exceeded."""
+        from unittest.mock import MagicMock, patch
+        from workers import VoiceRecorderWorker
+
+        v = VoiceRecorderWorker(vad_enabled=False)
+        v.is_recording = True
+        v.status_signal = MagicMock()
+        v.transcription_signal = MagicMock()
+        v.isInterruptionRequested = MagicMock(return_value=False)
+
+        mock_pyaudio_mod = MagicMock()
+        mock_pa_inst = MagicMock()
+        mock_stream = MagicMock()
+        mock_pyaudio_mod.PyAudio.return_value = mock_pa_inst
+        mock_pa_inst.open.return_value = mock_stream
+        # Return dummy 1024-byte audio chunks
+        mock_stream.read.return_value = b"\x00" * 1024
+
+        with patch.dict(sys.modules, {"pyaudio": mock_pyaudio_mod}), \
+             patch("acoustic_pipeline.transcribe_pcm_audio", return_value="hello"), \
+             patch("config.CONFIG", {"voice_max_record_seconds": 0.05}), \
+             patch("time.time", side_effect=[100.0, 100.0, 100.1, 100.1]):
+            v.run()
+
+        self.assertFalse(v.is_recording)
+        # Verify status signal emitted max duration notice
+        emitted_statuses = [call[0][0] for call in v.status_signal.emit.call_args_list]
+        self.assertTrue(any("Maximum recording duration" in s for s in emitted_statuses))
+
+
 class TestAuditorWorker(unittest.TestCase):
 
     @patch("workers.cognitive_auditor.audit_interaction")

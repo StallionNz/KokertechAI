@@ -2,7 +2,7 @@
 import os, threading
 from contextlib import contextmanager
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLineEdit, QPushButton, QSpinBox, QDoubleSpinBox, QComboBox, QTextEdit, QGroupBox, QLabel, QMessageBox, QCheckBox, QScrollArea, QInputDialog
-from config import CONFIG, IDENTITY_CONFIG, WORKSPACE_DIR, save_settings, save_identity, list_backups, restore_backup, export_backup, import_backup, SETTINGS_PATH
+from config import CONFIG, IDENTITY_CONFIG, WORKSPACE_DIR, save_settings, save_identity, list_backups, restore_backup, export_backup, import_backup, SETTINGS_PATH, validate_and_sanitize_personas
 from keepalive_helper import MAX_TICK_FIRES, KeepaliveContext
 from tabs.theme_builder_tab import get_all_themes
 from logging_config import get_logger
@@ -379,11 +379,8 @@ class SettingsTabMixin:
         self.persona_combo = QComboBox()
         self.persona_combo.setEditable(True)
         self.persona_combo.setPlaceholderText('Type a custom persona or select a preset...')
-        saved_personas = CONFIG.get('saved_personas', [])
-        if not isinstance(saved_personas, list):
-            saved_personas = []
-            CONFIG['saved_personas'] = saved_personas
-        saved_personas = [str(p) for p in saved_personas if isinstance(p, (str, int, float)) and str(p).strip()]
+        saved_personas = validate_and_sanitize_personas(CONFIG.get('saved_personas', []))
+        CONFIG['saved_personas'] = saved_personas
         if saved_personas:
             self.persona_combo.addItems(saved_personas)
         current_persona = CONFIG.get('active_persona', 'You are a helpful AI assistant.')
@@ -414,9 +411,7 @@ class SettingsTabMixin:
             "Synthesizer: take raw sub-agent output and any user text, and assemble it into a single coherent, well-structured final response.",
         ]
 
-        saved_personas = CONFIG.get('saved_personas', [])
-        if not isinstance(saved_personas, list):
-            saved_personas = []
+        saved_personas = validate_and_sanitize_personas(CONFIG.get('saved_personas', []))
         preset_personas = [p for p in default_personas if p not in saved_personas]
         if preset_personas:
             self.persona_combo.addItems(preset_personas)
@@ -1425,8 +1420,7 @@ class SettingsTabMixin:
         current = self.persona_combo.currentText().strip()
         if not current:
             return
-        raw_personas = CONFIG.get("saved_personas", [])
-        personas = [str(p) for p in raw_personas if isinstance(p, (str, int, float)) and str(p).strip()] if isinstance(raw_personas, list) else []
+        personas = validate_and_sanitize_personas(CONFIG.get("saved_personas", []))
         if current not in personas:
             personas.append(current)
             CONFIG["saved_personas"] = personas
@@ -1441,8 +1435,7 @@ class SettingsTabMixin:
     def _delete_persona_preset(self):
         """Delete the currently selected persona preset."""
         current = self.persona_combo.currentText().strip()
-        raw_personas = CONFIG.get("saved_personas", [])
-        personas = [str(p) for p in raw_personas if isinstance(p, (str, int, float)) and str(p).strip()] if isinstance(raw_personas, list) else []
+        personas = validate_and_sanitize_personas(CONFIG.get("saved_personas", []))
         if current in personas:
             personas.remove(current)
             CONFIG["saved_personas"] = personas

@@ -10,7 +10,8 @@ import time
 import shutil
 import zipfile
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
+from typing import Any
 
 # Use stdlib logging (not logging_config) to avoid circular imports —
 # logging_config.py imports from config.py, so importing it here would cycle.
@@ -54,6 +55,13 @@ def get_summary_file_path() -> str:
     return os.environ.get("KOKERTECH_TEST_SUMMARY_FILE") or SUMMARY_FILE
 LOG_FILE = os.path.join(WORKSPACE_DIR, "execution_log.txt")
 PERSONAS_PATH = os.path.join(WORKSPACE_DIR, "personas.json")
+DEFAULT_SYSTEM_PERSONAS: list[str] = [
+    "You are a helpful AI assistant.",
+    "You are an expert software engineer offering concise code reviews.",
+    "You are a sarcastic and cynical assistant.",
+    "You are the orchestrator: classify the user's intent, dispatch to the matching sub-agent (Coder, Researcher, Auditor, Planner), then hand the raw output to the Synthesizer to assemble a coherent final answer.",
+    "You are the synthesizer: take raw sub-agent output and any user source text, and assemble it into a single coherent, well-structured final response.",
+]
 LOG_DIR = os.path.join(WORKSPACE_DIR, "data", "logs")
 SETTINGS_BACKUP_DIR = os.path.join(WORKSPACE_DIR, "settings_backups")
 GRAMMAR_DIR = os.path.join(WORKSPACE_DIR, "data", "grammars")
@@ -253,6 +261,7 @@ CONFIG = {
     "voice_vad_energy_threshold": 120.0,
     "voice_auto_speak": False,
     "voice_auto_submit": True,
+    "voice_max_record_seconds": 60.0,
     "vision_model": "",
     "docker_sandbox_enabled": True,
     "docker_sandbox_image": "python:3.11-slim",
@@ -357,31 +366,118 @@ def _load_identity() -> None:
         if _k in IDENTITY_CONFIG:
             CONFIG[_k] = IDENTITY_CONFIG[_k]
 
+def validate_and_sanitize_personas(data: Any) -> list[str]:
+    """Validate and sanitize persona definitions from raw JSON or configuration structures.
+
+    Accepts lists of strings, lists of dictionaries (extracting 'prompt', 'persona', 'system',
+    'text', 'content', 'description', or 'name'), or dictionary containers with 'personas' /
+    'saved_personas' keys. Deduplicates entries and filters out empty/whitespace-only items.
+    """
+    if data is None:
+        return []
+
+    if isinstance(data, str):
+        cleaned = data.strip()
+        return [cleaned] if cleaned else []
+
+    if isinstance(data, dict):
+        if "personas" in data and isinstance(data["personas"], (list, dict)):
+            return validate_and_sanitize_personas(data["personas"])
+        if "saved_personas" in data and isinstance(data["saved_personas"], (list, dict)):
+            return validate_and_sanitize_personas(data["saved_personas"])
+        for key in ("prompt", "persona", "system", "text", "content", "description", "name"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                return [val.strip()]
+        return []
+
+    if isinstance(data, (list, tuple, set)):
+        result: list[str] = []
+        seen: set[str] = set()
+        for item in data:
+            val = ""
+            if isinstance(item, str):
+                val = item.strip()
+            elif isinstance(item, dict):
+                for key in ("prompt", "persona", "system", "text", "content", "description", "name"):
+                    candidate = item.get(key)
+                    if isinstance(candidate, str) and candidate.strip():
+                        val = candidate.strip()
+                        break
+            elif isinstance(item, (int, float)):
+                val = str(item).strip()
+
+            if val and val not in seen:
+                seen.add(val)
+                result.append(val)
+        return result
+
+    return []
+
+
+def quarantine_corrupt_personas(path: str = PERSONAS_PATH) -> str | None:
+    """Quarantine a corrupted personas file by copying to a timestamped backup."""
+    if not os.path.exists(path) or os.path.isdir(path):
+        return None
+    try:
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        parent = os.path.dirname(os.path.abspath(path))
+        quarantine_path = os.path.join(parent, f"{os.path.basename(path)}.corrupted_{ts}")
+        shutil.copy2(path, quarantine_path)
+        _logger.warning(f"Corrupted personas file quarantined to {quarantine_path}")
+        return quarantine_path
+    except (OSError, PermissionError) as e:
+        _logger.warning(f"Failed to quarantine corrupted personas file: {e}")
+        return None
+
+
+def seed_default_personas(path: str = PERSONAS_PATH) -> list[str]:
+    """Write DEFAULT_SYSTEM_PERSONAS to disk and return the list."""
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(DEFAULT_SYSTEM_PERSONAS, f, indent=4)
+        return DEFAULT_SYSTEM_PERSONAS[:]
+    except (OSError, PermissionError) as e:
+        _logger.warning(f"Failed to seed default personas to {path}: {e}")
+        return DEFAULT_SYSTEM_PERSONAS[:]
+
+
 def _load_personas() -> None:
     """Load personas list from disk, maintaining custom entries added via UI."""
     if os.path.exists(PERSONAS_PATH):
         try:
             with open(PERSONAS_PATH, encoding="utf-8") as f:
                 static_personas = json.load(f)
-                if isinstance(static_personas, list) and static_personas:
-                    # Only seed from static file if no saved personas yet
-                    existing = CONFIG.get("saved_personas", [])
-                    if not existing:
-                        CONFIG["saved_personas"] = static_personas[:]
-                    else:
-                        # Merge: ensure static personas are present, keep custom ones
-                        seen = set(existing)
-                        for p in static_personas:
-                            if p not in seen:
-                                existing.append(p)
-                                seen.add(p)
-                        CONFIG["saved_personas"] = existing
-                    # Ensure active_persona is one of the available personas
-                    all_personas = CONFIG["saved_personas"]
-                    if CONFIG["active_persona"] not in all_personas:
-                        CONFIG["active_persona"] = all_personas[0] if all_personas else "You are a helpful AI assistant."
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
+            sanitized = validate_and_sanitize_personas(static_personas)
+            if sanitized:
+                # Only seed from static file if no saved personas yet
+                existing = CONFIG.get("saved_personas", [])
+                if not isinstance(existing, list):
+                    existing = []
+                if not existing:
+                    CONFIG["saved_personas"] = sanitized[:]
+                else:
+                    # Merge: ensure static personas are present, keep custom ones
+                    seen = set(existing)
+                    for p in sanitized:
+                        if p not in seen:
+                            existing.append(p)
+                            seen.add(p)
+                    CONFIG["saved_personas"] = existing
+                # Ensure active_persona is one of the available personas
+                all_personas = CONFIG["saved_personas"]
+                if CONFIG.get("active_persona") not in all_personas:
+                    CONFIG["active_persona"] = all_personas[0] if all_personas else "You are a helpful AI assistant."
+            elif isinstance(static_personas, list) and not static_personas:
+                # Intentionally empty list in personas.json
+                pass
+            elif static_personas:
+                # Non-empty corrupted/unusable structure in personas.json
+                _logger.warning(f"Corrupted or invalid structure in {PERSONAS_PATH}; quarantining")
+                quarantine_corrupt_personas(PERSONAS_PATH)
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError) as e:
             _logger.warning(f"Failed to load personas from {PERSONAS_PATH}: {e}")
+            quarantine_corrupt_personas(PERSONAS_PATH)
 
 def _snapshot_backups() -> None:
     """Snapshot both app_settings.json and user_identity.json into settings_backups/.
@@ -721,7 +817,7 @@ def import_backup(import_path: str) -> str | None:
             return None
 
         os.makedirs(SETTINGS_BACKUP_DIR, exist_ok=True)
-        new_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        new_ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         extracted_count = 0
 
         with zipfile.ZipFile(import_path, "r") as zf:

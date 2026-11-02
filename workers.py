@@ -140,10 +140,17 @@ class VoiceRecorderWorker(QThread):
             self.status_signal.emit("🔴 Recording... (Speak or Release to Stop)")
             speech_started = False
             silence_start = None
+            start_time = time.time()
+            max_duration = float(CONFIG.get("voice_max_record_seconds", 60.0))
 
             while self.is_recording:
                 # If interruption is requested during shutdown, stop early.
                 if self.isInterruptionRequested():
+                    break
+                # Guard against unbounded recording duration [ENH-48]
+                if time.time() - start_time >= max_duration:
+                    self.status_signal.emit("⏹ Maximum recording duration reached")
+                    self.is_recording = False
                     break
                 try:
                     chunk = stream.read(1024, exception_on_overflow=False)

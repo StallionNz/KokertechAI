@@ -7,7 +7,7 @@ Discover tools, test connectivity, and call external tools.
 import json
 import threading
 
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal, QObject
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QTableWidget, QTableWidgetItem, QHeaderView, QGroupBox,
@@ -17,6 +17,44 @@ from PyQt6.QtWidgets import (
 from logging_config import get_logger
 
 logger = get_logger(name="MCPTab")
+
+
+class MCPDiscoveryWorker(QThread):
+    """Background worker for non-blocking MCP tool discovery across servers [ENH-38]."""
+
+    discovery_finished = pyqtSignal(dict)  # results: {server_name: tool_count}
+    discovery_failed = pyqtSignal(str)     # error message
+
+    def __init__(self, client, parent=None):
+        super().__init__(parent)
+        self.client = client
+        self._interrupted = False
+
+    def requestInterruption(self):
+        self._interrupted = True
+        super().requestInterruption()
+
+    def isInterruptionRequested(self) -> bool:
+        return self._interrupted or super().isInterruptionRequested()
+
+    def run(self):
+        try:
+            if self.isInterruptionRequested():
+                return
+            results = self.client.discover_all()
+            if self.isInterruptionRequested():
+                return
+            self.client.sync_to_registry()
+            from config import CONFIG, save_settings
+            CONFIG["mcp_servers"] = self.client.to_config()
+            save_settings()
+            if not self.isInterruptionRequested():
+                self.discovery_finished.emit(results)
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, TimeoutError, ConnectionError) as e:
+            # best-effort fail-soft discovery error handling
+            logger.warning(f"MCP discovery worker error: {e}")
+            if not self.isInterruptionRequested():
+                self.discovery_failed.emit(str(e))
 
 
 class MCPClientTabMixin:
@@ -398,39 +436,47 @@ class MCPClientTabMixin:
         self._mcp_detail_text.setPlainText(text)
 
     def _mcp_discover_all(self):
-        """Re-discover tools from all servers."""
+        """Re-discover tools from all servers via background MCPDiscoveryWorker [ENH-38]."""
         client = self._get_mcp_client()
         if not client:
             return
+
+        worker = getattr(self, "_mcp_discovery_worker", None)
+        if worker is not None and hasattr(worker, "isRunning") and worker.isRunning():
+            self._mcp_status_label.setText("Discovery already in progress...")
+            return
+
         self._mcp_status_label.setText("Discovering tools...")
 
-        def _discover():
-            try:
-                results = client.discover_all()
-                client.sync_to_registry()
-                from config import CONFIG, save_settings
-                CONFIG["mcp_servers"] = client.to_config()
-                save_settings()
-                total = sum(results.values())
-                parts = ["{}: {}".format(n, c)
-                         for n, c in sorted(results.items())]
-                msg = "Discovery complete -- {} tools across {} servers".format(
-                    total, len(results))
-                text = msg + "\n\n" + "\n".join(parts)
-                QTimer.singleShot(0, lambda: (
-                    self._mcp_refresh(),
-                    self._mcp_detail_text.setPlainText(text),
-                    self.context.log("MCP discovery: {}".format(msg)),
-                ))
-            except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, TimeoutError, ConnectionError) as e:
-                err_str = str(e)
-                QTimer.singleShot(0, lambda err=err_str: (
-                    self._mcp_refresh(),
-                    self.context.log(
-                        "MCP discovery failed: {}".format(err)),
-                ))
+        parent = self if isinstance(self, QObject) else None
+        worker = MCPDiscoveryWorker(client, parent=parent)
+        self._mcp_discovery_worker = worker
 
-        threading.Thread(target=_discover, daemon=True).start()
+        worker.discovery_finished.connect(self._on_mcp_discovery_finished)
+        worker.discovery_failed.connect(self._on_mcp_discovery_failed)
+        worker.start()
+
+    def _on_mcp_discovery_finished(self, results: dict):
+        """Handle successful MCP discovery results on GUI thread [ENH-38]."""
+        total = sum(results.values())
+        parts = ["{}: {}".format(n, c) for n, c in sorted(results.items())]
+        msg = "Discovery complete -- {} tools across {} servers".format(total, len(results))
+        text = msg + "\n\n" + "\n".join(parts)
+        self._mcp_refresh()
+        self._mcp_detail_text.setPlainText(text)
+        self.context.log("MCP discovery: {}".format(msg))
+
+    def _on_mcp_discovery_failed(self, err: str):
+        """Handle MCP discovery failure on GUI thread [ENH-38]."""
+        self._mcp_refresh()
+        self.context.log("MCP discovery failed: {}".format(err))
+
+    def teardown_mcp(self):
+        """Stop background discovery worker on teardown [ENH-38]."""
+        worker = getattr(self, "_mcp_discovery_worker", None)
+        if worker is not None and hasattr(worker, "isRunning") and worker.isRunning():
+            worker.requestInterruption()
+            worker.wait(500)
 
     def _mcp_call_tool(self):
         """Call a tool on the selected server."""

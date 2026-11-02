@@ -272,5 +272,91 @@ class TestDocPipelineDashboardContext(unittest.TestCase):
         self.mixin.pipeline_progress_bar.setValue.assert_called_with(progress.percent)
 
 
+class TestDocumentDropZone(unittest.TestCase):
+    """ANTI-FRAGILITY: [EXT-32] Tests for drag-and-drop batch document ingestion."""
+
+    def test_drop_zone_drag_enter_accepts_urls(self):
+        from tabs.document_pipeline_tab import DocPipelineDropZone
+        callback = MagicMock()
+        zone = DocPipelineDropZone(callback)
+
+        event = MagicMock()
+        event.mimeData().hasUrls.return_value = True
+        zone.dragEnterEvent(event)
+        event.acceptProposedAction.assert_called_once()
+
+    def test_drop_zone_drag_enter_ignores_non_urls(self):
+        from tabs.document_pipeline_tab import DocPipelineDropZone
+        callback = MagicMock()
+        zone = DocPipelineDropZone(callback)
+
+        event = MagicMock()
+        event.mimeData().hasUrls.return_value = False
+        zone.dragEnterEvent(event)
+        event.acceptProposedAction.assert_not_called()
+
+    def test_drop_zone_drop_event_dispatches_files(self):
+        from tabs.document_pipeline_tab import DocPipelineDropZone
+        callback = MagicMock()
+        zone = DocPipelineDropZone(callback)
+
+        event = MagicMock()
+        url1 = MagicMock()
+        url1.toLocalFile.return_value = "C:/docs/paper.pdf"
+        url2 = MagicMock()
+        url2.toLocalFile.return_value = "C:/docs/data.csv"
+        event.mimeData().urls.return_value = [url1, url2]
+
+        with patch("os.path.isfile", return_value=True), \
+             patch("os.path.isdir", return_value=False):
+            zone.dropEvent(event)
+
+        callback.assert_called_once_with(["C:/docs/paper.pdf", "C:/docs/data.csv"])
+
+
+
+
+class TestPipelineFileListWidget(unittest.TestCase):
+    """ANTI-FRAGILITY: [EXT-32] Tests for drag-and-drop batch document ingestion directly onto file list."""
+
+    def test_file_list_drag_enter_accepts_urls(self):
+        from tabs.document_pipeline_tab import PipelineFileListWidget
+        callback = MagicMock()
+        widget = PipelineFileListWidget(callback)
+
+        event = MagicMock()
+        event.mimeData().hasUrls.return_value = True
+        widget.dragEnterEvent(event)
+        event.acceptProposedAction.assert_called_once()
+
+    def test_file_list_drag_enter_delegates_non_urls(self):
+        from PyQt6.QtWidgets import QListWidget
+        from tabs.document_pipeline_tab import PipelineFileListWidget
+        callback = MagicMock()
+        widget = PipelineFileListWidget(callback)
+
+        event = MagicMock()
+        event.mimeData().hasUrls.return_value = False
+        with patch.object(QListWidget, "dragEnterEvent") as mock_super:
+            widget.dragEnterEvent(event)
+            mock_super.assert_called_once_with(event)
+
+    def test_file_list_drop_event_dispatches_files(self):
+        from tabs.document_pipeline_tab import PipelineFileListWidget
+        callback = MagicMock()
+        widget = PipelineFileListWidget(callback)
+
+        event = MagicMock()
+        url1 = MagicMock()
+        url1.toLocalFile.return_value = "C:/docs/report.pdf"
+        event.mimeData().urls.return_value = [url1]
+        event.mimeData().hasUrls.return_value = True
+
+        with patch("os.path.isfile", return_value=True),              patch("os.path.isdir", return_value=False):
+            widget.dropEvent(event)
+
+        callback.assert_called_once_with(["C:/docs/report.pdf"])
+
+
 if __name__ == "__main__":
     unittest.main()

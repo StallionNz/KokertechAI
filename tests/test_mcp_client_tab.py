@@ -387,6 +387,96 @@ class TestMCPClientDashboardContext(unittest.TestCase):
         self.assertEqual(logged, ["MCP server removed: TestSrv"])
 
 
+class TestMCPDiscoveryWorker(unittest.TestCase):
+    """Unit tests for background MCP tool discovery and signals [ENH-38]."""
+
+    def test_worker_run_success(self):
+        """ANTI-FRAGILITY: [ENH-38] Worker emits discovery_finished on successful tool discovery."""
+        from tabs.mcp_client_tab import MCPDiscoveryWorker
+
+        mock_client = MagicMock()
+        mock_client.discover_all.return_value = {"srv1": 5, "srv2": 3}
+        mock_client.to_config.return_value = []
+
+        worker = MCPDiscoveryWorker(mock_client)
+        finished_results = []
+        worker.discovery_finished.connect(lambda res: finished_results.append(res))
+
+        with patch("config.save_settings"):
+            worker.run()
+
+        self.assertEqual(len(finished_results), 1)
+        self.assertEqual(finished_results[0], {"srv1": 5, "srv2": 3})
+        mock_client.sync_to_registry.assert_called_once()
+
+    def test_worker_run_failure(self):
+        """ANTI-FRAGILITY: [ENH-38] Worker catches discovery exceptions and emits discovery_failed."""
+        from tabs.mcp_client_tab import MCPDiscoveryWorker
+
+        mock_client = MagicMock()
+        mock_client.discover_all.side_effect = ConnectionError("Connection refused by host")
+
+        worker = MCPDiscoveryWorker(mock_client)
+        failed_msgs = []
+        worker.discovery_failed.connect(lambda err: failed_msgs.append(err))
+
+        worker.run()
+
+        self.assertEqual(len(failed_msgs), 1)
+        self.assertIn("Connection refused", failed_msgs[0])
+
+    def test_worker_cooperative_cancellation(self):
+        """ANTI-FRAGILITY: [ENH-38] Worker aborts immediately when interruption is requested."""
+        from tabs.mcp_client_tab import MCPDiscoveryWorker
+
+        mock_client = MagicMock()
+        mock_client.discover_all.return_value = {"srv1": 2}
+
+        worker = MCPDiscoveryWorker(mock_client)
+        finished_results = []
+        worker.discovery_finished.connect(lambda res: finished_results.append(res))
+
+        worker.requestInterruption()
+        worker.run()
+
+        self.assertEqual(len(finished_results), 0)
+        mock_client.discover_all.assert_not_called()
+
+    def test_mcp_discover_all_spawns_worker(self):
+        """ANTI-FRAGILITY: [ENH-38] _mcp_discover_all initializes and starts background worker."""
+        from tabs.mcp_client_tab import MCPClientTabMixin
+
+        obj = MCPClientTabMixin()
+        obj._mcp_status_label = MagicMock()
+        mock_client = MagicMock()
+
+        with patch.object(obj, "_get_mcp_client", return_value=mock_client), \
+             patch("tabs.mcp_client_tab.MCPDiscoveryWorker.start") as mock_start:
+            obj._mcp_discover_all()
+
+        self.assertIsNotNone(obj._mcp_discovery_worker)
+        mock_start.assert_called_once()
+        obj._mcp_status_label.setText.assert_called_with("Discovering tools...")
+
+    def test_mcp_discover_all_skips_when_running(self):
+        """ANTI-FRAGILITY: [ENH-38] Duplicate discover_all call while worker is running is ignored."""
+        from tabs.mcp_client_tab import MCPClientTabMixin
+
+        obj = MCPClientTabMixin()
+        obj._mcp_status_label = MagicMock()
+        mock_client = MagicMock()
+
+        existing_worker = MagicMock()
+        existing_worker.isRunning.return_value = True
+        obj._mcp_discovery_worker = existing_worker
+
+        with patch.object(obj, "_get_mcp_client", return_value=mock_client):
+            obj._mcp_discover_all()
+
+        obj._mcp_status_label.setText.assert_called_with("Discovery already in progress...")
+
+
+
 if __name__ == "__main__":
     unittest.main()
 
