@@ -233,12 +233,66 @@ class CircuitBreaker:
     is exceeded. When open, subsequent calls return an error immediately
     without attempting inference.
     """
-    def __init__(self, max_failures: int = 5, reset_timeout: float = 30.0):
+    def __init__(
+        self,
+        max_failures: int = 5,
+        reset_timeout: float = 30.0,
+        state_file: Optional[str] = None,
+    ):
         self.max_failures = max_failures
         self.reset_timeout = reset_timeout
+        self.state_file = state_file
         self._failures = 0
         self._last_failure_time = 0.0
         self._lock = threading.Lock()
+        if self.state_file:
+            self._load_state()
+
+    def _load_state(self) -> None:
+        """Load persisted circuit breaker failure state from disk [ENH-33]."""
+        if not self.state_file or not os.path.isfile(self.state_file):
+            return
+        try:
+            with open(self.state_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                failures = int(data.get("failures", 0))
+                last_time = float(data.get("last_failure_time", 0.0))
+                if failures >= self.max_failures:
+                    if time.time() - last_time < self.reset_timeout:
+                        self._failures = failures
+                        self._last_failure_time = last_time
+                    else:
+                        self._failures = 0
+                        self._last_failure_time = 0.0
+                        self._save_state()
+                else:
+                    self._failures = max(0, failures)
+                    self._last_failure_time = max(0.0, last_time)
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as e:
+            # intentional fail-soft: corrupt state files do not prevent startup
+            logger.debug(f"CircuitBreaker state load skipped: {e}")
+
+    def _save_state(self) -> None:
+        """Persist circuit breaker failure state to disk atomically [ENH-33]."""
+        if not self.state_file:
+            return
+        try:
+            parent = os.path.dirname(self.state_file)
+            if parent and not os.path.exists(parent):
+                os.makedirs(parent, exist_ok=True)
+            tmp_path = f"{self.state_file}.tmp"
+            payload = {
+                "failures": self._failures,
+                "last_failure_time": self._last_failure_time,
+                "is_open": self._failures >= self.max_failures and (time.time() - self._last_failure_time < self.reset_timeout),
+            }
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            os.replace(tmp_path, self.state_file)
+        except (OSError, ValueError, TypeError) as e:
+            # intentional fail-soft: persistence failure does not block inference
+            logger.debug(f"CircuitBreaker state save skipped: {e}")
 
     @property
     def is_open(self) -> bool:
@@ -247,6 +301,7 @@ class CircuitBreaker:
             if self._failures >= self.max_failures:
                 if time.time() - self._last_failure_time > self.reset_timeout:
                     self._failures = 0
+                    self._save_state()
                     return False
                 return True
             return False
@@ -263,27 +318,49 @@ class CircuitBreaker:
                 if elapsed < self.reset_timeout:
                     return max(0.0, self.reset_timeout - elapsed)
                 self._failures = 0
+                self._save_state()
             return 0.0
 
     def record_success(self):
         """Record a successful inference (reset failure count)."""
         with self._lock:
-            self._failures = 0
+            if self._failures > 0:
+                self._failures = 0
+                self._save_state()
 
     def record_failure(self):
         """Record a failed inference."""
         with self._lock:
             self._failures += 1
             self._last_failure_time = time.time()
+            self._save_state()
 
     def reset(self):
         """Manually reset the circuit breaker."""
         with self._lock:
             self._failures = 0
             self._last_failure_time = 0.0
+            if self.state_file:
+                try:
+                    if os.path.isfile(self.state_file):
+                        os.remove(self.state_file)
+                except (OSError, PermissionError):
+                    # intentional teardown guard: ignore file removal error
+                    self._save_state()
 
 
-_circuit_breaker = CircuitBreaker()
+def _default_circuit_breaker_path() -> Optional[str]:
+    try:
+        data_dir = CONFIG.get("data_dir", "data")
+        workspace = os.path.dirname(os.path.abspath(__file__))
+        if not os.path.isabs(data_dir):
+            data_dir = os.path.join(workspace, data_dir)
+        return os.path.join(data_dir, "circuit_breaker_state.json")
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+_circuit_breaker = CircuitBreaker(state_file=_default_circuit_breaker_path())
 
 
 def get_circuit_breaker() -> CircuitBreaker:

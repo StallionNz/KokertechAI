@@ -122,3 +122,35 @@ class TestBuildContextText(unittest.TestCase):
         r2 = self.b.build_context_text(persona="different")
         self.assertIsNot(r1, r2)
 
+
+class TestReplacePlaceholders(unittest.TestCase):
+    """ANTI-FRAGILITY: [ENH-46] Single-pass string placeholder replacements."""
+
+    def test_empty_mapping_or_template(self):
+        from prompt_builder import replace_placeholders, PromptBuilder
+        self.assertEqual(replace_placeholders("", {"{{a}}": "1"}), "")
+        self.assertEqual(replace_placeholders("Hello", {}), "Hello")
+        self.assertEqual(PromptBuilder.replace_placeholders("Hello", None), "Hello")
+
+    def test_single_pass_replacement_dispatches_cleanly(self):
+        from prompt_builder import replace_placeholders
+        template = "Hello {{user}}, your role is {{role}} on platform {{platform}}."
+        mapping = {
+            "{{user}}": "Jacques",
+            "{{role}}": "Architect",
+            "{{platform}}": "KokertechAI",
+        }
+        result = replace_placeholders(template, mapping)
+        expected = "Hello Jacques, your role is Architect on platform KokertechAI."
+        self.assertEqual(result, expected)
+
+    def test_longest_placeholder_precedence(self):
+        from prompt_builder import replace_placeholders
+        template = "Test {{user}} and {{user_name}}."
+        mapping = {
+            "{{user}}": "Alice",
+            "{{user_name}}": "Alice Bob",
+        }
+        result = replace_placeholders(template, mapping)
+        self.assertEqual(result, "Test Alice and Alice Bob.")
+

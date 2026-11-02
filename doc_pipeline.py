@@ -53,13 +53,19 @@ class PipelineProgress:
     results: List[PipelineResult] = field(default_factory=list)
     current_file: str = ""
     current_step: str = ""
+    chunk_index: int = 0
+    chunk_total: int = 0
 
     @property
     def percent(self) -> int:
-        """Percentage of files completed (0–100). Returns 0 if total is 0."""
+        """Percentage of files completed (0–100) with granular chunk fraction [ENH-35]."""
         if self.total == 0:
             return 0
-        return int(self.completed / self.total * 100)
+        base = self.completed / self.total
+        if self.chunk_total > 0 and self.chunk_index > 0:
+            chunk_fraction = (self.chunk_index / self.chunk_total) / self.total
+            base += chunk_fraction
+        return min(100, int(base * 100))
 
 
 # ---------------------------------------------------------------------------
@@ -231,6 +237,21 @@ def process_file(filepath: str, chunk_size: int = 2000) -> PipelineResult:
 # ---------------------------------------------------------------------------
 
 
+def _dispatch_progress(progress_callback: Optional[Callable], progress: PipelineProgress) -> None:
+    """Safely dispatch progress to callback with fallback to 2-arg signature [ENH-35]."""
+    if not progress_callback:
+        return
+    try:
+        progress_callback(progress)
+    except TypeError:
+        try:
+            progress_callback(progress.completed, progress.total)
+        except (TypeError, ValueError, RuntimeError, AttributeError, OSError) as cb_exc:
+            logger.debug(f"Progress callback failed: {cb_exc}")
+    except (ValueError, RuntimeError, AttributeError, OSError) as cb_exc:
+        logger.debug(f"Progress callback failed: {cb_exc}")
+
+
 def process_batch(
     filepaths: List[str],
     progress_callback: Optional[Callable] = None,
@@ -266,34 +287,52 @@ def process_batch(
             if stop_event is not None and stop_event.is_set():
                 logger.info("Vault indexing cancelled by stop_event")
                 break
-            progress.current_step = "Indexing"
             try:
                 import memory_vault
-                content = f"[{os.path.basename(fp)}] {result.extracted_text}"
-                node_id = memory_vault.store_memory(
-                    content,
-                    node_type="document",
-                    importance=5,
-                )
-                result.node_ids.append(node_id)
-            except Exception as exc:
+                # Smart chunking & granular progress [ENH-17 / ENH-35]
+                try:
+                    from plugins.index_document import chunk_text
+                    chunks = chunk_text(result.extracted_text, chunk_size=chunk_size)
+                except (ImportError, AttributeError):
+                    chunks = [
+                        result.extracted_text[i : i + chunk_size]
+                        for i in range(0, len(result.extracted_text), chunk_size)
+                    ] if chunk_size > 0 else [result.extracted_text]
+
+                if not chunks:
+                    chunks = [result.extracted_text]
+
+                total_chunks = len(chunks)
+                for c_idx, chunk in enumerate(chunks):
+                    if stop_event is not None and stop_event.is_set():
+                        break
+                    progress.chunk_index = c_idx + 1
+                    progress.chunk_total = total_chunks
+                    progress.current_step = f"Indexing chunk {c_idx + 1}/{total_chunks}"
+                    _dispatch_progress(progress_callback, progress)
+
+                    content = (
+                        f"[{os.path.basename(fp)}] (part {c_idx + 1}/{total_chunks})\n{chunk}"
+                        if total_chunks > 1
+                        else f"[{os.path.basename(fp)}] {chunk}"
+                    )
+                    node_id = memory_vault.store_memory(
+                        content,
+                        node_type="document",
+                        importance=5,
+                    )
+                    result.node_ids.append(node_id)
+            except (OSError, ValueError, TypeError, RuntimeError, KeyError) as exc:
                 result.status = "error"
                 result.error = f"Vault indexing failed: {exc}"
 
-        progress.results.append(result)
         progress.completed += 1
+        progress.chunk_index = 0
+        progress.chunk_total = 0
         progress.current_step = "Done"
+        progress.results.append(result)
 
-        if progress_callback:
-            try:
-                progress_callback(progress)
-            except TypeError:
-                try:
-                    progress_callback(progress.completed, progress.total)
-                except (TypeError, ValueError, RuntimeError, AttributeError, OSError) as cb_exc:
-                    logger.debug(f"Progress callback failed: {cb_exc}")
-            except (ValueError, RuntimeError, AttributeError, OSError) as cb_exc:
-                logger.debug(f"Progress callback failed: {cb_exc}")
+        _dispatch_progress(progress_callback, progress)
 
     return progress
 

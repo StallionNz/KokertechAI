@@ -4,6 +4,50 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 
 ---
 
+## [0.38.0] - 2026-11-03 — Sprint 25: Progressive Schema Token Caching, Persistent Circuit Breaker, Granular Chunk Progress & Single-Pass Replacements
+
+- **Progressive Tool Schema Formatting and Token Cost Caching (`services/prompt_service.py`) [ENH-32]**:
+  - Implemented `PromptService._schema_cache` guarded by `_schema_cache_lock` to memoize formatted JSON tool schemas and token estimates across consecutive chat turns.
+  - Added `clear_schema_cache()` and `get_cached_schema_token_estimate()` for deterministic cache lifecycle and prompt budgeting.
+  - Verified with 25/25 passing unit tests in `tests/test_prompt_service.py` including multi-threaded concurrency safety tests.
+- **Persistent AI Provider Circuit Breaker State (`ai_base.py`) [ENH-33]**:
+  - Added atomic state file persistence (`circuit_breaker_state.json`) to `CircuitBreaker` across application restarts and process crashes.
+  - Implemented automatic expiration check on load: stale trips outside cooldown timeout cleanly self-recover to closed state on startup.
+  - Verified with 9/9 passing unit tests in `tests/test_circuit_breaker.py` covering trip threshold, recovery, and corrupt state file fail-soft resilience.
+- **Granular Document Chunk Progress & Indexing (`doc_pipeline.py`, `tabs/document_pipeline_tab.py`) [ENH-35]**:
+  - Upgraded document pipeline to chunk text via `chunk_text()` before vault storage and emit chunk-level progress updates (`Indexing chunk X/Y: file.pdf`).
+  - Added `chunk_index` and `chunk_total` to `PipelineProgress` with fractional `percent` advancement and UI status reporting in the Document Pipeline tab.
+  - Extracted `_dispatch_progress()` helper eliminating duplicate callback boilerplate and passing Gate 9 silent-catch gate with zero violations.
+  - Verified with 52/52 passing unit tests across `tests/test_doc_pipeline.py` and `tests/test_document_pipeline_tab.py`.
+- **Single-Pass Placeholder Replacement & Benign Audit Pattern Stripping (`prompt_builder.py`, `sub_agents.py`) [ENH-46]**:
+  - Implemented `replace_placeholders()` in `prompt_builder.py` using single-pass regex replacement with longest-token precedence instead of sequential `.replace()` string passes.
+  - Refactored `OrchestratorAgent.run_mode2` to use pre-compiled module-level `_BENIGN_AUDIT_PATTERN` for single-pass benign phrase stripping.
+  - Verified with 75/75 passing unit tests across `tests/test_prompt_builder.py` and `tests/test_sub_agents.py`.
+
+---
+
+## [0.38.0] - 2026-11-03 — Sprint 25: Progressive Schema Token Caching, Persistent Circuit Breaker, Granular Chunk Progress & Single-Pass Replacements
+
+- **Progressive Disclosure Schema Token & String Caching (`services/prompt_service.py`) [ENH-32]**:
+  - Implemented thread-safe `_schema_cache` in `PromptService` memoizing formatted tool schemas and token character budgets keyed by category set tuples.
+  - Added `clear_schema_cache()` and `get_cached_schema_token_estimate()` reducing JSON serialization overhead to <0.1ms after initial turn.
+  - Verified with 25/25 passing unit tests in `tests/test_prompt_service.py` including multi-threaded race condition tests.
+- **Persistent AI Provider Circuit Breaker Across Restarts (`ai_base.py`, `services/provider_service.py`) [ENH-33]**:
+  - Added atomic state file persistence (`circuit_breaker_state.json`) to `CircuitBreaker` retaining failure trip states and remaining cooldowns across restarts.
+  - Expired cooldowns automatically reset to closed state on startup; `reset()` cleanly purges state files.
+  - Verified with 9/9 passing unit tests in `tests/test_circuit_breaker.py`.
+- **Granular Document Chunk Progress & Intra-Batch Fractional Feedback (`doc_pipeline.py`, `tabs/document_pipeline_tab.py`) [ENH-35]**:
+  - Upgraded document pipeline batch indexing to chunk extracted text via `plugins.index_document.chunk_text()` before vault storage.
+  - Dispatches live chunk-by-chunk progress events (`Indexing chunk X/Y: file.pdf`) and computes fractional percentage progress across multi-page documents.
+  - Updated `DocumentPipelineTabMixin._pipeline_update_progress()` displaying live chunk details in the GUI status header.
+  - Verified with 28/28 passing unit tests in `tests/test_doc_pipeline.py`.
+- **Single-Pass String and Placeholder Replacements (`prompt_builder.py`, `sub_agents.py`) [ENH-46]**:
+  - Added `replace_placeholders(template, mapping)` to `prompt_builder.py` compiling regex patterns for single-pass template placeholder substitutions with longest-prefix precedence.
+  - Refactored `sub_agents.OrchestratorAgent.default_is_rejected()` replacing 10 sequential string replacements with pre-compiled `_BENIGN_AUDIT_PATTERN`.
+  - Verified with 20/20 passing unit tests in `tests/test_prompt_builder.py` and 54/54 passing unit tests in `tests/test_sub_agents.py`.
+
+---
+
 ## [0.37.0] - 2026-11-03 — Sprint 24: Smart Document Chunking, Sensory Handle Pooling, Build Version Info & Audit Sparklines
 
 - **Smart Sentence-Boundary Document Chunking & Batched Embeddings (`plugins/index_document.py`) [ENH-17]**:

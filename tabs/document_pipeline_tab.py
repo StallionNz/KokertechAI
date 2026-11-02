@@ -598,8 +598,9 @@ class DocumentPipelineTabMixin:
     # -------------------------------------------------------------
     def _pipeline_update_progress(self, progress):
         self.pipeline_progress_bar.setValue(progress.percent)
+        chunk_info = f" (chunk {progress.chunk_index}/{progress.chunk_total})" if getattr(progress, "chunk_total", 0) > 1 else ""
         self.pipeline_status_label.setText(
-            f"Processing {progress.completed}/{progress.total}"
+            f"Processing {progress.completed}/{progress.total}{chunk_info}"
         )
         if progress.current_file:
             self.pipeline_current_label.setText(

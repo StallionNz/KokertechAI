@@ -244,5 +244,64 @@ class TestPromptServiceParsing(unittest.TestCase):
         self.assertEqual(PromptService.parse_tool_calls('<<TOOL_CALL:{invalid_json}>>'), [])
 
 
+class TestPromptServiceSchemaCaching(unittest.TestCase):
+    """ANTI-FRAGILITY: [ENH-32] Cache token length estimates and schemas in progressive disclosure."""
+
+    def setUp(self) -> None:
+        self.svc = PromptService()
+        self.mock_registry = MagicMock()
+        self.mock_registry.progressive_disclosure_system_prompt.return_value = ""
+        self.mock_registry.get_tools_for_llm.return_value = [
+            {"action": "READ_FILE", "path": "test.txt"},
+            {"action": "WRITE_FILE", "path": "out.txt"},
+        ]
+
+    def test_schema_cache_memoizes_and_reduces_calls(self) -> None:
+        """Sequential turns with the same categories reuse cached JSON and token estimates."""
+        self.svc.register_pending_load("<<LOAD_TOOLS:filesystem>>")
+        prompt1 = self.svc.inject_progressive_disclosure("Base system prompt", self.mock_registry)
+        self.assertIn("READ_FILE", prompt1)
+        self.assertEqual(self.mock_registry.get_tools_for_llm.call_count, 1)
+
+        # Second turn: filesystem is still persisting
+        prompt2 = self.svc.inject_progressive_disclosure("Base system prompt", self.mock_registry)
+        self.assertEqual(prompt1, prompt2)
+        # Should NOT have called get_tools_for_llm again
+        self.assertEqual(self.mock_registry.get_tools_for_llm.call_count, 1)
+
+        estimate = self.svc.get_cached_schema_token_estimate(["filesystem"])
+        self.assertGreater(estimate, 0)
+
+    def test_clear_schema_cache(self) -> None:
+        """Clearing schema cache purges memoized schemas."""
+        self.svc.register_pending_load("<<LOAD_TOOLS:code>>")
+        self.svc.inject_progressive_disclosure("System", self.mock_registry)
+        self.assertGreater(self.svc.get_cached_schema_token_estimate(["code"]), 0)
+
+        self.svc.clear_schema_cache()
+        self.assertEqual(self.svc.get_cached_schema_token_estimate(["code"]), 0)
+
+    def test_concurrent_schema_caching(self) -> None:
+        """Concurrent threads calling progressive disclosure execute thread-safely."""
+        import threading
+        errors = []
+
+        def worker(cat: str):
+            try:
+                for _ in range(5):
+                    self.svc.register_pending_load(f"<<LOAD_TOOLS:{cat}>>")
+                    self.svc.inject_progressive_disclosure("Prompt", self.mock_registry)
+            except Exception as e:
+                errors.append(e)
+
+        threads = [threading.Thread(target=worker, args=(f"cat_{i}",)) for i in range(5)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(errors, [])
+
+
 if __name__ == "__main__":
     unittest.main()

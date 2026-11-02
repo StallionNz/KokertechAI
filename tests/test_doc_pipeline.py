@@ -163,6 +163,35 @@ class TestProcessBatch(unittest.TestCase):
         self.assertEqual(result.completed, 0)
         self.assertEqual(len(result.results), 0)
 
+    def test_granular_chunk_indexing_progress_updates(self):
+        """ANTI-FRAGILITY: [ENH-35] Granular chunk-by-chunk progress callback verification."""
+        from doc_pipeline import process_batch
+        long_content = "Paragraph one with detailed context. " * 10
+        p = _make_tmp_file(".txt", long_content)
+        try:
+            steps_observed = []
+
+            def record_cb(prog):
+                steps_observed.append((prog.current_step, prog.chunk_index, prog.chunk_total, prog.percent))
+
+            with patch("memory_vault.store_memory", return_value=101):
+                res = process_batch([p], progress_callback=record_cb, chunk_size=50, index_to_vault=True)
+            self.assertEqual(res.completed, 1)
+            # Verify multiple chunk progress events were dispatched
+            chunk_steps = [s for s in steps_observed if "Indexing chunk" in s[0]]
+            self.assertGreater(len(chunk_steps), 1)
+            # Verify chunk total matches observed max chunk index
+            max_chunk = max(s[1] for s in chunk_steps)
+            self.assertEqual(max_chunk, chunk_steps[0][2])
+            # Verify percent advances fractionally
+            percents = [s[3] for s in chunk_steps]
+            self.assertTrue(any(0 < pct < 100 for pct in percents))
+        finally:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
 class TestProcessBatchAsync(unittest.TestCase):
 
     def test_returns_thread(self):
@@ -207,6 +236,13 @@ class TestPipelineProgress(unittest.TestCase):
         from doc_pipeline import PipelineProgress
         pp = PipelineProgress(total=1, completed=1)
         self.assertEqual(pp.percent, 100)
+
+    def test_percent_granular_chunk_fraction(self):
+        """ANTI-FRAGILITY: [ENH-35] Fractional progress includes active chunk fraction."""
+        from doc_pipeline import PipelineProgress
+        pp = PipelineProgress(total=2, completed=0, chunk_index=2, chunk_total=4)
+        # 0/2 + (2/4)/2 = 0.25 -> 25%
+        self.assertEqual(pp.percent, 25)
 
 class TestPipelineResult(unittest.TestCase):
 

@@ -253,6 +253,23 @@ class ToolUserAgent(SubAgent):
 class OrchestratorAgent(SubAgent):
     """Orchestrator — main router, intent classification & delegation."""
 
+    _BENIGN_AUDIT_PHRASES = (
+        "NO CHANGES REQUIRED",
+        "NO CHANGE REQUIRED",
+        "0 FAILED",
+        "0 FAILURES",
+        "ZERO FAILURES",
+        "NO REJECTION",
+        "WITHOUT FAILURE",
+        "NO FAILURES",
+        "NOT FAIL",
+        "NO FAILS",
+    )
+    _BENIGN_AUDIT_PATTERN = re.compile(
+        "|".join(re.escape(p) for p in sorted(_BENIGN_AUDIT_PHRASES, key=len, reverse=True)),
+        re.IGNORECASE,
+    )
+
     def __init__(self, **kwargs):
         super().__init__(persona="Orchestrator", **kwargs)
 
@@ -325,20 +342,7 @@ class OrchestratorAgent(SubAgent):
             if upper.startswith(("APPROVED", "VERDICT: APPROVED", "STATUS: APPROVED", "LGTM")):
                 if "OVERALL: REJECT" not in upper and "VERDICT: REJECT" not in upper:
                     return False
-            sanitized = upper
-            for benign in [
-                "NO CHANGES REQUIRED",
-                "NO CHANGE REQUIRED",
-                "0 FAILED",
-                "0 FAILURES",
-                "ZERO FAILURES",
-                "NO REJECTION",
-                "WITHOUT FAILURE",
-                "NO FAILURES",
-                "NOT FAIL",
-                "NO FAILS",
-            ]:
-                sanitized = sanitized.replace(benign, "")
+            sanitized = self._BENIGN_AUDIT_PATTERN.sub("", upper)
             for indicator in [
                 "REJECT",
                 "CHANGES REQUIRED",

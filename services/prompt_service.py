@@ -23,9 +23,10 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import xml.etree.ElementTree as ET
 from datetime import datetime
-from typing import Optional
+from typing import Dict, Optional, Tuple
 
 from logging_config import get_logger
 
@@ -44,6 +45,8 @@ class PromptService:
         self._pending_tool_loads: set = set()
         self._loaded_tool_categories: dict = {}
         self._tool_persistence_ttl: int = 3
+        self._schema_cache: Dict[Tuple[str, ...], Tuple[str, int]] = {}
+        self._schema_cache_lock = threading.Lock()
 
     # -- Lazy-facing delegations to PromptBuilder --------------------------
 
@@ -154,24 +157,57 @@ class PromptService:
         categories_to_load = self.categories_to_load()
 
         if categories_to_load:
-            try:
-                tools = plugin_registry.get_tools_for_llm(sorted(categories_to_load))
-            except (AttributeError, TypeError):
-                tools = []
-            if tools:
+            cat_key = tuple(sorted(categories_to_load))
+            cached_entry = None
+            with self._schema_cache_lock:
+                if cat_key in self._schema_cache:
+                    cached_entry = self._schema_cache[cat_key]
+
+            if cached_entry is not None:
+                formatted_json, token_estimate = cached_entry
+                num_tools = formatted_json.count('"action"')
+            else:
+                try:
+                    tools = plugin_registry.get_tools_for_llm(sorted(categories_to_load))
+                except (AttributeError, TypeError):
+                    tools = []
+                if tools:
+                    formatted_json = json.dumps(tools, indent=2)
+                    token_estimate = max(1, len(formatted_json) // 4)
+                    num_tools = len(tools)
+                    with self._schema_cache_lock:
+                        self._schema_cache[cat_key] = (formatted_json, token_estimate)
+                else:
+                    formatted_json = ""
+                    token_estimate = 0
+                    num_tools = 0
+
+            if formatted_json:
                 prompt_addon += (
                     f"\n[LOADED TOOL SCHEMAS "
                     f"(will persist for {self._tool_persistence_ttl} turns)]:\n"
-                    f"{json.dumps(tools, indent=2)}\n"
+                    f"{formatted_json}\n"
                 )
                 if log:
                     log(
-                        f"Progressive disclosure: injected {len(tools)} tool "
-                        f"schemas for categories: {sorted(categories_to_load)}"
+                        f"Progressive disclosure: injected {num_tools} tool "
+                        f"schemas (~{token_estimate} tokens) for categories: {sorted(categories_to_load)}"
                     )
                 self.finalize_loaded_categories()
 
         return system_prompt + prompt_addon
+
+    def clear_schema_cache(self) -> None:
+        """Clear cached formatted schemas [ENH-32]."""
+        with self._schema_cache_lock:
+            self._schema_cache.clear()
+
+    def get_cached_schema_token_estimate(self, categories: list[str]) -> int:
+        """Return cached token estimate for a category set, or 0 if uncached [ENH-32]."""
+        cat_key = tuple(sorted(categories))
+        with self._schema_cache_lock:
+            entry = self._schema_cache.get(cat_key)
+            return entry[1] if entry else 0
 
     # -- parse_ai (the tag extractor) --------------------------------------
 

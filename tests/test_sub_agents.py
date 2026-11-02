@@ -289,6 +289,18 @@ class TestMode2VerificationLoop(unittest.TestCase):
             self.assertEqual(result["status"], "approved")
             self.assertEqual(result["retries"], 0)
 
+    def test_mode2_benign_pattern_stripping(self):
+        """ANTI-FRAGILITY: [ENH-46] Pre-compiled single-pass benign pattern stripping."""
+        from sub_agents import OrchestratorAgent
+        pattern = OrchestratorAgent._BENIGN_AUDIT_PATTERN
+        text = "STATUS: 0 FAILURES, NO CHANGES REQUIRED, WITHOUT FAILURE, ZERO FAILURES"
+        sanitized = pattern.sub("", text)
+        self.assertNotIn("0 FAILURES", sanitized)
+        self.assertNotIn("NO CHANGES REQUIRED", sanitized)
+        self.assertNotIn("WITHOUT FAILURE", sanitized)
+        self.assertNotIn("ZERO FAILURES", sanitized)
+        self.assertIn("STATUS:", sanitized)
+
     def test_mode2_default_is_rejected_on_error_or_failure(self):
         """ANTI-FRAGILITY: Auditor error or failure messages must trigger rejection and retries."""
         from sub_agents import OrchestratorAgent, SubAgent

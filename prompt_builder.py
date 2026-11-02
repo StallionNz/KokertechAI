@@ -15,7 +15,8 @@ Design principles:
 from __future__ import annotations
 
 import functools
-from typing import Optional, List, Dict, Tuple, Any
+import re
+from typing import Optional, Dict, Tuple, Any
 
 from config import CONFIG
 
@@ -285,6 +286,11 @@ class PromptBuilder:
 
         return messages
 
+    @staticmethod
+    def replace_placeholders(template: str, mapping: Dict[str, Any]) -> str:
+        """Perform single-pass string replacement of keys in template [ENH-46]."""
+        return replace_placeholders(template, mapping)
+
 
 # =============================================================================
 # Module-level helpers
@@ -328,3 +334,16 @@ def get_persona_config(name: str) -> dict:
 def list_personas() -> list:
     """Return a sorted list of available persona names."""
     return sorted(SUB_AGENT_PERSONAS.keys())
+
+
+def replace_placeholders(template: str, mapping: Dict[str, Any]) -> str:
+    """Single-pass regex replacement of dictionary placeholders in template [ENH-46].
+
+    Replaces all keys in mapping in a single regex traversal rather than repeated
+    sequential scans over the template string.
+    """
+    if not template or not mapping:
+        return template
+    escaped_keys = sorted((re.escape(str(k)) for k in mapping.keys()), key=len, reverse=True)
+    pattern = re.compile("|".join(escaped_keys))
+    return pattern.sub(lambda m: str(mapping.get(m.group(0), m.group(0))), template)

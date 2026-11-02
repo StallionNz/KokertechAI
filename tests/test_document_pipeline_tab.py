@@ -251,6 +251,26 @@ class TestDocPipelineDashboardContext(unittest.TestCase):
 
         self.assertEqual(logged, ["💾 Results exported to test_export.txt"])
 
+    def test_pipeline_update_progress_displays_chunk_progress(self):
+        """ANTI-FRAGILITY: [ENH-35] Granular chunk information in status label."""
+        from doc_pipeline import PipelineProgress
+        self.mixin.pipeline_progress_bar = MagicMock()
+        self.mixin.pipeline_status_label = MagicMock()
+        self.mixin.pipeline_current_label = MagicMock()
+
+        progress = PipelineProgress(
+            total=2,
+            completed=0,
+            current_file="guide.pdf",
+            current_step="Indexing chunk 2/5",
+            chunk_index=2,
+            chunk_total=5,
+        )
+        self.mixin._pipeline_update_progress(progress)
+        self.mixin.pipeline_status_label.setText.assert_called_with("Processing 0/2 (chunk 2/5)")
+        self.mixin.pipeline_current_label.setText.assert_called_with("Indexing chunk 2/5: guide.pdf")
+        self.mixin.pipeline_progress_bar.setValue.assert_called_with(progress.percent)
+
 
 if __name__ == "__main__":
     unittest.main()
