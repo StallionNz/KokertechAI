@@ -35,33 +35,11 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
   - Added corner presets (Top-Left, Top-Right, Bottom-Left, Bottom-Right) with monitor coordinate clamping and QSettings persistence.
   - Verified with 3/3 passing unit tests in `tests/test_mini_hud.py`.
 - **Drag-and-Drop Batch File Ingestion (`tabs/document_pipeline_tab.py`) [EXT-32]**:
-  - Built `DocPipelineDropZone` supporting drag-and-drop ingestion with external file and folder drop handling, directory recursion, and automatic queueing.
-  - Verified with 3/3 passing unit tests in `tests/test_document_pipeline_tab.py`.
+  - Implemented `PipelineFileListWidget` and `DocPipelineDropZone` supporting drag-and-drop ingestion with external file and folder drop handling, directory recursion, and automatic queueing directly into the file list widget.
+  - Verified with 31/31 passing unit tests in `tests/test_document_pipeline_tab.py`.
 - **Persona Schema Validation & Corruption Quarantine (`config.py`, `tabs/settings_tab.py`) [ENH-24]**:
   - Implemented `validate_and_sanitize_personas()` in `config.py` with type guards, string trimming, and automatic quarantine of corrupt `personas.json` files.
   - Verified with 128/128 passing unit tests in `tests/test_config.py`.
-
----
-
-## [0.39.0] - 2026-11-03 — Sprint 25: Async MCP Tool Discovery, Audio Stream Resilience, Spectral Gating Noise Suppression & Multi-Monitor HUD Docking
-
-- **Async MCP Tool Discovery Worker (`tabs/mcp_client_tab.py`) [ENH-38]**:
-  - Offloaded multi-server MCP tool discovery from the PyQt main thread to a dedicated `MCPDiscoveryWorker(QThread)` with `discovery_finished` and `discovery_failed` Qt signals.
-  - Implemented cooperative interruption (`requestInterruption()`) and duplicate run guards preventing UI freeze during network/server timeouts.
-  - Verified with 31/31 passing unit tests in `tests/test_mcp_client_tab.py`.
-- **Audio Stream Read Error Counter & Disconnect Recovery (`acoustic_pipeline.py`) [ENH-48]**:
-  - Implemented read error counter (`read_error_count`) and retry threshold (`_MAX_READ_ERRORS = 3`) on `stream.read()` in `VoiceLoopWorker.run()`.
-  - On 3 consecutive read failures (e.g. microphone unplugged or device overflow), cleanly aborts, cleans up resources, and emits `error_signal` instead of hanging or silently recording empty buffers.
-  - Added consecutive read error protection to duplex barge-in monitoring loop as well.
-  - Verified with 28/28 passing unit tests in `tests/test_acoustic_pipeline.py`.
-- **In-Process Spectral Gating Noise Suppression (`acoustic_pipeline.py`) [EXT-28]**:
-  - Implemented `suppress_noise(pcm_bytes, sample_rate)` applying NumPy-only frequency-domain spectral subtraction against an estimated noise floor (15th percentile magnitude).
-  - Wired into `transcribe_pcm_audio()` and `AcousticPipeline.transcribe()` conditioned on `CONFIG["audio_noise_suppression"]`.
-  - Verified with 34/34 passing unit tests in `tests/test_acoustic_pipeline.py`.
-- **Multi-Monitor HUD Dock Snapping (`tabs/mini_hud.py`) [EXT-27]**:
-  - Implemented `snap_to_screen(screen_index, corner, margin)` directly on `NeonCompanionWidget` with available geometry clamping and roaming reset.
-  - Added "Snap to Screen..." multi-level context submenu in `MiniHudDialog` detecting all active monitors with primary indicator and resolution badges, persisting `dock_screen` and `dock_corner` user preferences.
-  - Verified with 5/5 passing unit tests in `tests/test_mini_hud.py` and 141/141 total passing tests across affected suites.
 
 ---
 
