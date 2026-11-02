@@ -6,25 +6,23 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 
 ## [0.36.0] - 2026-11-01 — Sprint 23: High-DPI Computer Use Scaling, Settings Cache Mutex, Subprocess Sanitization & Search Worker
 
-- **High-DPI Coordinate Scaling for Computer Use (	abs/computer_use_tab.py, computer_use.py) [ENH-41]**:
-  - Implemented _scale_coords(x, y) in 	abs/computer_use_tab.py scaling logical input coordinates by devicePixelRatio() with a non-zero guard fallback to 1.0.
-  - Added support for scale: float = 1.0 in computer_use.click and computer_use.move_to to preserve pixel accuracy across high-DPI Windows displays.
-  - Verified with 22/22 passing unit tests in 	ests/test_computer_use_tab.py.
-- **Synchronized Settings Cache Invalidation with Mutex (services/settings_cache_service.py) [ENH-34]**:
-  - Implemented explicit invalidate(path: Optional[str] = None) method to atomically purge individual paths or clear the entire cached JSON dictionary.
-  - Thread-safe serialization guaranteed under self._json_cache_lock.
-  - Verified with 25/25 passing unit tests in 	ests/test_settings_cache_service.py including multi-threaded race condition tests.
-- **Shell Argument Sanitization in SafeSubprocess (scripts/safe_subprocess.py) [ENH-49]**:
-  - Added sanitize_shell_command() converting list tokens to quoted shell strings via subprocess.list2cmdline and stripping control characters when shell=True.
-  - Hardened execution path in 
-un_with_limits() to prevent unintended argument injection or shell splitting vulnerabilities.
-  - Verified with 5/5 passing unit tests in 	ests/test_safe_subprocess.py.
-- **Global Search Progress Feedback and Async Cancellation (	abs/global_search.py) [EXT-24]**:
-  - Added indeterminate QProgressBar animation in global search header indicating active query status.
-  - Implemented GlobalSearchWorker(QThread) offloading vault and episodic search from the Qt GUI thread.
-  - Added cooperative cancellation on Escape key press and dialog close (cancel_search() calling 
-equestInterruption()), preventing background search worker leaks.
-  - Verified with 43/43 passing unit tests in 	ests/test_global_search.py.
+- **High-DPI Coordinate Scaling for Computer Use (`tabs/computer_use_tab.py`, `computer_use.py`) [ENH-41]**:
+  - Implemented `_scale_coords(x, y)` in `tabs/computer_use_tab.py` scaling logical input coordinates by `devicePixelRatio()` with a non-zero guard fallback to 1.0.
+  - Added support for `scale: float = 1.0` in `computer_use.click` and `computer_use.move_to` to preserve pixel accuracy across high-DPI Windows displays.
+  - Verified with 22/22 passing unit tests in `tests/test_computer_use_tab.py`.
+- **Synchronized Settings Cache Invalidation with Mutex (`services/settings_cache_service.py`) [ENH-34]**:
+  - Implemented explicit `invalidate(path: Optional[str] = None)` method to atomically purge individual paths or clear the entire cached JSON dictionary.
+  - Thread-safe serialization guaranteed under `self._json_cache_lock`.
+  - Verified with 25/25 passing unit tests in `tests/test_settings_cache_service.py` including multi-threaded race condition tests.
+- **Shell Argument Sanitization in SafeSubprocess (`scripts/safe_subprocess.py`) [ENH-49]**:
+  - Added `sanitize_shell_command()` converting list tokens to quoted shell strings via `subprocess.list2cmdline` and stripping control characters when `shell=True`.
+  - Hardened execution path in `run_with_limits()` to prevent unintended argument injection or shell splitting vulnerabilities.
+  - Verified with 5/5 passing unit tests in `tests/test_safe_subprocess.py`.
+- **Global Search Progress Feedback and Async Cancellation (`tabs/global_search.py`) [EXT-24]**:
+  - Added indeterminate `QProgressBar` animation in global search header indicating active query status.
+  - Implemented `GlobalSearchWorker(QThread)` offloading vault and episodic search from the Qt GUI thread.
+  - Added cooperative cancellation on Escape key press and dialog close (`cancel_search()` calling `requestInterruption()`), preventing background search worker leaks.
+  - Verified with 43/43 passing unit tests in `tests/test_global_search.py`.
 
 ---
 
