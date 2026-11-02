@@ -1,4 +1,5 @@
 import os
+import re
 import memory_vault
 
 from config import WORKSPACE_DIR, is_within_workspace
@@ -6,7 +7,7 @@ from config import WORKSPACE_DIR, is_within_workspace
 PLUGIN_METADATA = {
     "name": "Index Document",
     "description": "Chunks and indexes text documents into the vector memory vault for semantic search",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "tags": ["memory", "indexing", "vector", "document", "chunking"],
     "author": "KokertechAI",
     "requires": ["sentence-transformers"],
@@ -17,12 +18,87 @@ COMMAND_NAME = "INDEX_DOCUMENT"
 SCHEMA = {
     "action": "INDEX_DOCUMENT",
     "path": "<relative or absolute path to text document>",
-    "chunk_size": "<integer character limit per chunk>"
+    "chunk_size": "<integer character limit per chunk>",
+    "overlap": "<optional float overlap ratio, default 0.1>"
 }
+
+
+def chunk_text(content: str, chunk_size: int = 1000, overlap_pct: float = 0.1) -> list:
+    """Chunk text along paragraph and sentence boundaries without mid-word splits [ENH-17].
+
+    Splits content by paragraphs first, then by sentence boundaries (.!?),
+    accumulating sentences up to chunk_size with an overlap window.
+    """
+    if not content or not content.strip():
+        return []
+
+    chunk_size = max(50, int(chunk_size))
+    overlap_chars = max(0, min(int(chunk_size * overlap_pct), chunk_size // 2))
+
+    paragraphs = [p.strip() for p in re.split(r'\n\s*\n', content) if p.strip()]
+    if not paragraphs:
+        paragraphs = [content.strip()]
+
+    units = []
+    for para in paragraphs:
+        sentences = re.split(r'(?<=[.!?])\s+', para)
+        for s in sentences:
+            s = s.strip()
+            if not s:
+                continue
+            if len(s) > chunk_size:
+                words = s.split()
+                cur_w = []
+                cur_len = 0
+                for w in words:
+                    if cur_len + len(w) + (1 if cur_w else 0) > chunk_size:
+                        if cur_w:
+                            units.append(" ".join(cur_w))
+                        cur_w = [w]
+                        cur_len = len(w)
+                    else:
+                        cur_w.append(w)
+                        cur_len += len(w) + (1 if len(cur_w) > 1 else 0)
+                if cur_w:
+                    units.append(" ".join(cur_w))
+            else:
+                units.append(s)
+
+    chunks = []
+    current_chunk = []
+    current_length = 0
+
+    for unit in units:
+        unit_len = len(unit) + (1 if current_chunk else 0)
+        if current_length + unit_len <= chunk_size or not current_chunk:
+            current_chunk.append(unit)
+            current_length += unit_len
+        else:
+            chunk_str = " ".join(current_chunk)
+            chunks.append(chunk_str)
+
+            overlap_units = []
+            overlap_acc = 0
+            for u in reversed(current_chunk):
+                if overlap_acc + len(u) + 1 <= overlap_chars:
+                    overlap_units.insert(0, u)
+                    overlap_acc += len(u) + 1
+                else:
+                    break
+
+            current_chunk = overlap_units + [unit]
+            current_length = sum(len(u) for u in current_chunk) + max(0, len(current_chunk) - 1)
+
+    if current_chunk:
+        chunks.append(" ".join(current_chunk))
+
+    return chunks
+
 
 def execute(intent_json):
     raw_path = intent_json.get("path")
     chunk_size = intent_json.get("chunk_size", 1000)
+    overlap = intent_json.get("overlap", 0.1)
 
     if not raw_path:
         return "❌ Missing 'path' parameter."
@@ -36,7 +112,12 @@ def execute(intent_json):
         return f"❌ File not found: {full_path}"
 
     try:
-        chunk_size = int(chunk_size)
+        chunk_size = max(50, int(chunk_size))
+        try:
+            overlap = float(overlap)
+        except (ValueError, TypeError):
+            overlap = 0.1
+
         with open(full_path, "r", encoding="utf-8") as f:
             content = f.read()
 
@@ -46,8 +127,11 @@ def execute(intent_json):
         from config import CONFIG
         from vault.core import get_embeddings_batch
 
-        # Aggressive chunking loop to split massive documents into digestible vector nodes
-        chunks = [content[i:i+chunk_size] for i in range(0, len(content), chunk_size)]
+        # Smart sentence-boundary chunking [ENH-17]
+        chunks = chunk_text(content, chunk_size=chunk_size, overlap_pct=overlap)
+        if not chunks:
+            return "⚠️ No valid text chunks could be extracted."
+
         first_node_id = None
 
         chunk_excerpts = [
@@ -71,5 +155,5 @@ def execute(intent_json):
 
     except UnicodeDecodeError:
         return "❌ Cannot index binary or non-UTF-8 files directly. Use READ_PDF or EXTRACT_AUDIO."
-    except Exception as e:
+    except (OSError, ValueError, TypeError, RuntimeError, KeyError) as e:
         return f"❌ Document indexing failed: {str(e)}"

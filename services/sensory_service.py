@@ -22,7 +22,7 @@ import re
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from config import CONFIG
 from logging_config import get_logger
@@ -90,6 +90,43 @@ class SensoryService:
         self._lock = threading.RLock()
         self._last_frame_hash: Optional[str] = None
         self._last_frame_data: Optional[FrameData] = None
+        self._sct: Optional[Any] = None
+
+    def _get_sct(self) -> Any:
+        """Get or lazily initialize the reusable mss handle."""
+        with self._lock:
+            if self._sct is None:
+                import mss
+
+                instance = mss.MSS()
+                if hasattr(instance, "__enter__"):
+                    try:
+                        enter_val = instance.__enter__()
+                        if enter_val is not None and enter_val is not instance:
+                            instance = enter_val
+                    except (AttributeError, TypeError, RuntimeError, ValueError):
+                        # intentional: mock mss enter fallback
+                        pass
+                self._sct = instance
+            return self._sct
+
+    def _reset_sct(self) -> None:
+        """Close and reset the pooled mss instance."""
+        with self._lock:
+            if self._sct is not None:
+                try:
+                    self._sct.close()
+                except (OSError, RuntimeError, AttributeError):
+                    # intentional teardown guard: ignore mss handle close failures
+                    pass
+                self._sct = None
+
+    def close(self) -> None:
+        """Release all allocated system resources, pooled capture handles, and cache."""
+        with self._lock:
+            self._reset_sct()
+            self._last_frame_hash = None
+            self._last_frame_data = None
 
     def compute_frame_hash(self, raw_bytes: bytes) -> str:
         """Compute a compact 16-character SHA-256 hash for frame diffing."""
@@ -116,8 +153,9 @@ class SensoryService:
             return self._last_frame_data
 
     def clear_cache(self) -> None:
-        """Reset the cached frame hash and data."""
+        """Reset the cached frame hash and data, and release pooled capture handles."""
         with self._lock:
+            self._reset_sct()
             self._last_frame_hash = None
             self._last_frame_data = None
 
@@ -335,43 +373,43 @@ class SensoryService:
 
         pil_image: Optional[Image.Image] = None
 
-        # Strategy 1: Fast in-process capture via mss
+        # Strategy 1: Fast in-process capture via pooled mss
         try:
-            import mss
             from mss.exception import ScreenShotError
 
-            with mss.MSS() as sct:
-                monitors = sct.monitors
-                bbox = None
+            sct = self._get_sct()
+            monitors = sct.monitors
+            bbox = None
 
-                if bounds:
-                    bbox = bounds
-                elif target_mode.startswith("monitor:"):
-                    try:
-                        mon_idx = int(target_mode[8:].strip())
-                    except ValueError:
-                        mon_idx = 1
-                    if 0 <= mon_idx < len(monitors):
-                        bbox = monitors[mon_idx]
-                    elif len(monitors) > 1:
-                        bbox = monitors[1]
-                    else:
-                        bbox = monitors[0]
-                    window_title = f"Monitor {mon_idx}"
-                elif target_mode == "full":
+            if bounds:
+                bbox = bounds
+            elif target_mode.startswith("monitor:"):
+                try:
+                    mon_idx = int(target_mode[8:].strip())
+                except ValueError:
+                    mon_idx = 1
+                if 0 <= mon_idx < len(monitors):
+                    bbox = monitors[mon_idx]
+                elif len(monitors) > 1:
+                    bbox = monitors[1]
+                else:
                     bbox = monitors[0]
-                    window_title = "Full Desktop"
-                elif target_mode == "primary":
-                    bbox = monitors[1] if len(monitors) > 1 else monitors[0]
-                    window_title = "Primary Monitor"
-                else:  # Fallback
-                    bbox = monitors[1] if len(monitors) > 1 else monitors[0]
+                window_title = f"Monitor {mon_idx}"
+            elif target_mode == "full":
+                bbox = monitors[0]
+                window_title = "Full Desktop"
+            elif target_mode == "primary":
+                bbox = monitors[1] if len(monitors) > 1 else monitors[0]
+                window_title = "Primary Monitor"
+            else:  # Fallback
+                bbox = monitors[1] if len(monitors) > 1 else monitors[0]
 
-                if bbox:
-                    sct_img = sct.grab(bbox)
-                    pil_image = Image.frombytes("RGB", sct_img.size, sct_img.rgb)
+            if bbox:
+                sct_img = sct.grab(bbox)
+                pil_image = Image.frombytes("RGB", sct_img.size, sct_img.rgb)
         except (ImportError, OSError, RuntimeError, ValueError, KeyError, ScreenShotError) as exc:
             logger.debug(f"mss framebuffer capture skipped or failed: {exc}")
+            self._reset_sct()
 
         # Strategy 2: PIL.ImageGrab fallback
         if pil_image is None:

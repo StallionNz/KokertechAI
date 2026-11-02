@@ -13,11 +13,81 @@ import os
 import sys
 import subprocess
 import argparse
+import re
+from typing import Tuple
 
 WORKSPACE_DIR = os.environ.get(
     "KOKERTECH_WORKSPACE_DIR",
     os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 )
+
+
+def get_project_version(workspace_dir: str = WORKSPACE_DIR) -> Tuple[Tuple[int, int, int, int], str]:
+    """Extract current project version from CHANGELOG.md or fallback to default [EXT-34]."""
+    changelog = os.path.join(workspace_dir, "CHANGELOG.md")
+    version_str = "0.37.0"
+    if os.path.exists(changelog):
+        try:
+            with open(changelog, "r", encoding="utf-8") as f:
+                for line in f:
+                    m = re.search(r"##\s*\[(\d+)\.(\d+)\.(\d+)\]", line)
+                    if m:
+                        version_str = f"{m.group(1)}.{m.group(2)}.{m.group(3)}"
+                        parts = [int(m.group(1)), int(m.group(2)), int(m.group(3)), 0]
+                        return (parts[0], parts[1], parts[2], parts[3]), version_str
+        except (OSError, ValueError):
+            pass
+    return (0, 37, 0, 0), version_str
+
+
+def create_version_info_file(
+    output_path: str,
+    version_tuple: Tuple[int, int, int, int] = (0, 37, 0, 0),
+    version_str: str = "0.37.0",
+    company_name: str = "KokertechAI",
+    file_description: str = "KokertechAI Desktop Automation System",
+    copyright_str: str = "Copyright (c) 2026 Jacques de Koker",
+    product_name: str = "KokertechAI",
+) -> str:
+    """Generate a PyInstaller-compatible Windows version_info.txt resource file [EXT-34]."""
+    content = f'''# UTF-8
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers={version_tuple},
+    prodvers={version_tuple},
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo(
+      [
+        StringTable(
+          '040904B0',
+          [
+            StringStruct('CompanyName', '{company_name}'),
+            StringStruct('FileDescription', '{file_description}'),
+            StringStruct('FileVersion', '{version_str}'),
+            StringStruct('InternalName', '{product_name}'),
+            StringStruct('LegalCopyright', '{copyright_str}'),
+            StringStruct('OriginalFilename', '{product_name}.exe'),
+            StringStruct('ProductName', '{product_name}'),
+            StringStruct('ProductVersion', '{version_str}')
+          ]
+        )
+      ]
+    ),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])
+  ]
+)
+'''
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(content)
+    return output_path
 
 
 def main():
@@ -50,6 +120,10 @@ def main():
 
     icon_path = os.path.join(WORKSPACE_DIR, "kokertech.ico")
     main_script = os.path.join(WORKSPACE_DIR, "main.py")
+    version_file = os.path.join(WORKSPACE_DIR, "scripts", "version_info.txt")
+
+    v_tuple, v_str = get_project_version(WORKSPACE_DIR)
+    create_version_info_file(version_file, version_tuple=v_tuple, version_str=v_str)
 
     cmd = [
         sys.executable,
@@ -60,6 +134,7 @@ def main():
         "--clean",
         "--noconfirm",
         f"--icon={icon_path}",
+        f"--version-file={version_file}",
         f"--add-data={os.path.join(WORKSPACE_DIR, 'assets')};assets",
         f"--add-data={icon_path};.",
         f"--add-data={os.path.join(WORKSPACE_DIR, 'kokertech_icon.png')};.",

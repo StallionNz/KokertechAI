@@ -71,6 +71,26 @@ class TestTaRefreshTable(unittest.TestCase):
         self.T._ta_refresh_table(self.p)
         reg.get_execution_log.assert_called_with(limit=200, cmd_filter="SEARCH")
 
+    def test_feeds_latency_sparkline(self):
+        """ANTI-FRAGILITY: [EXT-35] Tool execution latencies are fed into the sparkline widget."""
+        reg = MagicMock()
+        reg.plugins = {}
+        reg.get_execution_log = MagicMock(return_value=[
+            {"ts": "12:00:01", "command": "X", "params": "p",
+             "result": "ok", "success": True, "duration_ms": 120},
+            {"ts": "12:00:02", "command": "Y", "params": "p",
+             "result": "ok", "success": True, "duration_ms": 250},
+        ])
+        self.p._ta_get_registry = MagicMock(return_value=reg)
+        mock_sparkline = MagicMock()
+        self.p._ta_sparkline = mock_sparkline
+
+        self.T._ta_refresh_table(self.p)
+
+        self.assertEqual(mock_sparkline.add_tps_sample.call_count, 2)
+        mock_sparkline.add_tps_sample.assert_any_call(120.0)
+        mock_sparkline.add_tps_sample.assert_any_call(250.0)
+
 class TestTaOnSelectionChanged(unittest.TestCase):
     def setUp(self):
         self.p = _MockParent()
@@ -150,6 +170,26 @@ class TestToolAuditModule(unittest.TestCase):
                   "_ta_refresh_table", "_ta_on_selection_changed",
                   "_ta_clear_log", "_ta_on_auto_refresh_toggle"]:
             self.assertTrue(hasattr(ToolAuditTabMixin, m), f"Missing {m}")
+
+class TestCreateToolAuditTab(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from PyQt6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_creates_tab_with_sparkline(self):
+        """ANTI-FRAGILITY: [EXT-35] create_tool_audit_tab creates _ta_sparkline."""
+        from PyQt6.QtCore import QObject
+        from tabs.tool_audit_tab import ToolAuditTabMixin
+
+        class _Host(QObject, ToolAuditTabMixin):
+            pass
+
+        parent = _Host()
+        tab = parent.create_tool_audit_tab()
+        self.assertIsNotNone(tab)
+        self.assertIsNotNone(parent._ta_sparkline)
+
 
 if __name__ == "__main__":
     unittest.main()

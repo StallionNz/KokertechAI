@@ -10,7 +10,7 @@ Sprint 14 backlog item (#9).
 
 from typing import TYPE_CHECKING
 
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import Qt, QTimer, QObject
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QTableWidget, QTableWidgetItem, QHeaderView, QGroupBox,
@@ -86,10 +86,22 @@ class ToolAuditTabMixin:
 
         layout.addLayout(header)
 
-        # Stats bar
+        # Stats bar + Telemetry Latency Sparkline [EXT-35]
+        stats_layout = QHBoxLayout()
         self._ta_stats_label = QLabel("Total: -- | Success: -- | Failed: -- | Avg ms: --")
         self._ta_stats_label.setStyleSheet("font-size: 9pt; color: #9CA3AF;")
-        layout.addWidget(self._ta_stats_label)
+        stats_layout.addWidget(self._ta_stats_label)
+        stats_layout.addStretch()
+
+        try:
+            from tabs.telemetry_sparkline import TelemetrySparklineWidget
+            self._ta_sparkline = TelemetrySparklineWidget(max_samples=40)
+            self._ta_sparkline.setToolTip("Historical Tool Call Execution Latencies (ms)")
+            stats_layout.addWidget(self._ta_sparkline)
+        except (ImportError, OSError, RuntimeError, TypeError):
+            self._ta_sparkline = None
+
+        layout.addLayout(stats_layout)
 
         # Audit table
         self._ta_table = QTableWidget(0, 6)
@@ -135,7 +147,8 @@ class ToolAuditTabMixin:
         layout.addLayout(footer)
 
         # Auto-refresh timer
-        self._ta_refresh_timer = QTimer(self)
+        timer_parent = self if isinstance(self, QObject) else None
+        self._ta_refresh_timer = QTimer(timer_parent)
         self._ta_refresh_timer.timeout.connect(self._ta_refresh_table)
         self._ta_refresh_timer.start(3000)
 
@@ -173,6 +186,18 @@ class ToolAuditTabMixin:
 
         cmd_filter = None if current_filter in ("", "-- All --") else current_filter
         entries = pr.get_execution_log(limit=200, cmd_filter=cmd_filter)
+
+        # Preserve selection across table refreshes
+        selected_entry_ts = None
+        if hasattr(self._ta_table, "currentRow"):
+            try:
+                curr_row = self._ta_table.currentRow()
+                if curr_row >= 0:
+                    it = self._ta_table.item(curr_row, 0)
+                    if it and hasattr(it, "text"):
+                        selected_entry_ts = it.text()
+            except (AttributeError, TypeError):
+                selected_entry_ts = None
 
         self._ta_table.setRowCount(len(entries))
 
@@ -240,6 +265,25 @@ class ToolAuditTabMixin:
             f"Total: {total} | Success: {success_count} | "
             f"Failed: {fail_count} | Avg ms: {avg_ms}"
         )
+
+        # Feed latency telemetry to sparkline widget [EXT-35]
+        if getattr(self, "_ta_sparkline", None) is not None and entries:
+            for entry in reversed(entries[-40:]):
+                dur = entry.get("duration_ms", 0)
+                if isinstance(dur, (int, float)):
+                    self._ta_sparkline.add_tps_sample(float(dur))
+
+        # Restore preserved selection
+        if selected_entry_ts is not None and hasattr(self._ta_table, "rowCount") and hasattr(self._ta_table, "setCurrentCell"):
+            try:
+                for r in range(self._ta_table.rowCount()):
+                    it = self._ta_table.item(r, 0)
+                    if it and hasattr(it, "text") and it.text() == selected_entry_ts:
+                        self._ta_table.setCurrentCell(r, 0)
+                        break
+            except (AttributeError, TypeError):
+                # intentional: best-effort selection restoration
+                pass
 
     def _ta_on_selection_changed(self, row, col):
         """Show full details for the selected audit entry."""
@@ -331,4 +375,4 @@ class ToolAuditTabMixin:
     def teardown(self) -> None:
         """Alias for teardown_tool_audit."""
         self.teardown_tool_audit()
-
+

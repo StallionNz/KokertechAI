@@ -4,6 +4,29 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 
 ---
 
+## [0.37.0] - 2026-11-03 — Sprint 24: Smart Document Chunking, Sensory Handle Pooling, Build Version Info & Audit Sparklines
+
+- **Smart Sentence-Boundary Document Chunking & Batched Embeddings (`plugins/index_document.py`) [ENH-17]**:
+  - Implemented `chunk_text()` grouping text along natural paragraph and sentence (`.!?`) boundaries with configurable overlap ratio (default 0.1) and non-mangling word fallback for oversized sentences.
+  - Pre-batches embedding extraction using `batch_embedding_size` via `vault.core.get_embeddings_batch`.
+  - Replaced broad exceptions with explicit tuple `(OSError, ValueError, TypeError, RuntimeError, KeyError)` per Zero-Trust Invariant 5.
+  - Verified with 11/11 passing unit tests in `tests/test_index_document.py`.
+- **Reusable Desktop Capture Handle Pooling in Sensory Service (`services/sensory_service.py`) [ENH-21]**:
+  - Implemented lazy handle initialization and thread-safe reuse of `mss.MSS` under `self._lock` in `_get_sct()`, eliminating Windows GDI device context churn during high-frequency visual perception.
+  - Added deterministic cleanup and reset via `_reset_sct()` on `ScreenShotError`, capture failures, cache clearing, and explicit `close()`.
+  - Verified with 7/7 passing unit tests in `tests/test_sensory_service.py`.
+- **Windows Executable Version Info & File Metadata in PyInstaller Packaging (`scripts/build_exe.py`) [EXT-34]**:
+  - Implemented `create_version_info_file()` generating valid `VSVersionInfo`, `FileVersion`, `ProductVersion`, `CompanyName`, and `LegalCopyright` resources deserializable by PyInstaller.
+  - Added `get_project_version()` dynamically extracting the latest release version from `CHANGELOG.md` with fallback to `(0, 37, 0, 0)`.
+  - Wired `--version-file` into PyInstaller command invocation producing inspectable Windows executable binaries.
+  - Verified with 5/5 passing unit tests in `tests/test_build_exe_metadata.py`.
+- **Live Execution Latency Sparklines in Tool Audit Tab (`tabs/tool_audit_tab.py`) [EXT-35]**:
+  - Embedded `TelemetrySparklineWidget` into the stats bar of the Tool-Call Audit Trail tab to visualize real-time tool execution latencies.
+  - Fed chronological execution durations into the sparkline during audit table refreshes with tooltip status reporting.
+  - Verified with 15/15 passing unit tests in `tests/test_tool_audit_tab.py`.
+
+---
+
 ## [0.36.0] - 2026-11-01 — Sprint 23: High-DPI Computer Use Scaling, Settings Cache Mutex, Subprocess Sanitization & Search Worker
 
 - **High-DPI Coordinate Scaling for Computer Use (`tabs/computer_use_tab.py`, `computer_use.py`) [ENH-41]**:
