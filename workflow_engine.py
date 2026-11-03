@@ -20,6 +20,91 @@ logger = get_logger(name="WorkflowEngine")
 
 import json
 
+try:
+    from pydantic import BaseModel, Field, model_validator
+    _PYDANTIC_AVAILABLE = True
+except ImportError:
+    _PYDANTIC_AVAILABLE = False
+
+
+if _PYDANTIC_AVAILABLE:
+    class WorkflowStepModel(BaseModel):
+        """Typed Pydantic model for a workflow step [REW-11]."""
+        name: str
+        action: str
+        params: Dict[str, Any] = Field(default_factory=dict)
+        depends_on: List[str] = Field(default_factory=list)
+        on_failure: str = "stop"
+        timeout: int = 120
+        max_retries: int = 0
+        retry_delay: float = 0.5
+        if_condition: Optional[str] = None
+
+    class WorkflowDAGModel(BaseModel):
+        """Typed Pydantic DAG model with topological validation [REW-11]."""
+        name: str
+        steps: List[WorkflowStepModel]
+        parallel: bool = False
+        description: str = ""
+
+        @model_validator(mode="after")
+        def validate_dag_structure(self) -> "WorkflowDAGModel":
+            step_names = {s.name for s in self.steps}
+            for step in self.steps:
+                if step.name in step.depends_on:
+                    raise ValueError(f"Step '{step.name}' cannot depend on itself.")
+                for dep in step.depends_on:
+                    if dep not in step_names:
+                        raise ValueError(f"Step '{step.name}' depends on unknown step '{dep}'.")
+
+            in_deg = {s.name: len(s.depends_on) for s in self.steps}
+            succs: Dict[str, set] = {}
+            for s in self.steps:
+                for d in s.depends_on:
+                    succs.setdefault(d, set()).add(s.name)
+
+            q = [name for name, deg in in_deg.items() if deg == 0]
+            visited_count = 0
+            while q:
+                node = q.pop(0)
+                visited_count += 1
+                for succ in succs.get(node, set()):
+                    in_deg[succ] -= 1
+                    if in_deg[succ] == 0:
+                        q.append(succ)
+
+            if visited_count < len(self.steps):
+                unresolved = [name for name, deg in in_deg.items() if deg > 0]
+                raise ValueError(f"Cyclic dependency detected involving steps: {sorted(unresolved)}")
+
+            return self
+
+        def to_workflow_definition(self) -> "WorkflowDefinition":
+            steps = [
+                WorkflowStep(
+                    name=s.name,
+                    action=s.action,
+                    params=s.params,
+                    depends_on=s.depends_on,
+                    on_failure=s.on_failure,
+                    timeout=s.timeout,
+                    max_retries=s.max_retries,
+                    retry_delay=s.retry_delay,
+                    if_condition=s.if_condition,
+                )
+                for s in self.steps
+            ]
+            return WorkflowDefinition(
+                name=self.name,
+                steps=steps,
+                parallel=self.parallel,
+                description=self.description,
+            )
+else:
+    WorkflowStepModel = None  # type: ignore[assignment,misc]
+    WorkflowDAGModel = None  # type: ignore[assignment,misc]
+
+
 class WorkflowStep:
     """
     WorkflowStep — a single step in a workflow pipeline.
@@ -75,6 +160,73 @@ class WorkflowDefinition:
     def get_successors(self, step_name: str) -> set:
         """Return steps that depend on the given step name [ENH-25]."""
         return self.successors.get(step_name, set())
+
+    def validate_dag(self) -> List[str]:
+        """Validate workflow dependencies and detect cycles [REW-11].
+
+        Checks that:
+        1. No step depends directly on itself.
+        2. All dependency references in depends_on exist in self.step_map.
+        3. The dependency graph has no directed cycles (Kahn's topological sort).
+
+        Returns:
+            Topologically sorted list of step names on success.
+
+        Raises:
+            ValueError: If an unknown dependency, self-cycle, or cyclic graph is detected.
+        """
+        for s_name, deps in self.dependency_graph.items():
+            for d in deps:
+                if d == s_name:
+                    raise ValueError(f"Workflow '{self.name}': Step '{s_name}' cannot depend on itself.")
+                if d not in self.step_map:
+                    raise ValueError(f"Workflow '{self.name}': Step '{s_name}' depends on unknown step '{d}'.")
+
+        in_degree = {name: len(deps) for name, deps in self.dependency_graph.items()}
+        queue = [name for name, deg in in_degree.items() if deg == 0]
+        topological_order: List[str] = []
+
+        while queue:
+            node = queue.pop(0)
+            topological_order.append(node)
+            for succ in self.successors.get(node, set()):
+                in_degree[succ] -= 1
+                if in_degree[succ] == 0:
+                    queue.append(succ)
+
+        if len(topological_order) < len(self.dependency_graph):
+            unresolved = [name for name, deg in in_degree.items() if deg > 0]
+            raise ValueError(
+                f"Workflow '{self.name}': Cyclic dependency detected involving steps: {sorted(unresolved)}"
+            )
+
+        return topological_order
+
+    def to_pydantic(self) -> Optional["WorkflowDAGModel"]:
+        """Convert this definition to a validated Pydantic WorkflowDAGModel [REW-11]."""
+        if not _PYDANTIC_AVAILABLE or WorkflowDAGModel is None:
+            return None
+        steps_models = [
+            WorkflowStepModel(
+                name=getattr(s, "name", ""),
+                action=getattr(s, "action", ""),
+                params=getattr(s, "params", {}) or {},
+                depends_on=list(getattr(s, "depends_on", []) or []),
+                on_failure=getattr(s, "on_failure", "stop"),
+                timeout=getattr(s, "timeout", 120),
+                max_retries=getattr(s, "max_retries", 0),
+                retry_delay=getattr(s, "retry_delay", 0.5),
+                if_condition=getattr(s, "if_condition", None),
+            )
+            for s in self.steps
+        ]
+        return WorkflowDAGModel(
+            name=self.name,
+            steps=steps_models,
+            parallel=self.parallel,
+            description=self.description,
+        )
+
 
 class StepResult:
     """
@@ -249,12 +401,14 @@ def parse_yaml(yaml_text):
         if not hasattr(s, 'timeout') or not s.timeout:
             s.timeout = 120
 
-    return WorkflowDefinition(
+    wf = WorkflowDefinition(
         name=data["name"],
         steps=steps,
         parallel=data.get("parallel", False),
         description=data.get("description", ""),
     )
+    wf.validate_dag()
+    return wf
 
 
 def _run_single_step(step: WorkflowStep) -> StepResult:

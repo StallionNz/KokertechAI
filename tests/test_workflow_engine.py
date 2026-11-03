@@ -691,6 +691,101 @@ steps:
         self.assertEqual(res["overall"], "success")
 
 
+class TestWorkflowDAGValidationAndPydantic(unittest.TestCase):
+    """ANTI-FRAGILITY: [REW-11] Tests for DAG cycle detection and typed Pydantic models."""
+
+    def test_validate_dag_valid_topological_sort(self):
+        from workflow_engine import WorkflowDefinition, WorkflowStep
+
+        steps = [
+            WorkflowStep(name="prepare", action="INIT"),
+            WorkflowStep(name="process", action="RUN", depends_on=["prepare"]),
+            WorkflowStep(name="report", action="EXPORT", depends_on=["process"]),
+        ]
+        wf = WorkflowDefinition(name="LinearPipe", steps=steps)
+        order = wf.validate_dag()
+        self.assertEqual(order, ["prepare", "process", "report"])
+
+    def test_validate_dag_self_dependency_raises(self):
+        from workflow_engine import WorkflowDefinition, WorkflowStep
+
+        steps = [
+            WorkflowStep(name="loop", action="TEST", depends_on=["loop"]),
+        ]
+        wf = WorkflowDefinition(name="SelfLoop", steps=steps)
+        with self.assertRaises(ValueError) as cm:
+            wf.validate_dag()
+        self.assertIn("cannot depend on itself", str(cm.exception))
+
+    def test_validate_dag_unknown_dependency_raises(self):
+        from workflow_engine import WorkflowDefinition, WorkflowStep
+
+        steps = [
+            WorkflowStep(name="stepA", action="TEST", depends_on=["nonexistent_step"]),
+        ]
+        wf = WorkflowDefinition(name="MissingDep", steps=steps)
+        with self.assertRaises(ValueError) as cm:
+            wf.validate_dag()
+        self.assertIn("unknown step 'nonexistent_step'", str(cm.exception))
+
+    def test_validate_dag_cycle_raises(self):
+        from workflow_engine import WorkflowDefinition, WorkflowStep
+
+        steps = [
+            WorkflowStep(name="A", action="DO_A", depends_on=["C"]),
+            WorkflowStep(name="B", action="DO_B", depends_on=["A"]),
+            WorkflowStep(name="C", action="DO_C", depends_on=["B"]),
+        ]
+        wf = WorkflowDefinition(name="Cyclic", steps=steps)
+        with self.assertRaises(ValueError) as cm:
+            wf.validate_dag()
+        self.assertIn("Cyclic dependency detected", str(cm.exception))
+
+    def test_parse_yaml_cyclic_dependency_raises_on_parse(self):
+        from workflow_engine import parse_yaml
+
+        yaml_content = """
+name: CyclicWF
+steps:
+  - name: step1
+    action: TEST
+    depends_on: [step2]
+  - name: step2
+    action: TEST
+    depends_on: [step1]
+"""
+        with self.assertRaises(ValueError) as cm:
+            parse_yaml(yaml_content)
+        self.assertIn("Cyclic dependency detected", str(cm.exception))
+
+    def test_pydantic_dag_model_round_trip(self):
+        from workflow_engine import WorkflowStepModel, WorkflowDAGModel
+
+        step1 = WorkflowStepModel(name="s1", action="FETCH", params={"k": "v"})
+        step2 = WorkflowStepModel(name="s2", action="STORE", depends_on=["s1"])
+        dag = WorkflowDAGModel(name="PydanticWF", steps=[step1, step2], parallel=False)
+
+        wf_def = dag.to_workflow_definition()
+        self.assertEqual(wf_def.name, "PydanticWF")
+        self.assertEqual(len(wf_def.steps), 2)
+        self.assertEqual(wf_def.steps[1].depends_on, ["s1"])
+
+        # Test to_pydantic() facade on WorkflowDefinition
+        round_trip_dag = wf_def.to_pydantic()
+        self.assertIsNotNone(round_trip_dag)
+        self.assertEqual(round_trip_dag.name, "PydanticWF")
+
+    def test_pydantic_dag_model_cycle_validation_raises(self):
+        from workflow_engine import WorkflowStepModel, WorkflowDAGModel
+
+        step1 = WorkflowStepModel(name="x", action="DO_X", depends_on=["y"])
+        step2 = WorkflowStepModel(name="y", action="DO_Y", depends_on=["x"])
+
+        with self.assertRaises(ValueError):
+            WorkflowDAGModel(name="BadDAG", steps=[step1, step2])
+
+
+
 if __name__ == "__main__":
     unittest.main()
 

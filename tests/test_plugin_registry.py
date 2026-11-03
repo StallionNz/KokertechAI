@@ -889,3 +889,99 @@ def execute(i): return "ok"
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPluginHookBus(unittest.TestCase):
+    """ANTI-FRAGILITY: [REW-10] Event-driven HookBus lifecycle middleware tests."""
+
+    def setUp(self):
+        from plugin_registry import PluginRegistry, HookBus
+        self.HookBus = HookBus
+        self.reg = PluginRegistry()
+        # Mock dummy plugin
+        self.reg.plugins["MOCK_ACTION"] = lambda intent: f"Executed with {intent.get('key', '')}"
+        self.reg.metadata["MOCK_ACTION"] = {"permissions": ["system"]}
+
+    def test_hookbus_registration_and_clear(self):
+        bus = self.HookBus()
+        h1 = lambda a, i: None
+        h2 = lambda a, i, r, s, e: None
+        bus.register_before(h1)
+        bus.register_after(h2)
+        self.assertEqual(len(bus._before_hooks), 1)
+        self.assertEqual(len(bus._after_hooks), 1)
+        bus.clear()
+        self.assertEqual(len(bus._before_hooks), 0)
+        self.assertEqual(len(bus._after_hooks), 0)
+
+    def test_hookbus_before_hook_guards_execution(self):
+        # Register a security guard that blocks execution when key == 'forbidden'
+        def guard(action, intent):
+            if intent.get("key") == "forbidden":
+                return "[BLOCKED] Access to forbidden key denied"
+            return None
+
+        self.reg.register_before_hook(guard)
+
+        # Normal key succeeds
+        res_ok = self.reg.execute_command({"action": "MOCK_ACTION", "key": "safe"})
+        self.assertEqual(res_ok, "Executed with safe")
+
+        # Forbidden key blocked
+        res_blocked = self.reg.execute_command({"action": "MOCK_ACTION", "key": "forbidden"})
+        self.assertEqual(res_blocked, "[BLOCKED] Access to forbidden key denied")
+
+    def test_hookbus_after_hook_transforms_result(self):
+        audit_log = []
+        def audit_hook(action, intent, result, success, elapsed_ms):
+            audit_log.append((action, success))
+            return f"{result} [VERIFIED]"
+
+        self.reg.register_after_hook(audit_hook)
+
+        res = self.reg.execute_command({"action": "MOCK_ACTION", "key": "payload"})
+        self.assertEqual(res, "Executed with payload [VERIFIED]")
+        self.assertEqual(len(audit_log), 1)
+        self.assertEqual(audit_log[0], ("MOCK_ACTION", True))
+
+    def test_hookbus_hook_exception_fails_soft(self):
+        def crashing_hook(action, intent):
+            raise RuntimeError("Hook crashed unexpectedly")
+
+        self.reg.register_before_hook(crashing_hook)
+        # Should log warning but not crash execution
+        res = self.reg.execute_command({"action": "MOCK_ACTION", "key": "safe"})
+        self.assertEqual(res, "Executed with safe")
+
+    def test_hookbus_workspace_containment_hook(self):
+        """ANTI-FRAGILITY: [REW-10] Verify HookBus workspace containment security guard.
+
+        Blocks paths outside WORKSPACE_DIR and disallows targeting root for deletion.
+        """
+        from plugin_registry import workspace_containment_hook
+        from config import WORKSPACE_DIR
+
+        self.reg.register_before_hook(workspace_containment_hook)
+        self.reg.plugins["DELETE_FILE"] = lambda intent: "Deleted"
+        self.reg.metadata["DELETE_FILE"] = {"permissions": ["fs_write"]}
+
+        # Path within workspace succeeds
+        res_ok = self.reg.execute_command({
+            "action": "MOCK_ACTION",
+            "file_path": "subfolder/test.txt",
+        })
+        self.assertEqual(res_ok, "Executed with ")
+
+        # Path outside workspace is blocked
+        res_blocked = self.reg.execute_command({
+            "action": "MOCK_ACTION",
+            "file_path": "../../outside_workspace.txt",
+        })
+        self.assertIn("[ERROR] Workspace containment violation", res_blocked)
+
+        # Deleting workspace root itself is blocked
+        res_delete_root = self.reg.execute_command({
+            "action": "DELETE_FILE",
+            "file_path": WORKSPACE_DIR,
+        })
+        self.assertIn("Workspace containment violation", res_delete_root)

@@ -22,7 +22,7 @@ import time
 import heapq
 import importlib.util
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 from collections import defaultdict
 
 try:
@@ -183,6 +183,49 @@ def _cosine_similarity(a, b) -> float:
     except (ValueError, TypeError, json.JSONDecodeError, RuntimeError) as e:
         _get_logger().debug(f"_cosine_similarity failed (graceful fallback to 0.0): {e}")
         return 0.0
+
+
+def vectorized_cosine_similarity(query_emb: Any, vectors: Any) -> np.ndarray:
+    """Compute vectorized cosine similarity between a query vector and a matrix of candidate vectors [ENH-47].
+
+    Computes normalized dot-product across all rows in a single BLAS matrix-vector operation,
+    accelerating bulk similarity evaluations.
+
+    Args:
+        query_emb: 1D query vector (list, ndarray, or JSON string).
+        vectors: 2D array or list of candidate vectors of shape (N, D).
+
+    Returns:
+        1D float32 numpy array of cosine similarity scores of length N.
+    """
+    if np is None or query_emb is None or vectors is None:
+        return np.array([], dtype=np.float32)
+    try:
+        if isinstance(query_emb, str):
+            query_emb = json.loads(query_emb)
+        q = np.asarray(query_emb, dtype=np.float32)
+        if q.ndim != 1:
+            q = q.ravel()
+        mat = np.asarray(vectors, dtype=np.float32)
+        if mat.ndim == 1:
+            mat = mat.reshape(1, -1)
+        if mat.ndim != 2 or mat.shape[1] != q.shape[0] or mat.shape[0] == 0:
+            return np.zeros(mat.shape[0] if mat.ndim == 2 else 0, dtype=np.float32)
+
+        q_norm = float(np.linalg.norm(q))
+        if q_norm == 0.0:
+            return np.zeros(mat.shape[0], dtype=np.float32)
+
+        mat_norms = np.linalg.norm(mat, axis=1)
+        zero_mask = mat_norms == 0.0
+        safe_norms = np.where(zero_mask, 1.0, mat_norms)
+
+        scores = np.dot(mat, q) / (safe_norms * q_norm)
+        scores[zero_mask] = 0.0
+        return scores.astype(np.float32, copy=False)
+    except (ValueError, TypeError, json.JSONDecodeError, RuntimeError) as e:
+        _get_logger().debug(f"vectorized_cosine_similarity failed (fallback to zeros): {e}")
+        return np.array([], dtype=np.float32)
 
 
 def log_search_query(query: str, results_count: int, latency_ms: float) -> bool:

@@ -730,3 +730,55 @@ class TestRouteDispatch(unittest.TestCase):
             mock_cls.assert_called_once()
             mock_tool_agent.execute.assert_called_once()
             self.assertEqual(res, "Synthesized response")
+
+
+
+class TestDynamicSubAgentRegistry(unittest.TestCase):
+    """ANTI-FRAGILITY: [REW-14] Dynamic SubAgent persona registry and runtime overrides."""
+
+    def test_register_custom_persona_and_instantiate(self):
+        from sub_agents import register_sub_agent_persona, SubAgent, get_valid_personas
+
+        register_sub_agent_persona(
+            name="SecuritySpecialist",
+            prompt="You are a certified security vulnerability auditor.",
+            temperature=0.1,
+            max_tokens=1500,
+        )
+
+        self.assertIn("SecuritySpecialist", get_valid_personas())
+
+        agent = SubAgent("SecuritySpecialist")
+        self.assertEqual(agent.temperature, 0.1)
+        self.assertEqual(agent.max_tokens, 1500)
+        self.assertEqual(agent._system_prompt(), "You are a certified security vulnerability auditor.")
+
+    def test_register_invalid_persona_raises(self):
+        from sub_agents import register_sub_agent_persona
+
+        with self.assertRaises(ValueError):
+            register_sub_agent_persona("", "Valid prompt")
+        with self.assertRaises(ValueError):
+            register_sub_agent_persona("ValidName", "")
+        with self.assertRaises(ValueError):
+            register_sub_agent_persona("   ", "Valid prompt")
+
+    def test_subagent_system_prompt_parameter_override(self):
+        from sub_agents import SubAgent
+
+        # Explicit system_prompt parameter takes precedence
+        agent = SubAgent("Researcher", system_prompt="Strict custom research protocol.")
+        self.assertEqual(agent._system_prompt(), "Strict custom research protocol.")
+
+        # Allows ad-hoc unmapped persona with custom prompt
+        custom_agent = SubAgent("AdHocRole", system_prompt="Ad-hoc prompt for unmapped role.")
+        self.assertEqual(custom_agent._system_prompt(), "Ad-hoc prompt for unmapped role.")
+
+    def test_config_sub_agent_prompts_override(self):
+        from sub_agents import SubAgent
+        from unittest.mock import patch
+
+        overrides = {"Coder": "Specialized Rust coding agent prompt."}
+        with patch.dict("sub_agents.CONFIG", {"sub_agent_prompts": overrides}):
+            agent = SubAgent("Coder")
+            self.assertEqual(agent._system_prompt(), "Specialized Rust coding agent prompt.")

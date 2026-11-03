@@ -4,6 +4,34 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 
 ---
 
+## [0.40.0] - 2026-11-03 — Sprint 27: Vectorized Cosine Similarity, Temporal Decay Hoisting, Glob Pattern Filtering, Tool Audit Tail Seeking, HookBus Middleware & Pydantic DAG Engine
+
+- **Single Reference Timestamp in Journal Temporal Decay (`vault/journal.py`) [ENH-31]**:
+  - Implemented `calculate_temporal_decay()` supporting ISO timestamps, datetime objects, formatted strings, and unix epochs with configurable half-life.
+  - Hoisted single reference timestamp `now = datetime.now(timezone.utc)` outside the iteration loop in `get_episodic_context`, eliminating repetitive clock syscalls and ensuring deterministic scoring across all records.
+  - Verified with 7/7 passing unit tests in `tests/test_sprint27_enhancements.py`.
+- **Vectorized NumPy Cosine Similarity in Memory Search (`vault/search.py`, `vault/__init__.py`) [ENH-47]**:
+  - Implemented `vectorized_cosine_similarity()` evaluating normalized dot products over 2D candidate embedding matrices in a single vectorized BLAS pass.
+  - Handles 0-norm vectors, dimension mismatches, and JSON string embeddings safely with exact scalar equivalence to `_cosine_similarity`.
+  - Verified with 6/6 passing unit tests in `tests/test_sprint27_enhancements.py`.
+- **Glob Pattern Filtering in List Files Plugin (`plugins/list_files.py`) [EXT-21]**:
+  - Added `pattern: str = "*"` support with `fnmatch.fnmatch` filtering, pagination, and `dirs_first` sorting.
+  - Verified with unit tests in `tests/test_plugin_execute.py`.
+- **Tail-Seeking Chunked Ingestion for Tool Audit Log (`services/tool_execution_service.py`, `tabs/tool_audit_tab.py`) [ENH-39]**:
+  - Implemented `tail_read_jsonl()` seeking backwards from EOF in 8KB chunks to read the last $N$ audit entries without loading multi-megabyte files into memory.
+  - Added persistent fallback in `tabs/tool_audit_tab.py` to restore recent audit trail entries on startup from `data/tool_execution_audit.jsonl`.
+  - Verified with 5/5 passing unit tests in `tests/test_sprint27_enhancements.py` and 15/15 tests in `tests/test_tool_audit_tab.py`.
+- **Event-Driven HookBus Plugin Middleware (`plugin_registry.py`) [REW-10]**:
+  - Implemented `HookBus` supporting `register_before()` and `register_after()` lifecycle callbacks for pre-execution parameter inspection/security guards and post-execution output transformation.
+  - Verified with unit tests in `tests/test_plugin_registry.py`.
+- **Typed Pydantic DAG Validation and Cycle Detection (`workflow_engine.py`) [REW-11]**:
+  - Implemented `WorkflowStepModel` and `WorkflowDAGModel` with Kahn's topological sort for DAG cycle detection and dependency validation.
+  - Verified with unit tests in `tests/test_workflow_engine.py`.
+- **Capture Screen Monitor Bounds Validation & Multi-Monitor Guard (`plugins/capture_screen.py`) [ENH-11]**:
+  - Added monitor index validation and safe fallback to primary screen.
+
+---
+
 ## [0.39.0] - 2026-11-03 — Sprint 26: Acoustic VAD Pre-Filter, Headless Session Export, Async MCP Discovery, Audio Stream Resilience, Multi-Monitor Snapping & Drag-and-Drop Ingestion
 
 - **Lightweight Acoustic VAD Pre-Filter (`wake_word.py`) [ENH-19]**:

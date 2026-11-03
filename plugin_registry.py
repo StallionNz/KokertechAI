@@ -24,7 +24,7 @@ import threading
 import time
 from datetime import datetime
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from config import CONFIG, WORKSPACE_DIR
 from logging_config import get_logger
@@ -111,6 +111,12 @@ class PluginSchema:
             raise SchemaError(f"schema must be JSON-serializable: {e}")
 
 
+from services.hook_bus import (
+    HookBus,
+    workspace_containment_hook as workspace_containment_hook,
+)
+
+
 # ---------------------------------------------------------------------------
 # PluginRegistry
 # ---------------------------------------------------------------------------
@@ -125,6 +131,9 @@ class PluginRegistry:
         self.metadata: Dict[str, dict] = {}         # cmd_name -> metadata dict
         self.disabled: set = set()                   # set of disabled cmd_names
         self.errors: List[str] = []                  # load error strings
+
+        # HookBus lifecycle middleware [REW-10]
+        self.hook_bus = HookBus()
 
         # Execution tracking (thread-safe — protected by _exec_lock)
         self._exec_lock = threading.Lock()
@@ -280,6 +289,12 @@ class PluginRegistry:
                 f"(add 'permissions' list to PLUGIN_METADATA)"
             )
 
+        # Check HookBus pre-execution guards [REW-10]
+        guard_abort = self.hook_bus.run_before(action, intent_json)
+        if guard_abort is not None:
+            logger.warning(f"[TOOL] BLOCKED by HookBus: {action}")
+            return guard_abort
+
         # Execute
         t0 = time.time()
         params_summary = self._summarize_params(intent_json)
@@ -295,7 +310,8 @@ class PluginRegistry:
             )
             self._track_execution_error(action, str(e))
             self._log_execution(action, params_summary, False, elapsed_ms)
-            return f"[EXECUTION FATAL ERROR] Plugin {action}: {e}"
+            err_msg = f"[EXECUTION FATAL ERROR] Plugin {action}: {e}"
+            return self.hook_bus.run_after(action, intent_json, err_msg, False, elapsed_ms)
 
         logger.info(f"[TOOL] DONE {action} in {elapsed_ms}ms")
 
@@ -303,11 +319,23 @@ class PluginRegistry:
         if isinstance(result, str) and result.startswith("[ERROR]"):
             self._track_execution_error(action, result)
             self._log_execution(action, params_summary, False, elapsed_ms)
+            success = False
         else:
             self._track_execution_success(action)
             self._log_execution(action, params_summary, True, elapsed_ms)
+            success = True
 
-        return result
+        return self.hook_bus.run_after(action, intent_json, result, success, elapsed_ms)
+
+    def register_before_hook(self, hook: Callable[[str, dict], Optional[str]]) -> None:
+        """Register a pre-execution hook on the registry's HookBus [REW-10]."""
+        self.hook_bus.register_before(hook)
+
+    def register_after_hook(
+        self, hook: Callable[[str, dict, str, bool, int], Optional[str]]
+    ) -> None:
+        """Register a post-execution hook on the registry's HookBus [REW-10]."""
+        self.hook_bus.register_after(hook)
 
     def execute(self, action: str, params: Optional[dict] = None) -> str:
         """Execute a plugin by action name with optional parameters dict.

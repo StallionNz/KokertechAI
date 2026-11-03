@@ -53,8 +53,13 @@ def execute(intent_json):
         monitor_idx = 1
 
     try:
+        from mss.exception import ScreenShotError
+    except ImportError:
+        ScreenShotError = OSError
+
+    try:
         filepath, active_window = capture.capture(monitor_index=monitor_idx)
-    except (OSError, ValueError, RuntimeError, TypeError, AttributeError) as e:
+    except (OSError, ValueError, RuntimeError, TypeError, AttributeError, ScreenShotError) as e:
         return f"❌ Screen capture failed: {e}"
 
     result_parts = [

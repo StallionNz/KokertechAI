@@ -53,6 +53,7 @@ from vault.core import (
     update_entry_content,
 )
 from vault.journal import (
+    calculate_temporal_decay,
     consolidate_episodic,
     get_episodic_context,
     get_recent_episodic,
@@ -91,6 +92,7 @@ from vault.search import (
     search_explanation,
     semantic_search,
     time_decay_rerank,
+    vectorized_cosine_similarity,
 )
 from vault.graph import (
     CANONICAL_RELATION_TYPES,
@@ -201,6 +203,7 @@ __all__ = [
     "get_core_memory_by_id",
     "get_embeddings_batch",
     "get_episodic_context",
+    "calculate_temporal_decay",
     "get_recent_episodic",
     "heal_vector_cache_if_needed",
     "retrieve_all_memories",
@@ -239,6 +242,7 @@ __all__ = [
     "search_explanation",
     "semantic_search",
     "time_decay_rerank",
+    "vectorized_cosine_similarity",
     "CANONICAL_RELATION_TYPES",
     "TRIPLE_EXTRACTION_GBNF_GRAMMAR",
     "TRIPLE_EXTRACTION_JSON_SCHEMA",

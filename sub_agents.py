@@ -80,6 +80,52 @@ PERSONA_CONFIGS = {
 VALID_PERSONAS = frozenset(_PERSONA_PROMPTS.keys())
 
 
+def get_all_persona_prompts() -> Dict[str, str]:
+    """Return all available sub-agent persona prompts including CONFIG overrides [REW-14]."""
+    merged = dict(_PERSONA_PROMPTS)
+    overrides = CONFIG.get("sub_agent_prompts", {})
+    if isinstance(overrides, dict):
+        for k, v in overrides.items():
+            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                merged[k.strip()] = v.strip()
+    return merged
+
+
+def get_valid_personas() -> frozenset:
+    """Return set of all recognized persona names [REW-14]."""
+    return frozenset(get_all_persona_prompts().keys())
+
+
+def get_persona_config(persona: str) -> dict:
+    """Return default temperature and max_tokens for a persona [REW-14]."""
+    cfg = dict(PERSONA_CONFIGS.get(persona, {"temperature": 0.3, "max_tokens": 2000}))
+    user_configs = CONFIG.get("sub_agent_configs", {})
+    if isinstance(user_configs, dict) and persona in user_configs:
+        cfg.update(user_configs[persona])
+    return cfg
+
+
+def register_sub_agent_persona(
+    name: str,
+    prompt: str,
+    temperature: float = 0.3,
+    max_tokens: int = 2000,
+) -> None:
+    """Register or dynamically update a sub-agent persona at runtime [REW-14]."""
+    global VALID_PERSONAS
+    if not name or not isinstance(name, str) or not name.strip():
+        raise ValueError("Persona name must be a non-empty string")
+    if not prompt or not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("Persona prompt must be a non-empty string")
+    clean_name = name.strip()
+    _PERSONA_PROMPTS[clean_name] = prompt.strip()
+    PERSONA_CONFIGS[clean_name] = {
+        "temperature": max(0.0, min(2.0, float(temperature))),
+        "max_tokens": max(1, int(max_tokens)),
+    }
+    VALID_PERSONAS = frozenset(_PERSONA_PROMPTS.keys())
+
+
 class Mode2DeadlockError(RuntimeError):
     """Raised when Auditor rejects Coder output max_retries times in Mode 2 verification loop."""
     pass
@@ -99,6 +145,7 @@ class SubAgent:
         model: Model name (defaults to CONFIG["model_name"]).
         temperature: Optional temperature override (defaults to persona config).
         max_tokens: Optional max_tokens override (defaults to persona config).
+        system_prompt: Optional custom system prompt override [REW-14].
     """
 
     def __init__(
@@ -108,21 +155,27 @@ class SubAgent:
         model: str = None,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        system_prompt: Optional[str] = None,
     ):
-        if persona not in VALID_PERSONAS:
+        valid = get_valid_personas()
+        if persona not in valid and system_prompt is None:
             raise ValueError(
-                f"Unknown persona '{persona}'. Valid: {sorted(VALID_PERSONAS)}"
+                f"Unknown persona '{persona}'. Valid: {sorted(valid)}"
             )
         self.persona = persona
+        self._custom_prompt = system_prompt
         self._provider_name = provider_name or CONFIG.get("active_provider", "local_llm")
         self._model = model or CONFIG.get("model_name", "")
-        cfg = PERSONA_CONFIGS.get(persona, {})
+        cfg = get_persona_config(persona)
         self.temperature = temperature if temperature is not None else cfg.get("temperature", 0.3)
         self.max_tokens = max_tokens if max_tokens is not None else cfg.get("max_tokens", 2000)
 
     def _system_prompt(self) -> str:
         """Return the system prompt for this agent's persona."""
-        return _PERSONA_PROMPTS.get(self.persona, "You are a helpful AI assistant.")
+        if self._custom_prompt:
+            return self._custom_prompt
+        prompts = get_all_persona_prompts()
+        return prompts.get(self.persona, "You are a helpful AI assistant.")
 
     def execute(self, task: str, temperature: Optional[float] = None, timeout: Optional[int] = None) -> str:
         """Execute a task and return the result.

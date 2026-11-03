@@ -85,6 +85,30 @@ class TestListFilesPagination(unittest.TestCase):
 
         self.assertIn("Security Exception", result)
 
+    def test_glob_pattern_filtering(self):
+        """[EXT-21] Verify glob pattern filtering in list_files plugin."""
+        open(os.path.join(self.tmpdir, "script_1.py"), "w").close()
+        open(os.path.join(self.tmpdir, "script_2.py"), "w").close()
+        open(os.path.join(self.tmpdir, "notes.txt"), "w").close()
+        open(os.path.join(self.tmpdir, "data.json"), "w").close()
+
+        with patch.object(list_files_plugin, "WORKSPACE_DIR", self.tmpdir):
+            res_py = list_files_plugin.execute({"path": ".", "pattern": "*.py"})
+            res_txt = list_files_plugin.execute({"path": ".", "pattern": "*.txt"})
+            res_none = list_files_plugin.execute({"path": ".", "pattern": "*.csv"})
+
+        self.assertIn("script_1.py", res_py)
+        self.assertIn("script_2.py", res_py)
+        self.assertNotIn("notes.txt", res_py)
+        self.assertNotIn("data.json", res_py)
+
+        self.assertIn("notes.txt", res_txt)
+        self.assertNotIn("script_1.py", res_txt)
+
+        self.assertIn("No files in", res_none)
+        self.assertIn("match pattern '*.csv'", res_none)
+
+
 
 if __name__ == "__main__":
     unittest.main()

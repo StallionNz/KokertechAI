@@ -182,6 +182,49 @@ def consolidate_episodic(
     return count
 
 
+def calculate_temporal_decay(
+    timestamp: str | datetime | float | int,
+    half_life_hours: float = 24.0,
+    now: datetime | None = None,
+) -> float:
+    """Calculate exponential temporal decay multiplier in [0.0, 1.0] [ENH-31].
+
+    Args:
+        timestamp: Event creation timestamp as string (ISO or YYYY-MM-DD HH:MM:SS),
+            datetime object, or unix epoch float/int.
+        half_life_hours: Exponential decay half-life in hours (default 24.0).
+        now: Reference timestamp. When provided by batch loops, ensures single
+            reference syscall and deterministic decay across all records.
+
+    Returns:
+        Float decay multiplier between 0.0 and 1.0.
+    """
+    if timestamp is None:
+        return 1.0
+    if now is None:
+        now = datetime.now(timezone.utc)
+    try:
+        if isinstance(timestamp, (int, float)):
+            ts = datetime.fromtimestamp(timestamp, tz=timezone.utc)
+        elif isinstance(timestamp, datetime):
+            ts = timestamp if timestamp.tzinfo else timestamp.replace(tzinfo=timezone.utc)
+        elif isinstance(timestamp, str):
+            c_str = str(timestamp).strip()
+            if not c_str:
+                return 1.0
+            if "T" in c_str:
+                ts = datetime.fromisoformat(c_str.replace("Z", "+00:00"))
+            else:
+                ts = datetime.strptime(c_str[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        else:
+            return 1.0
+
+        hours_ago = max(0.0, (now - ts).total_seconds() / 3600.0)
+        return float(math.exp(-hours_ago / max(float(half_life_hours), 0.001)))
+    except (ValueError, TypeError, OverflowError, OSError):
+        return 1.0
+
+
 def get_episodic_context(
     limit: int = 10, session_id: str = None, query: str = ""
 ) -> str:
@@ -211,19 +254,13 @@ def get_episodic_context(
     for r in rows:
         d = dict(r)
         timestamp_str = d.get("timestamp", "")
-        try:
-            ts = datetime.strptime(
-                timestamp_str[:19], "%Y-%m-%d %H:%M:%S"
-            ).replace(tzinfo=timezone.utc)
-            hours_ago = (now - ts).total_seconds() / 3600.0
-        except (ValueError, IndexError):
-            hours_ago = 0
+        recency_factor = calculate_temporal_decay(timestamp_str, half_life_hours=24.0, now=now)
         importance = d.get("importance_score", 5)
         summary = d.get("summary", "")
 
         # Composite score
         importance_score = 0.5 * (importance / 10.0)
-        recency_score = 0.3 * math.exp(-hours_ago / 24.0)
+        recency_score = 0.3 * recency_factor
         query_score = 0.0
         if query:
             query_terms = query.lower().split()

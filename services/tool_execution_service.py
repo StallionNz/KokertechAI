@@ -229,6 +229,72 @@ class CommandPolicyGuard:
         return True, reason, risk
 
 
+def tail_read_jsonl(file_path: str, limit: int = 100, chunk_size: int = 8192) -> List[Dict[str, Any]]:
+    """Efficiently read the last `limit` JSON lines from a file by seeking backwards from EOF [ENH-39].
+
+    Avoids loading multi-megabyte JSONL files into memory. Reads in chunks from EOF backwards,
+    splits on newline boundaries, decodes UTF-8, and parses records with json.loads.
+
+    Args:
+        file_path: Path to JSONL file.
+        limit: Maximum number of recent entries to return (default 100).
+        chunk_size: Backward read chunk size in bytes (default 8192).
+
+    Returns:
+        List of parsed dict entries, ordered from most recent to oldest.
+    """
+    if not file_path or not os.path.isfile(file_path) or limit <= 0:
+        return []
+
+    lines: List[str] = []
+    try:
+        with open(file_path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            file_size = f.tell()
+            if file_size == 0:
+                return []
+
+            buffer = bytearray()
+            pos = file_size
+
+            while pos > 0 and len(lines) < limit:
+                read_size = min(chunk_size, pos)
+                pos -= read_size
+                f.seek(pos)
+                chunk = f.read(read_size)
+                buffer = chunk + buffer
+
+                # Split buffer by newlines
+                split_lines = buffer.split(b"\n")
+                if pos > 0:
+                    buffer = split_lines[0]
+                    complete_lines = split_lines[1:]
+                else:
+                    complete_lines = split_lines
+                    buffer = bytearray()
+
+                for raw_line in reversed(complete_lines):
+                    line_str = raw_line.decode("utf-8", errors="replace").strip()
+                    if line_str:
+                        lines.append(line_str)
+                        if len(lines) >= limit:
+                            break
+
+        results: List[Dict[str, Any]] = []
+        for line in lines:
+            try:
+                data = json.loads(line)
+                if isinstance(data, dict):
+                    results.append(data)
+            except (json.JSONDecodeError, ValueError, TypeError):
+                # intentional: skip corrupted lines gracefully
+                continue
+        return results
+    except (OSError, PermissionError) as err:
+        logger.debug(f"tail_read_jsonl failed (non-fatal): {err}")
+        return []
+
+
 class ToolExecutionService:
     """Manages sandboxed subprocess execution, command screening, and native OS virtualization."""
 
@@ -253,6 +319,11 @@ class ToolExecutionService:
                 f.write(json.dumps(record, default=str) + "\n")
         except (OSError, TypeError, ValueError) as err:
             logger.debug(f"ToolExecutionService audit log failed (non-fatal): {err}")
+
+    def read_recent_audit_entries(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """Read recent audit entries from JSONL audit log using tail seeking [ENH-39]."""
+        with self._audit_lock:
+            return tail_read_jsonl(self._audit_log_path, limit=limit)
 
     def check_path_containment(
         self,
