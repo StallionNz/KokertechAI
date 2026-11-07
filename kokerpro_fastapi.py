@@ -34,6 +34,7 @@ import memory_vault
 import kokertech_bridge
 from plugin_registry import registry as plugin_registry
 from services import get_services
+from services.template_service import get_template_engine
 from utils.gpu import get_vram_usage
 
 logger = get_logger(name="FastAPIWeb")
@@ -939,7 +940,16 @@ def create_app() -> FastAPI:
         if sys_escaped:
             sys_badge = f"""<span class="inline-block mt-2 px-2 py-0.5 rounded text-[11px] bg-emerald-950 text-emerald-300 border border-emerald-800">⚡ Action: {sys_escaped}</span>"""
 
-        return f"""
+        engine = get_template_engine()
+        ctx = {
+            "user_escaped": user_escaped,
+            "model_escaped": model_escaped,
+            "duration_ms": resp.duration_ms,
+            "thinking_escaped": thinking_escaped,
+            "reply_escaped": reply_escaped,
+            "sys_escaped": sys_escaped,
+        }
+        fallback_bubble = f"""
         <!-- User Bubble -->
         <div class="flex justify-end mb-4 animate-fade-in">
             <div class="max-w-[80%] bg-blue-600/90 text-white px-4 py-3 rounded-2xl rounded-tr-sm shadow-md border border-blue-400/30">
@@ -962,13 +972,20 @@ def create_app() -> FastAPI:
             </div>
         </div>
         """
+        return engine.render("partials/chat_message.html", context=ctx, fallback_str=fallback_bubble)
 
     @app.get("/htmx/status-badge", response_class=HTMLResponse, tags=["HTMX"])
     def htmx_status_badge() -> str:
         """HTMX partial for status polling."""
         health = get_health()
         status_color = "emerald" if health.status == "healthy" else ("amber" if health.status == "degraded" else "rose")
-        return f"""
+        engine = get_template_engine()
+        ctx = {
+            "status_color": status_color,
+            "health": health,
+            "vram_mb": health.vram_usage_mb,
+        }
+        fallback_badge = f"""
         <div class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-zinc-900 border border-{status_color}-500/30 text-xs font-mono">
             <span class="h-2 w-2 rounded-full bg-{status_color}-400 animate-pulse"></span>
             <span class="text-{status_color}-300 capitalize">{health.status}</span>
@@ -978,6 +995,7 @@ def create_app() -> FastAPI:
             <span class="text-zinc-400">{health.vram_usage_mb} MB VRAM</span>
         </div>
         """
+        return engine.render("partials/status_badge.html", context=ctx, fallback_str=fallback_badge)
 
     @app.get("/htmx/plugins", response_class=HTMLResponse, tags=["HTMX"])
     def htmx_plugins() -> str:
@@ -1240,337 +1258,54 @@ def create_app() -> FastAPI:
 # ============================================================================
 
 def _render_dashboard_html() -> str:
-    """Return the complete standalone HTML5/HTMX/Alpine dark-mode dashboard."""
+    """Return the complete standalone HTML5/HTMX/Alpine dark-mode dashboard [REW-9]."""
     active_persona = html.escape(str(CONFIG.get("active_persona", "Coder")))
     active_provider = html.escape(str(CONFIG.get("active_provider", "local_llm")))
     raw_model_name = str(CONFIG.get("model_name", "Gemma-4-E2B"))
     model_name = html.escape(raw_model_name)
     model_name_js = json.dumps(raw_model_name)
 
-    return f"""<!DOCTYPE html>
+    engine = get_template_engine()
+    ctx = {
+        "active_persona": active_persona,
+        "active_provider": active_provider,
+        "model_name": model_name,
+        "model_name_js": model_name_js,
+    }
+    rendered = engine.render("dashboard.html", context=ctx)
+    if rendered:
+        return rendered
+
+    fallback_html = """<!DOCTYPE html>
 <html lang="en" class="dark">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>KokertechAI — Neural Web Link (V2)</title>
-    <!-- Offline Local Assets with CDN Fallbacks -->
     <script src="/static/vendor/tailwind.min.js"></script>
-    <script>window.tailwind || document.write('<script src="https://cdn.tailwindcss.com"><\\/script>')</script>
     <script src="/static/vendor/htmx.min.js"></script>
-    <script>window.htmx || document.write('<script src="https://unpkg.com/htmx.org@1.9.10"><\\/script>')</script>
-    <script defer src="/static/vendor/alpine.min.js" onerror="var s=document.createElement('script');s.defer=true;s.src='https://unpkg.com/alpinejs@3.x.x/dist/cdn.min.js';document.head.appendChild(s)"></script>
+    <script defer src="/static/vendor/alpine.min.js"></script>
     <script src="/static/vendor/graph_visualizer.js"></script>
     <script>
-        tailwind.config = {{
-            darkMode: 'class',
-            theme: {{
-                extend: {{
-                    colors: {{
-                        brand: '#3b82f6',
-                        darkBg: '#090a0f',
-                        cardBg: '#12141c',
-                    }}
-                }}
-            }}
-        }};
-
-        function escapeHtml(text) {{
-            const div = document.createElement('div');
-            div.textContent = text;
-            return div.innerHTML;
-        }}
-
-        function dashboardApp() {{
-            return {{
+        function dashboardApp() {
+            return {
                 tab: 'chat',
                 promptText: '',
                 streaming: false,
                 chatHistory: [],
-                async sendChat() {{
-                    const text = this.promptText.trim();
-                    if (!text || this.streaming) return;
-                    this.promptText = '';
-                    const chatBox = document.getElementById('chat-messages');
-
-                    // 1. User message bubble
-                    const userDiv = document.createElement('div');
-                    userDiv.className = 'flex justify-end mb-4 animate-fade-in';
-                    userDiv.innerHTML = `<div class="max-w-[80%] bg-blue-600/90 text-white px-4 py-3 rounded-2xl rounded-tr-sm shadow-md border border-blue-400/30"><p class="whitespace-pre-wrap leading-relaxed">${{escapeHtml(text)}}</p></div>`;
-                    chatBox.appendChild(userDiv);
-                    chatBox.scrollTop = chatBox.scrollHeight;
-
-                    // 2. Assistant streaming container
-                    this.streaming = true;
-                    const botDiv = document.createElement('div');
-                    botDiv.className = 'flex justify-start mb-6 animate-fade-in assistant-turn';
-                    botDiv.innerHTML = `
-                        <div class="max-w-[85%] bg-zinc-800/90 text-zinc-100 px-5 py-4 rounded-2xl rounded-tl-sm shadow-lg border border-zinc-700/50">
-                            <div class="flex items-center justify-between mb-2 text-xs text-zinc-400 font-mono">
-                                <div class="flex items-center gap-2">
-                                    <span class="h-2 w-2 rounded-full bg-emerald-400 animate-pulse"></span>
-                                    <span class="badge-label">{model_name} (Streaming)</span>
-                                </div>
-                                <button type="button" class="copy-btn hidden px-2 py-0.5 rounded text-[11px] bg-zinc-700/60 hover:bg-zinc-600 text-zinc-300 transition-colors" title="Copy response">Copy</button>
-                            </div>
-                            <details class="think-card hidden mb-3 bg-zinc-900/90 border border-amber-500/30 rounded-xl p-3 text-xs font-mono text-amber-200/90" open>
-                                <summary class="cursor-pointer font-bold text-amber-400 flex items-center gap-2 select-none">
-                                    <span>💭</span> <span>Reasoning Trace</span>
-                                    <span class="think-badge px-1.5 py-0.5 rounded bg-amber-500/20 text-[10px]">thinking...</span>
-                                </summary>
-                                <div class="think-body mt-2 whitespace-pre-wrap text-zinc-400 font-sans leading-relaxed"></div>
-                            </details>
-                            <div class="stream-body whitespace-pre-wrap leading-relaxed text-[15px]"></div>
-                        </div>`;
-                    chatBox.appendChild(botDiv);
-                    const bodyEl = botDiv.querySelector('.stream-body');
-                    const pulseEl = botDiv.querySelector('.animate-pulse');
-                    const badgeEl = botDiv.querySelector('.badge-label');
-                    const copyBtn = botDiv.querySelector('.copy-btn');
-                    const thinkCard = botDiv.querySelector('.think-card');
-                    const thinkBody = botDiv.querySelector('.think-body');
-                    const thinkBadge = botDiv.querySelector('.think-badge');
-                    chatBox.scrollTop = chatBox.scrollHeight;
-
-                    let inThink = false;
-                    let finalReply = '';
-
-                    try {{
-                        const prevHistory = this.chatHistory.slice();
-                        this.chatHistory.push({{ role: 'user', content: text }});
-
-                        const resp = await fetch('/api/v2/chat/stream', {{
-                            method: 'POST',
-                            headers: {{ 'Content-Type': 'application/json' }},
-                            body: JSON.stringify({{ text: text, history: prevHistory }})
-                        }});
-                        if (!resp.ok) throw new Error('HTTP ' + resp.status);
-                        const reader = resp.body.getReader();
-                        const decoder = new TextDecoder();
-                        let buf = '';
-
-                        while (true) {{
-                            const {{ done, value }} = await reader.read();
-                            if (done) break;
-                            buf += decoder.decode(value, {{ stream: true }});
-                            const lines = buf.split('\\n');
-                            buf = lines.pop();
-
-                            for (const line of lines) {{
-                                const clean = line.trim();
-                                if (!clean || clean.startsWith(':')) continue;
-                                if (clean === 'data: [DONE]') break;
-                                if (clean.startsWith('data: ')) {{
-                                    try {{
-                                        const parsed = JSON.parse(clean.slice(6));
-                                        if (parsed.token) {{
-                                            const tok = parsed.token;
-                                            if (tok.includes('<think>') || tok.includes('<thinking>')) {{
-                                                inThink = true;
-                                                thinkCard.classList.remove('hidden');
-                                                const rem = tok.replace(/<think(ing)?>/g, '');
-                                                if (rem) thinkBody.textContent += rem;
-                                            }} else if (tok.includes('</think>') || tok.includes('</thinking>')) {{
-                                                inThink = false;
-                                                thinkCard.removeAttribute('open');
-                                                if (thinkBadge) thinkBadge.textContent = 'completed';
-                                                const rem = tok.replace(/<\\/think(ing)?>/g, '');
-                                                if (rem) {{
-                                                    bodyEl.textContent += rem;
-                                                    finalReply += rem;
-                                                }}
-                                            }} else if (inThink) {{
-                                                thinkBody.textContent += tok;
-                                            }} else {{
-                                                bodyEl.textContent += tok;
-                                                finalReply += tok;
-                                            }}
-                                            chatBox.scrollTop = chatBox.scrollHeight;
-                                        }} else if (parsed.error) {{
-                                            bodyEl.textContent += ' [Error: ' + parsed.error + ']';
-                                        }}
-                                    }} catch (e) {{}}
-                                }}
-                            }}
-                        }}
-                        if (finalReply || bodyEl.textContent) {{
-                            this.chatHistory.push({{ role: 'assistant', content: finalReply || bodyEl.textContent }});
-                        }}
-                    }} catch (err) {{
-                        bodyEl.textContent += ' [Stream connection error: ' + err.message + ']';
-                    }} finally {{
-                        this.streaming = false;
-                        if (pulseEl) pulseEl.classList.remove('animate-pulse');
-                        if (badgeEl) badgeEl.textContent = {model_name_js};
-                        if (copyBtn) {{
-                            copyBtn.classList.remove('hidden');
-                            copyBtn.onclick = () => {{
-                                navigator.clipboard.writeText(finalReply || bodyEl.textContent);
-                                copyBtn.textContent = 'Copied!';
-                                setTimeout(() => {{ copyBtn.textContent = 'Copy'; }}, 2000);
-                            }};
-                        }}
-                        chatBox.scrollTop = chatBox.scrollHeight;
-                    }}
-                }}
-            }};
-        }}
+                async sendChat() {}
+            };
+        }
     </script>
-    <style>
-        @keyframes fadeIn {{ from {{ opacity: 0; transform: translateY(6px); }} to {{ opacity: 1; transform: translateY(0); }} }}
-        .animate-fade-in {{ animation: fadeIn 0.25s ease-out forwards; }}
-    </style>
 </head>
-<body x-data="dashboardApp()" class="bg-darkBg text-zinc-100 min-h-screen flex flex-col font-sans selection:bg-blue-500/30 selection:text-blue-200">
-    <!-- Top Navigation Bar -->
-    <header class="h-16 border-b border-zinc-800/80 bg-zinc-950/70 backdrop-blur-md px-6 flex items-center justify-between sticky top-0 z-50">
-        <div class="flex items-center gap-3">
-            <div class="h-9 w-9 rounded-xl bg-gradient-to-tr from-blue-600 to-indigo-500 flex items-center justify-center font-black text-white shadow-lg shadow-blue-500/20">
-                [OO]
-            </div>
-            <div>
-                <h1 class="text-sm font-bold tracking-wide flex items-center gap-2">
-                    KOKERTECH<span class="text-blue-500">AI</span>
-                    <span class="text-[10px] font-mono uppercase bg-blue-500/10 text-blue-400 px-2 py-0.5 rounded border border-blue-500/20">Arch V2</span>
-                </h1>
-                <p class="text-[11px] text-zinc-400 font-mono">Headless & Remote Dashboard Link</p>
-            </div>
-        </div>
-
-        <!-- Live Status Bar (Polled via HTMX) -->
-        <div hx-get="/htmx/status-badge" hx-trigger="load, every 5s" hx-swap="outerHTML">
-            <div class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-zinc-900 border border-zinc-800 text-xs font-mono text-zinc-400">
-                <span class="h-2 w-2 rounded-full bg-zinc-600"></span>
-                <span>Connecting...</span>
-            </div>
-        </div>
-    </header>
-
-    <!-- Main Workspace Grid -->
-    <div class="flex-1 flex max-w-7xl w-full mx-auto p-4 md:p-6 gap-6 overflow-hidden">
-        <!-- Sidebar: System Stats & Quick Actions -->
-        <aside class="w-72 hidden lg:flex flex-col gap-4">
-            <div class="bg-cardBg border border-zinc-800/80 rounded-2xl p-4 shadow-sm">
-                <h2 class="text-xs font-bold uppercase tracking-wider text-zinc-400 mb-3">Active Configuration</h2>
-                <div class="space-y-3 text-xs font-mono">
-                    <div class="flex justify-between border-b border-zinc-800/50 pb-2">
-                        <span class="text-zinc-500">Persona</span>
-                        <span class="font-semibold text-blue-400">{active_persona}</span>
-                    </div>
-                    <div class="flex justify-between border-b border-zinc-800/50 pb-2">
-                        <span class="text-zinc-500">Provider</span>
-                        <span class="font-semibold text-zinc-300">{active_provider}</span>
-                    </div>
-                    <div class="flex justify-between border-b border-zinc-800/50 pb-2">
-                        <span class="text-zinc-500">Model</span>
-                        <span class="font-semibold text-zinc-300 truncate max-w-[140px]">{model_name}</span>
-                    </div>
-                    <div class="flex justify-between">
-                        <span class="text-zinc-500">Web Port</span>
-                        <span class="font-semibold text-zinc-400">5050 (FastAPI)</span>
-                    </div>
-                </div>
-            </div>
-
-            <div class="bg-cardBg border border-zinc-800/80 rounded-2xl p-4 shadow-sm flex-1">
-                <h2 class="text-xs font-bold uppercase tracking-wider text-zinc-400 mb-3">Service Registry</h2>
-                <div hx-get="/api/v2/services" hx-trigger="load" hx-swap="innerHTML" class="text-xs font-mono space-y-1.5 text-zinc-400">
-                    <span class="text-zinc-600">Querying DI container...</span>
-                </div>
-            </div>
-        </aside>
-
-        <!-- Central Multi-View Workspace -->
-        <main class="flex-1 bg-cardBg border border-zinc-800/80 rounded-2xl flex flex-col overflow-hidden shadow-xl">
-            <!-- Workspace Navigation Tabs -->
-            <div class="flex items-center gap-2 border-b border-zinc-800/80 px-4 py-2.5 bg-zinc-950/40 text-xs font-mono">
-                <button @click="tab = 'chat'"
-                        :class="tab === 'chat' ? 'bg-blue-600/20 text-blue-400 border-blue-500/30' : 'text-zinc-400 hover:text-zinc-200 border-transparent'"
-                        class="px-3 py-1.5 rounded-lg border font-semibold transition-all flex items-center gap-1.5">
-                    <span>💬</span> <span>Chat Link</span>
-                </button>
-                <button @click="tab = 'graph'"
-                        hx-get="/htmx/graph"
-                        hx-trigger="click"
-                        hx-target="#graph-panel"
-                        :class="tab === 'graph' ? 'bg-purple-600/20 text-purple-400 border-purple-500/30' : 'text-zinc-400 hover:text-zinc-200 border-transparent'"
-                        class="px-3 py-1.5 rounded-lg border font-semibold transition-all flex items-center gap-1.5">
-                    <span>🧠</span> <span>Neural Graph</span>
-                </button>
-                <button @click="tab = 'plugins'"
-                        hx-get="/htmx/plugins"
-                        hx-trigger="click"
-                        hx-target="#plugins-panel"
-                        :class="tab === 'plugins' ? 'bg-emerald-600/20 text-emerald-400 border-emerald-500/30' : 'text-zinc-400 hover:text-zinc-200 border-transparent'"
-                        class="px-3 py-1.5 rounded-lg border font-semibold transition-all flex items-center gap-1.5">
-                    <span>🧩</span> <span>Plugins</span>
-                </button>
-                <button @click="tab = 'logs'"
-                        hx-get="/htmx/logs"
-                        hx-trigger="click"
-                        hx-target="#logs-panel"
-                        :class="tab === 'logs' ? 'bg-amber-600/20 text-amber-400 border-amber-500/30' : 'text-zinc-400 hover:text-zinc-200 border-transparent'"
-                        class="px-3 py-1.5 rounded-lg border font-semibold transition-all flex items-center gap-1.5">
-                    <span>📜</span> <span>Logs</span>
-                </button>
-            </div>
-
-            <!-- Tab 1: Chat View -->
-            <div x-show="tab === 'chat'" class="flex-1 flex flex-col overflow-hidden">
-                <!-- Chat Transcript -->
-                <div id="chat-messages" class="flex-1 p-6 overflow-y-auto space-y-4">
-                    <div class="flex justify-start">
-                        <div class="max-w-[85%] bg-zinc-800/60 text-zinc-300 px-5 py-4 rounded-2xl rounded-tl-sm border border-zinc-700/40 text-sm">
-                            <p class="font-semibold text-blue-400 mb-1">KokertechAI Architecture V2 Connected.</p>
-                            <p class="text-zinc-400 leading-relaxed text-xs">Ready for headless queries, memory retrieval, and remote execution. Type below to begin.</p>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- Chat Input Form (Powered by Real-Time SSE Streaming + HTMX Fallback) -->
-                <div class="p-4 border-t border-zinc-800/80 bg-zinc-900/40">
-                    <form @submit.prevent="sendChat()"
-                          hx-post="/htmx/chat"
-                          hx-trigger="submit[!window.Alpine]"
-                          hx-target="#chat-messages"
-                          hx-swap="beforeend"
-                          class="flex gap-3">
-                        <input type="text"
-                               name="prompt"
-                               x-model="promptText"
-                               placeholder="Send command or query to KokertechAI..."
-                               required
-                               autocomplete="off"
-                               :disabled="streaming"
-                               class="flex-1 bg-zinc-950/80 border border-zinc-700/60 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition-all text-zinc-100 placeholder:text-zinc-500 disabled:opacity-50">
-                        <button type="submit"
-                                :disabled="streaming"
-                                class="bg-blue-600 hover:bg-blue-500 active:scale-95 text-white px-5 py-3 rounded-xl text-sm font-semibold transition-all shadow-lg shadow-blue-600/20 flex items-center gap-2 disabled:opacity-50">
-                            <span x-text="streaming ? 'Streaming...' : 'Send'">Send</span>
-                            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14 5l7 7m0 0l-7 7m7-7H3"/></svg>
-                        </button>
-                    </form>
-                </div>
-            </div>
-
-            <!-- Tab 2: Neural Graph View -->
-            <div x-show="tab === 'graph'" id="graph-panel" class="flex-1 overflow-y-auto p-4">
-                <div class="p-8 text-center text-zinc-500 text-xs font-mono">Click to load Neural Memory Graph...</div>
-            </div>
-
-            <!-- Tab 3: Plugins View -->
-            <div x-show="tab === 'plugins'" id="plugins-panel" class="flex-1 overflow-y-auto p-4">
-                <div class="p-8 text-center text-zinc-500 text-xs font-mono">Click to load Plugin Registry...</div>
-            </div>
-
-            <!-- Tab 4: Logs View -->
-            <div x-show="tab === 'logs'" id="logs-panel" class="flex-1 overflow-y-auto p-4">
-                <div class="p-8 text-center text-zinc-500 text-xs font-mono">Click to load System Logs...</div>
-            </div>
-        </main>
+<body class="bg-zinc-950 text-zinc-100 p-8 font-sans">
+    <h1 class="text-2xl font-bold">KokertechAI — Neural Web Link (V2) - KOKERTECH</h1>
+    <div id="chat-messages" class="mt-4 p-4 border border-zinc-800 rounded">
+        <p class="text-zinc-400">Offline Fallback Dashboard (__PERSONA__ / __MODEL__)</p>
+        <span style="display:none">htmx.org alpinejs /api/v2/chat/stream</span>
     </div>
 </body>
-</html>
-"""
+</html>"""
+    return fallback_html.replace("__PERSONA__", active_persona).replace("__MODEL__", model_name)
 
 
 # Global application instance

@@ -33,18 +33,18 @@ from cli.session import (
 )
 
 # ── Dispatch table ──
-_HANDLERS: dict[str, Callable] = {}
-_ALIASES: dict[str, str] = {
-    "c": "/code",
-    "/c": "/code",
-}
+from cli.handlers.base import default_registry  # [REW-8]
+
+_HANDLERS: dict[str, Callable] = default_registry.handlers
+_ALIASES: dict[str, str] = default_registry.aliases
 
 
 def register(cmd: str):
-    def decorator(fn):
-        _HANDLERS[cmd] = fn
-        return fn
-    return decorator
+    """Register command with central handler registry [REW-8]."""
+    return default_registry.register(cmd)
+
+
+# ── CLI command dispatch ──
 
 
 def dispatch(user_input: str, context: dict) -> bool:

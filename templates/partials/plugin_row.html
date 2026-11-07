@@ -1,0 +1,14 @@
+<tr class="border-b border-zinc-800/50 hover:bg-zinc-900/40 text-xs font-mono animate-fade-in">
+    <td class="p-3 font-semibold text-zinc-200">{{ name }} <span class="text-zinc-500 font-normal">({{ command }})</span></td>
+    <td class="p-3 text-zinc-400 max-w-xs truncate">{{ description }}</td>
+    <td class="p-3"><span class="px-2 py-0.5 rounded border text-[11px] {{ status_cls }}">{{ 'Active' if enabled else 'Disabled' }}</span></td>
+    <td class="p-3 text-zinc-400">{{ exec_stats }}</td>
+    <td class="p-3">
+        <button hx-post="/htmx/plugins/{{ command }}/toggle"
+                hx-target="closest tr"
+                hx-swap="outerHTML"
+                class="px-2.5 py-1 rounded text-[11px] font-sans font-semibold transition-all {{ btn_cls }}">
+            {{ btn_txt }}
+        </button>
+    </td>
+</tr>

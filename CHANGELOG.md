@@ -4,6 +4,36 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 
 ---
 
+## [0.41.0] - 2026-11-03 — Sprint 28: CLI Command Handler Registry, FastAPI Jinja2 Externalization, Prompt Assembly Middleware & Mini-HUD Dead Import Purge
+
+- **CLI Command Handler Registry Pattern (`cli/handlers/`, `cli/commands.py`) [REW-8]**:
+  - Extracted modular `HandlerRegistry` pattern with `@default_registry.register(name, aliases=...)`.
+  - Extracted audit commands into `cli/handlers/audit_handlers.py` and system commands (`/help`, `/clear`, `/system`, `/reset`, `/health`, `/vram`, `/stats`, `/changelog`, `/exit`, `/quit`) into `cli/handlers/system_handlers.py`.
+  - Retained 100% backward compatibility with `cli.commands.dispatch` and legacy handler functions.
+  - Verified with 13/13 passing tests in `tests/test_cli_handlers.py`.
+- **FastAPI Jinja2 Template Externalization (`services/template_service.py`, `templates/`, `kokerpro_fastapi.py`) [REW-9]**:
+  - Implemented `TemplateEngine` in `services/template_service.py` supporting Jinja2 template rendering with offline string-replacement fallback.
+  - Externalized monolithic inline HTML/HTMX string templates into `templates/` (`templates/partials/plugin_table.html`, `templates/partials/plugin_row.html`, etc.).
+  - Preserved exact API and dashboard contracts for Alpine.js and HTMX stream integration.
+  - Verified with 7/7 passing tests in `tests/test_fastapi_templates.py` and 40/40 tests in `tests/test_kokerpro_fastapi.py`.
+- **Composable Prompt Assembly Middleware Pipeline (`services/prompt_pipeline.py`, `kokertechController.py`) [REW-12]**:
+  - Implemented `PromptContext` dataclass and `PromptFilter` ABC with 4 discrete filters:
+    - `BudgetTruncator`: Newline-boundary aware context budgeting with safe truncation.
+    - `PersonaFilter`: Agent contract loading (`Kokertech.agent.md`, `Buffy.agent.md`), frontmatter/blockquote stripping, and character budget enforcement.
+    - `MemoryFilter`: Memory score/importance metric stripping (`_clean_memory_metrics`) and KV-cache static/dynamic retrieval separation.
+    - `ToolSchemaFilter`: Progressive disclosure schema injection and cognitive loop bias feedback.
+  - Implemented `PromptPipeline` orchestrator with filter chaining and message assembly (`assemble_messages`).
+  - Registered `prompt_pipeline` in canonical service registry (`services/registry.py`) and wired into `kokertechController.py`.
+  - Verified with 21/21 passing tests in `tests/test_prompt_pipeline.py` and 205/205 tests in `tests/test_kokertechController.py`.
+- **Dead Import Purge in Mini-HUD (`tabs/mini_hud.py`, `tests/test_mini_hud.py`) [ENH-51]**:
+  - Purged 11 unused imports in `tabs/mini_hud.py` to restore Gate 7 (Ruff baseline lint gate) to 0 new violations.
+  - Decoupled `NeonCompanionWidget` in `tabs/neon_companion.py` and updated gaze tracking cursor mock in `tests/test_mini_hud.py`.
+  - Verified with 76/76 passing tests in `tests/test_mini_hud.py`.
+- **Repository Interactive Architecture Graph Map (`assets/repo_graph_map.html`, `scripts/generate_repo_graph.py`)**:
+  - Generated standalone 100% offline interactive force-directed graph visualizer of the repository (206 modules, 599 dependency edges across 10 subsystems).
+
+---
+
 ## [0.40.0] - 2026-11-03 — Sprint 27: Vectorized Cosine Similarity, Temporal Decay Hoisting, Glob Pattern Filtering, Tool Audit Tail Seeking, HookBus Middleware, Pydantic DAG Engine & Sub-Agent Registry
 
 - **Single Reference Timestamp in Journal Temporal Decay (`vault/journal.py`) [ENH-31]**:

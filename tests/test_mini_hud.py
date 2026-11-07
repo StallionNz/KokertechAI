@@ -477,19 +477,19 @@ class TestCompanionArtworkAndStates(unittest.TestCase):
         self.companion.show()
         with patch.object(self.companion, "mapToGlobal", return_value=QPoint(500, 500)):
             # Cursor to the right and below: (850, 750)
-            with patch("tabs.mini_hud.QCursor.pos", return_value=QPoint(850, 750)):
+            with patch("tabs.neon_companion.QCursor.pos", return_value=QPoint(850, 750)):
                 self.companion._update_cursor_gaze()
                 assert self.companion._target_look.x() > 0.5
                 assert self.companion._target_look.y() > 0.5
 
             # Cursor to the left and above: (150, 250)
-            with patch("tabs.mini_hud.QCursor.pos", return_value=QPoint(150, 250)):
+            with patch("tabs.neon_companion.QCursor.pos", return_value=QPoint(150, 250)):
                 self.companion._update_cursor_gaze()
                 assert self.companion._target_look.x() < -0.5
                 assert self.companion._target_look.y() < -0.5
 
             # Inactivity timeout (>4s idle): resets target look to neutral (0, 0)
-            with patch("tabs.mini_hud.QCursor.pos", return_value=QPoint(150, 250)):
+            with patch("tabs.neon_companion.QCursor.pos", return_value=QPoint(150, 250)):
                 self.companion._last_cursor_move_time = time.time() - 5.0
                 self.companion._update_cursor_gaze()
                 assert self.companion._target_look == QPointF(0.0, 0.0)
