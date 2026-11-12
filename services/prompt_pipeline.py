@@ -24,6 +24,16 @@ from logging_config import get_logger
 
 logger = get_logger("PromptPipeline")
 
+_METRIC_RE = re.compile(
+    r'\s*\((?:importance=\d+(?:\.\d+)?(?:,\s*score=[\d\.]+)?|score=[\d\.]+(?:,\s*importance=\d+(?:\.\d+)?)?)\)',
+    flags=re.IGNORECASE,
+)
+_BRACKET_METRIC_RE = re.compile(
+    r'\s*\[(?:METRIC:[^\]\r\n]*|importance=\d+(?:\.\d+)?|score=[\d\.]+)(?:\]|(?=\r?\n)|$)',
+    flags=re.IGNORECASE,
+)
+_THINK_RE = re.compile(r'<think>.*?</think>', flags=re.DOTALL)
+
 
 @dataclass
 class PromptContext:
@@ -157,12 +167,16 @@ class PersonaFilter(PromptFilter):
                 return ctx
 
             # Compute remaining contract budget
-            avail_contract = ctx.budget_chars - len(ctx.system_prompt) - 1500
+            safety_buf = int(CONFIG.get("contract_safety_buffer", 1500))
+            avail_contract = ctx.budget_chars - len(ctx.system_prompt) - safety_buf
             cap = self.contract_cap if self.contract_cap is not None else ctx.contract_cap
-            if avail_contract > 0:
-                max_chars = min(cap, avail_contract)
-                if len(body) > max_chars:
-                    body = BudgetTruncator.truncate_text(body, max_chars)
+            if avail_contract <= 0:
+                logger.debug("PersonaFilter: Contract budget exhausted (avail=%d); skipping injection", avail_contract)
+                return ctx
+
+            max_chars = min(cap, avail_contract)
+            if len(body) > max_chars:
+                body = BudgetTruncator.truncate_text(body, max_chars)
 
             contract_block = f"\n\n[AGENT CONTRACT: {agent_name}]\n{body}\n[END AGENT CONTRACT]"
             ctx.system_prompt += contract_block
@@ -193,19 +207,15 @@ class MemoryFilter(PromptFilter):
         """Strip raw database importance/score metrics from memory context before LLM injection."""
         if not text:
             return ""
-        return re.sub(
-            r'\s*\((?:importance=\d+(?:\.\d+)?(?:,\s*score=[\d\.]+)?|score=[\d\.]+(?:,\s*importance=\d+(?:\.\d+)?)?)\)',
-            '',
-            text,
-            flags=re.IGNORECASE,
-        ).strip()
+        cleaned = _METRIC_RE.sub('', text)
+        return _BRACKET_METRIC_RE.sub('', cleaned).strip()
 
     @staticmethod
     def strip_thinking_blocks(text: str) -> str:
         """Strip <think>...</think> chain-of-thought blocks from summaries."""
         if not text:
             return ""
-        return re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL).strip()
+        return _THINK_RE.sub('', text).strip()
 
     def build_dynamic_context_text(
         self,

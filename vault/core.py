@@ -113,17 +113,18 @@ def _get_embedding(text: str) -> Optional[list]:
                 cache.move_to_end(cache_key)
             return cache[cache_key]
 
-        model = get_model_fn()
-        if model is None:
-            return None
-        try:
-            emb = model.encode(text[:2000])
-            if isinstance(emb, np.ndarray):
-                emb_list = emb.tolist()
-            else:
-                emb_list = list(emb)
+    model = get_model_fn()
+    if model is None:
+        return None
+    try:
+        emb = model.encode(text[:2000])
+        if isinstance(emb, np.ndarray):
+            emb_list = emb.tolist()
+        else:
+            emb_list = list(emb)
+        with lock:
             max_cache = CONFIG.get("embedding_cache_max", _EMBEDDING_CACHE_MAX)
-            if len(cache) >= max_cache:
+            if cache_key not in cache and len(cache) >= max_cache:
                 if hasattr(cache, "popitem"):
                     cache.popitem(last=False)
                 else:
@@ -131,10 +132,10 @@ def _get_embedding(text: str) -> Optional[list]:
             cache[cache_key] = emb_list
             if hasattr(cache, "move_to_end"):
                 cache.move_to_end(cache_key)
-            return emb_list
-        except (OSError, ValueError, RuntimeError, TypeError, KeyError) as e:
-            logger.warning(f"Embedding failed: {e}")
-            return None
+        return emb_list
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError) as e:
+        logger.warning(f"Embedding failed: {e}")
+        return None
 
 
 # Public alias for external and test access
@@ -278,6 +279,36 @@ def _invalidate_vector_cache() -> None:
         _vector_matrix_cache.valid = False
 
 
+def _append_to_vector_cache(mem_id: int, embedding_blob: Optional[bytes]) -> bool:
+    """Incrementally append a single embedded memory to the cached matrix if valid."""
+    if np is None or embedding_blob is None:
+        _invalidate_vector_cache()
+        return False
+    emb = _decode_embedding(embedding_blob)
+    if emb is None or emb.ndim != 1 or emb.shape[0] != _EMBEDDING_DIM:
+        _invalidate_vector_cache()
+        return False
+    norm = float(np.linalg.norm(emb))
+    vec = (emb / max(norm, 1e-12)).astype(np.float32, copy=False).reshape(1, -1)
+    with _vector_cache_lock:
+        if (
+            not _vector_matrix_cache.valid
+            or not isinstance(_vector_matrix_cache.ids, np.ndarray)
+            or not isinstance(_vector_matrix_cache.matrix, np.ndarray)
+            or not isinstance(_vector_matrix_cache.dims, np.ndarray)
+            or _vector_matrix_cache.matrix.ndim != 2
+            or _vector_matrix_cache.matrix.shape[1] != _EMBEDDING_DIM
+        ):
+            _vector_matrix_cache.valid = False
+            return False
+        _vector_matrix_cache.ids = np.append(_vector_matrix_cache.ids, np.int64(mem_id))
+        _vector_matrix_cache.matrix = np.vstack((_vector_matrix_cache.matrix, vec))
+        _vector_matrix_cache.dims = np.append(
+            _vector_matrix_cache.dims, np.int64(_EMBEDDING_DIM)
+        )
+        return True
+
+
 def check_vector_cache_health() -> dict:
     """Check integrity of the cached embedding matrix against stored core memories."""
     ensure_tables_exist()
@@ -419,6 +450,7 @@ def store_memory(
     triples: list = None,
     extract_triples: bool = False,
     embedding: list = None,
+    defer_invalidation: bool = False,
 ) -> int:
     """Store a new memory in core_memories.
 
@@ -446,10 +478,17 @@ def store_memory(
         mv = _get_mv()
         if mv and hasattr(mv, "_fts_sync_core_insert"):
             mv._fts_sync_core_insert(conn, mem_id, content)
+        else:
+            from vault.search import _fts_sync_core_insert
+            _fts_sync_core_insert(conn, mem_id, content)
     finally:
         _return_conn(conn)
-    _invalidate_vector_cache()
-    auto_checkpoint_wal()
+    if not defer_invalidation:
+        if embedding_blob is not None:
+            _append_to_vector_cache(mem_id, embedding_blob)
+        else:
+            _invalidate_vector_cache()
+        auto_checkpoint_wal()
 
     mv = _get_mv()
 
@@ -703,9 +742,15 @@ def delete_entry(entry_id: int, source: str = "core") -> bool:
         if source == "core":
             if mv and hasattr(mv, "_fts_sync_core_delete"):
                 mv._fts_sync_core_delete(conn, entry_id)
+            else:
+                from vault.search import _fts_sync_core_delete
+                _fts_sync_core_delete(conn, entry_id)
         else:
             if mv and hasattr(mv, "_fts_sync_episodic_delete"):
                 mv._fts_sync_episodic_delete(conn, entry_id)
+            else:
+                from vault.search import _fts_sync_episodic_delete
+                _fts_sync_episodic_delete(conn, entry_id)
     if source == "core":
         _invalidate_vector_cache()
     auto_checkpoint_wal()
@@ -738,6 +783,9 @@ def delete_memory_node(node_id: int) -> bool:
         mv = _get_mv()
         if mv and hasattr(mv, "_fts_sync_core_delete"):
             mv._fts_sync_core_delete(conn, node_id)
+        else:
+            from vault.search import _fts_sync_core_delete
+            _fts_sync_core_delete(conn, node_id)
         auto_checkpoint_wal(conn)
 
     _invalidate_vector_cache()

@@ -74,7 +74,7 @@ def _rag_inrun_cache_enabled():
     """Feature toggle for the in-run retrieval cache (default: enabled)."""
     try:
         return CONFIG.get("rag_inrun_cache_enabled", True)
-    except Exception:
+    except (KeyError, TypeError, AttributeError):
         return True
 
 
@@ -123,22 +123,26 @@ def _compute_gap_eval_key(query, contexts):
 
 def _get_cached_decompose(cache_key):
     """Return cached decomposition or None on MISS / TTL expiry."""
-    return _RAG_DECOMPOSE_CACHE.get(cache_key)
+    with _RAG_RETRIEVE_CACHE_LOCK: return _RAG_DECOMPOSE_CACHE.get(cache_key)
 
 
 def _set_cached_decompose(cache_key, sub_questions):
     """Store decomposition result in the module-level cache."""
-    _RAG_DECOMPOSE_CACHE[cache_key] = sub_questions
+    with _RAG_RETRIEVE_CACHE_LOCK:
+        if len(_RAG_DECOMPOSE_CACHE) >= _RAG_RETRIEVE_CACHE_MAX: _RAG_DECOMPOSE_CACHE.pop(next(iter(_RAG_DECOMPOSE_CACHE)), None)
+        _RAG_DECOMPOSE_CACHE[cache_key] = sub_questions
 
 
 def _get_cached_gap_eval(cache_key):
     """Return cached gap evaluation or None on MISS / TTL expiry."""
-    return _RAG_GAP_EVAL_CACHE.get(cache_key)
+    with _RAG_RETRIEVE_CACHE_LOCK: return _RAG_GAP_EVAL_CACHE.get(cache_key)
 
 
 def _set_cached_gap_eval(cache_key, result):
     """Store gap evaluation result in the module-level cache."""
-    _RAG_GAP_EVAL_CACHE[cache_key] = result
+    with _RAG_RETRIEVE_CACHE_LOCK:
+        if len(_RAG_GAP_EVAL_CACHE) >= _RAG_RETRIEVE_CACHE_MAX: _RAG_GAP_EVAL_CACHE.pop(next(iter(_RAG_GAP_EVAL_CACHE)), None)
+        _RAG_GAP_EVAL_CACHE[cache_key] = result
 
 
 def _clear_rag_inrun_cache():
@@ -385,7 +389,7 @@ class AgenticRAGEngine:
                 seen_ids.add(c[0])
                 seen_keys.add(str(c[2])[:100])
 
-        expanded = []
+        expanded, traversed_cids = [], set()
         for c in contexts:
             cid = None
             base_score = 0.8
@@ -400,8 +404,9 @@ class AgenticRAGEngine:
                     cid = c[0]
                     base_score = float(c[3] or 0.8)
 
-            if cid is None or not isinstance(cid, int):
+            if cid is None or not isinstance(cid, int) or cid in traversed_cids:
                 continue
+            traversed_cids.add(cid)
 
             try:
                 subgraph = memory_vault.traverse_subgraph(
@@ -487,7 +492,7 @@ class AgenticRAGEngine:
                 sid = "default"
         else:
             sid = session_id
-        log_callback = kwargs.get("log_callback", None)
+        log_callback = kwargs.get("log_callback") or kwargs.get("progress_callback")
         try:
             sub_questions = self._decompose_query(query)
             all_contexts = []
@@ -496,9 +501,9 @@ class AgenticRAGEngine:
                 hop_contexts = self._retrieve_for(sq, existing_contexts=all_contexts)
                 all_contexts.extend(hop_contexts)
                 total_hops += 1
-                # ── Short-circuit: no contexts → stop ──────
+                # ── Short-circuit: continue if this hop returned no contexts ──
                 if not hop_contexts:
-                    break
+                    continue
                 gap_result = self._evaluate_gaps(sq, hop_contexts)
                 if not gap_result.get("sufficient", True):
                     gaps = gap_result.get("gaps", [])

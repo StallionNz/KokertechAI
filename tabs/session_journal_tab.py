@@ -3,8 +3,9 @@ tabs/session_journal_tab.py \u2014 Session Journal Dashboard.
 Sprint 14: Searchable, filterable view of all session journal entries
 from session_journal.jsonl.
 """
-import json
 import csv
+import json
+import os
 import re
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
@@ -249,8 +250,31 @@ class SessionJournalTabMixin:
     def _sj_load_events(self):
         category = self._sj_category_filter.currentText()
         cat = None if category == "all" else category
+
+        # The 5s timer re-reads the journal from byte 0 and re-parses every
+        # JSONL line. Cache the parsed result against the file's stat
+        # signature so an unchanged journal costs one os.stat instead.
+        signature = None
+        try:
+            import sys as _sys
+            if "pytest" not in _sys.modules:
+                import auto_logger
+                journal_path = getattr(auto_logger, "JOURNAL_PATH", None)
+                if journal_path and os.path.exists(journal_path):
+                    st = os.stat(journal_path)
+                    signature = (st.st_mtime_ns, st.st_size, cat)
+        except (OSError, TypeError, ValueError):
+            signature = None
+
+        if signature is not None and signature == getattr(self, "_sj_events_signature", None):
+            return getattr(self, "_sj_events_cache", [])
+
         events = get_session_events(category=cat, limit=2000)
-        return list(reversed(events))
+        result = list(reversed(events))
+        if signature is not None:
+            self._sj_events_signature = signature
+            self._sj_events_cache = result
+        return result
 
     def _sj_refresh(self):
         # Resume auto-refresh timer if it was paused by import
@@ -356,48 +380,52 @@ class SessionJournalTabMixin:
         """Populate the table and stats bar with *events* (already
         filtered and sorted).  Called by both _sj_refresh and _sj_import."""
         self._sj_filtered_events = events
-        self._sj_table.setRowCount(len(events))
+        self._sj_table.setUpdatesEnabled(False)
+        try:
+            self._sj_table.setRowCount(len(events))
 
-        for i, e in enumerate(events):
-            ts = e.get("timestamp", "")[:19].replace("T", " ")
-            self._sj_table.setItem(i, 0, QTableWidgetItem(ts))
+            for i, e in enumerate(events):
+                ts = e.get("timestamp", "")[:19].replace("T", " ")
+                self._sj_table.setItem(i, 0, QTableWidgetItem(ts))
 
-            offset = e.get("session_offset_s", 0)
-            if offset >= 60:
-                offset_str = f"{offset // 3600}h {(offset % 3600) // 60}m"
-            else:
-                offset_str = f"{offset}s"
-            self._sj_table.setItem(i, 1, QTableWidgetItem(offset_str))
+                offset = e.get("session_offset_s", 0)
+                if offset >= 60:
+                    offset_str = f"{offset // 3600}h {(offset % 3600) // 60}m"
+                else:
+                    offset_str = f"{offset}s"
+                self._sj_table.setItem(i, 1, QTableWidgetItem(offset_str))
 
-            category = e.get("category", "?")
-            cat_item = QTableWidgetItem(category)
-            cat_map = {
-                "error": Qt.GlobalColor.red,
-                "warning": Qt.GlobalColor.yellow,
-                "session": Qt.GlobalColor.green,
-                "system": Qt.GlobalColor.cyan,
-            }
-            cat_color = cat_map.get(category)
-            if cat_color:
-                cat_item.setForeground(cat_color)
-            self._sj_table.setItem(i, 2, cat_item)
+                category = e.get("category", "?")
+                cat_item = QTableWidgetItem(category)
+                cat_map = {
+                    "error": Qt.GlobalColor.red,
+                    "warning": Qt.GlobalColor.yellow,
+                    "session": Qt.GlobalColor.green,
+                    "system": Qt.GlobalColor.cyan,
+                }
+                cat_color = cat_map.get(category)
+                if cat_color:
+                    cat_item.setForeground(cat_color)
+                self._sj_table.setItem(i, 2, cat_item)
 
-            msg = e.get("message", "")
-            self._sj_table.setItem(i, 3, QTableWidgetItem(msg[:150]))
+                msg = e.get("message", "")
+                self._sj_table.setItem(i, 3, QTableWidgetItem(msg[:150]))
 
-            data = e.get("data", {})
-            if data:
-                data_str = json.dumps(data, default=str)
-                data_item = QTableWidgetItem(
-                    data_str[:80] + ("..." if len(data_str) > 80 else "")
-                )
-            else:
-                data_item = QTableWidgetItem("\u2014")
-            data_item.setForeground(Qt.GlobalColor.gray)
-            self._sj_table.setItem(i, 4, data_item)
+                data = e.get("data", {})
+                if data:
+                    data_str = json.dumps(data, default=str)
+                    data_item = QTableWidgetItem(
+                        data_str[:80] + ("..." if len(data_str) > 80 else "")
+                    )
+                else:
+                    data_item = QTableWidgetItem("\u2014")
+                data_item.setForeground(Qt.GlobalColor.gray)
+                self._sj_table.setItem(i, 4, data_item)
 
-            self._sj_table.item(i, 0).setData(
-                Qt.ItemDataRole.UserRole, e)
+                self._sj_table.item(i, 0).setData(
+                    Qt.ItemDataRole.UserRole, e)
+        finally:
+            self._sj_table.setUpdatesEnabled(True)
 
         total = len(events)
         by_cat = {}

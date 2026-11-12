@@ -134,6 +134,7 @@ class PluginRegistry:
 
         # HookBus lifecycle middleware [REW-10]
         self.hook_bus = HookBus()
+        self.hook_bus.register_before(workspace_containment_hook)
 
         # Execution tracking (thread-safe — protected by _exec_lock)
         self._exec_lock = threading.Lock()
@@ -288,6 +289,8 @@ class PluginRegistry:
                 f"[PERM] Plugin '{action}' has no declared permissions "
                 f"(add 'permissions' list to PLUGIN_METADATA)"
             )
+        if "network" in declared and not CONFIG.get("allow_network_tools", True):
+            return "[BLOCKED] Network tool execution requires explicit user authorization in Settings."
 
         # Check HookBus pre-execution guards [REW-10]
         guard_abort = self.hook_bus.run_before(action, intent_json)

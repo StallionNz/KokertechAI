@@ -75,6 +75,7 @@ class NeonCompanionWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMinimumSize(220, 240)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self._phase = 0.0
         self._paused = False
@@ -234,22 +235,23 @@ class NeonCompanionWidget(QWidget):
     def _advance_roaming(self):
         if not self._roaming or not self.isVisible() or self._press_global is not None:
             return
-        screen = QApplication.screenAt(self.frameGeometry().center()) or QApplication.primaryScreen()
+        target = self.window() if self.window() is not None else self
+        screen = QApplication.screenAt(target.frameGeometry().center()) or QApplication.primaryScreen()
         if screen is None:
             return
         area = screen.availableGeometry()
         min_x, min_y = area.x(), area.y()
-        max_x = max(min_x, area.right() - self.width() + 1)
-        max_y = max(min_y, area.bottom() - self.height() + 1)
-        x = self.x() + self._roam_velocity.x()
-        y = self.y() + self._roam_velocity.y()
+        max_x = max(min_x, area.right() - target.width() + 1)
+        max_y = max(min_y, area.bottom() - target.height() + 1)
+        x = target.x() + self._roam_velocity.x()
+        y = target.y() + self._roam_velocity.y()
         if x < min_x or x > max_x:
             self._roam_velocity.setX(-self._roam_velocity.x())
         if y < min_y or y > max_y:
             self._roam_velocity.setY(-self._roam_velocity.y())
         x = min(max(x, min_x), max_x)
         y = min(max(y, min_y), max_y)
-        self.move(round(x), round(y))
+        target.move(round(x), round(y))
 
     def _resume_roaming(self):
         if self._roaming and self.isVisible():
@@ -502,6 +504,10 @@ class NeonCompanionWidget(QWidget):
             painter.setFont(QFont("Consolas", 8, QFont.Weight.DemiBold))
             painter.drawText(QRectF(43, 242, 154, 18), Qt.AlignmentFlag.AlignCenter,
                              f"KOKERTECH  /  {self.STATE_LABELS[self._state]}")
+            if self.hasFocus():
+                painter.setPen(QPen(accent, 1.5, Qt.PenStyle.DashLine))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRoundedRect(QRectF(self.rect().adjusted(4, 4, -4, -4)), 12, 12)
             return
 
         # ── Procedural 3D Volumetric Fallback ─────────────────────────────────
@@ -688,6 +694,10 @@ class NeonCompanionWidget(QWidget):
         painter.setFont(QFont("Consolas", 8, QFont.Weight.DemiBold))
         painter.drawText(QRectF(43, 242, 154, 18), Qt.AlignmentFlag.AlignCenter,
                          f"KOKERTECH  /  {self.STATE_LABELS[self._state]}")
+        if self.hasFocus():
+            painter.setPen(QPen(accent, 1.5, Qt.PenStyle.DashLine))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(QRectF(self.rect().adjusted(4, 4, -4, -4)), 12, 12)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -746,6 +756,18 @@ class NeonCompanionWidget(QWidget):
         self.context_requested.emit(event.globalPos())
         event.accept()
 
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self.activated.emit()
+            event.accept()
+            return
+        elif key == Qt.Key.Key_Escape:
+            self.hide()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def snap_to_screen(self, screen_index: int = 0, corner: str = "bottom_right", margin: int = 24) -> bool:
         """Snap companion widget to a specified screen and corner [EXT-27].
 
@@ -785,7 +807,8 @@ class NeonCompanionWidget(QWidget):
         clamped_x = max(area.left(), min(x, max_x))
         clamped_y = max(area.top(), min(y, max_y))
 
-        self.move(round(clamped_x), round(clamped_y))
+        target = self.window() if self.window() is not None else self
+        target.move(round(clamped_x), round(clamped_y))
         self.setProperty("initialPositioned", True)
         if hasattr(self, "set_roaming"):
             self.set_roaming(False)

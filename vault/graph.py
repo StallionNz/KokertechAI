@@ -467,6 +467,8 @@ def traverse_subgraph(start_node_id: int, max_hops: int = 2,
 
             links = conn.execute(sql, params).fetchall()
 
+            valid_neighbors = []
+            missing_ids = []
             for link_row in links:
                 link = dict(link_row)
                 w = float(link.get("weight") if link.get("weight") is not None else 1.0)
@@ -488,13 +490,23 @@ def traverse_subgraph(start_node_id: int, max_hops: int = 2,
                 link["weight"] = w
                 link["confidence"] = float(link.get("confidence") if link.get("confidence") is not None else w)
                 collected_links[link["id"]] = link
+                valid_neighbors.append((neighbor_id, next_weight))
+                if neighbor_id not in visited_nodes and neighbor_id not in missing_ids:
+                    missing_ids.append(neighbor_id)
 
+            fetched_rows = {}
+            if missing_ids:
+                placeholders = ",".join("?" for _ in missing_ids)
+                nrows = conn.execute(
+                    f"SELECT id, content, node_type, importance_score, timestamp FROM core_memories WHERE id IN ({placeholders})",  # noqa: S608
+                    tuple(missing_ids),
+                ).fetchall()
+                fetched_rows = {nrow["id"]: nrow for nrow in nrows}
+
+            for neighbor_id, next_weight in valid_neighbors:
                 if neighbor_id not in visited_weights or next_weight > visited_weights[neighbor_id]:
                     if neighbor_id not in visited_nodes:
-                        nrow = conn.execute(
-                            "SELECT id, content, node_type, importance_score, timestamp FROM core_memories WHERE id = ?",
-                            (neighbor_id,)
-                        ).fetchone()
+                        nrow = fetched_rows.get(neighbor_id)
                         if not nrow:
                             continue
                         visited_nodes[neighbor_id] = {
@@ -1277,16 +1289,20 @@ def fuzzy_merge_entities(threshold: Optional[float] = None) -> int:
         entities = conn.execute(
             "SELECT id, name, mention_count FROM kg_entities ORDER BY mention_count DESC"
         ).fetchall()
-    merges = 0
-    for i, e1 in enumerate(entities):
-        for e2 in entities[i + 1:]:
-            sim = _bigram_similarity(e1["name"], e2["name"])
-            if sim >= threshold:
-                if e2["mention_count"] > e1["mention_count"]:
-                    primary, secondary = e2, e1
-                else:
-                    primary, secondary = e1, e2
-                with get_conn() as conn:
+        merges = 0
+        deleted_ids: set[int] = set()
+        for i, e1 in enumerate(entities):
+            if e1["id"] in deleted_ids:
+                continue
+            for e2 in entities[i + 1:]:
+                if e2["id"] in deleted_ids:
+                    continue
+                sim = _bigram_similarity(e1["name"], e2["name"])
+                if sim >= threshold:
+                    if e2["mention_count"] > e1["mention_count"]:
+                        primary, secondary = e2, e1
+                    else:
+                        primary, secondary = e1, e2
                     conn.execute(
                         "UPDATE kg_relationships SET source_entity_id = ? WHERE source_entity_id = ?",
                         (primary["id"], secondary["id"])
@@ -1296,8 +1312,12 @@ def fuzzy_merge_entities(threshold: Optional[float] = None) -> int:
                         (primary["id"], secondary["id"])
                     )
                     conn.execute("DELETE FROM kg_entities WHERE id = ?", (secondary["id"],))
-                    conn.commit()
-                merges += 1
+                    deleted_ids.add(secondary["id"])
+                    merges += 1
+                    if secondary["id"] == e1["id"]:
+                        break
+        if merges > 0:
+            conn.commit()
     return merges
 
 
@@ -1400,27 +1420,86 @@ def import_graph(data: str) -> dict:
     ensure_tables_exist()
     try:
         graph = json.loads(data) if isinstance(data, str) else data
+        if not isinstance(graph, dict):
+            raise ValueError("Graph import payload must be a JSON object/dict")
         entity_count = 0
         rel_count = 0
         entity_id_map = {}
-        for e in graph.get("entities", []):
-            eid = store_entity(
-                e["name"], e.get("entity_type", "concept"),
-                e.get("description", ""), e.get("metadata")
-            )
-            entity_id_map[e.get("id")] = eid
-            entity_count += 1
-        for r in graph.get("relationships", []):
-            src = entity_id_map.get(r.get("source_entity_id"))
-            tgt = entity_id_map.get(r.get("target_entity_id"))
-            if src and tgt:
-                store_relationship(src, tgt, r.get("relationship_type", "related_to"),
-                                   r.get("confidence", 1.0), r.get("evidence", ""),
-                                   r.get("source_memory_id"), r.get("source_type", "imported"),
-                                   r.get("metadata"))
-                rel_count += 1
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        use_emb = bool(CONFIG.get("graphrag_entity_embeddings", False))
+        with get_conn() as conn:
+            for e in graph.get("entities", []):
+                name = str(e["name"]).strip()
+                if not name:
+                    continue
+                etype = e.get("entity_type") or "concept"
+                desc = e.get("description", "")
+                meta = e.get("metadata")
+                meta_json = meta if isinstance(meta, str) else json.dumps(meta or {})
+                embedding_blob = None
+                if use_emb:
+                    try:
+                        emb = compute_entity_embedding(name)
+                        embedding_blob = _call_encode_embedding(emb) if emb is not None else None
+                    except (ValueError, TypeError, OSError, RuntimeError):
+                        embedding_blob = None
+                existing = conn.execute(
+                    "SELECT id, mention_count FROM kg_entities WHERE name = ? AND entity_type = ?",
+                    (name, etype),
+                ).fetchone()
+                if existing:
+                    if embedding_blob is not None:
+                        conn.execute(
+                            "UPDATE kg_entities SET mention_count = ?, last_seen = ?, embedding = ? WHERE id = ?",
+                            (existing["mention_count"] + 1, ts, embedding_blob, existing["id"]),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE kg_entities SET mention_count = ?, last_seen = ? WHERE id = ?",
+                            (existing["mention_count"] + 1, ts, existing["id"]),
+                        )
+                    eid = existing["id"]
+                else:
+                    cursor = conn.execute(
+                        "INSERT INTO kg_entities (name, entity_type, description, metadata, embedding, mention_count, first_seen, last_seen) "
+                        "VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
+                        (name, etype, desc, meta_json, embedding_blob, ts, ts),
+                    )
+                    eid = cursor.lastrowid
+                entity_id_map[e.get("id")] = eid
+                entity_count += 1
+
+            for r in graph.get("relationships", []):
+                src = entity_id_map.get(r.get("source_entity_id"))
+                tgt = entity_id_map.get(r.get("target_entity_id"))
+                if src and tgt:
+                    rtype = r.get("relationship_type") or "related_to"
+                    conf = float(r.get("confidence", 1.0))
+                    evid = r.get("evidence", "")
+                    smem = r.get("source_memory_id")
+                    stype = r.get("source_type", "imported")
+                    rmeta = r.get("metadata")
+                    rmeta_json = rmeta if isinstance(rmeta, str) else json.dumps(rmeta or {})
+                    existing_rel = conn.execute(
+                        "SELECT id, confidence FROM kg_relationships WHERE source_entity_id = ? AND target_entity_id = ? AND relationship_type = ?",
+                        (src, tgt, rtype),
+                    ).fetchone()
+                    if existing_rel:
+                        new_conf = min(1.0, existing_rel["confidence"] + conf * (1.0 - existing_rel["confidence"]))
+                        conn.execute(
+                            "UPDATE kg_relationships SET confidence = ? WHERE id = ?",
+                            (new_conf, existing_rel["id"]),
+                        )
+                    else:
+                        conn.execute(
+                            "INSERT INTO kg_relationships (source_entity_id, target_entity_id, relationship_type, confidence, evidence, source_memory_id, source_type, metadata) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            (src, tgt, rtype, conf, evid, smem, stype, rmeta_json),
+                        )
+                    rel_count += 1
+            conn.commit()
         return {"entities_imported": entity_count, "relationships_imported": rel_count}
-    except (sqlite3.Error, OSError, ValueError, KeyError, json.JSONDecodeError) as e:
+    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as e:
         _get_logger().error(f"Graph import failed: {e}")
         return {"entities_imported": 0, "relationships_imported": 0, "error": str(e)}
 

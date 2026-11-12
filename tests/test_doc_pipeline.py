@@ -142,14 +142,16 @@ class TestProcessBatch(unittest.TestCase):
 
     def test_index_to_vault(self):
         from doc_pipeline import process_batch
-        with patch("memory_vault.store_memory", return_value=42) as mock_store:
+        with patch("memory_vault.store_memories_batch", return_value=[42]) as mock_store:
             result = process_batch(self.files, index_to_vault=True)
             self.assertEqual(result.total, 3)
-            self.assertGreaterEqual(mock_store.call_count, 3)
+            # One batched transaction per document, not one per chunk.
+            self.assertEqual(mock_store.call_count, 3)
+            self.assertEqual(len(result.results[0].node_ids), 1)
 
     def test_indexing_failure_sets_error(self):
         from doc_pipeline import process_batch
-        with patch("memory_vault.store_memory", side_effect=RuntimeError("vault down")):
+        with patch("memory_vault.store_memories_batch", side_effect=RuntimeError("vault down")):
             result = process_batch(self.files[:1], index_to_vault=True)
             self.assertEqual(result.results[0].status, "error")
             self.assertIn("vault down", result.results[0].error)
@@ -174,7 +176,7 @@ class TestProcessBatch(unittest.TestCase):
             def record_cb(prog):
                 steps_observed.append((prog.current_step, prog.chunk_index, prog.chunk_total, prog.percent))
 
-            with patch("memory_vault.store_memory", return_value=101):
+            with patch("memory_vault.store_memories_batch", return_value=[101]):
                 res = process_batch([p], progress_callback=record_cb, chunk_size=50, index_to_vault=True)
             self.assertEqual(res.completed, 1)
             # Verify multiple chunk progress events were dispatched

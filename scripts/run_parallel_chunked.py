@@ -92,7 +92,7 @@ def build_chunks():
     chunks = [{"files": light[i:i + CHUNK_SIZE], "workers": None}
               for i in range(0, len(light), CHUNK_SIZE)]
     if heavy:
-        chunks.append({"files": heavy, "workers": None})
+        chunks.append({"files": heavy, "workers": 0})
     # Each isolated file runs alone, with its own capped worker count.
     for f in isolated:
         chunks.append({"files": [f], "workers": ISOLATED[f]})
@@ -205,7 +205,7 @@ def main():
         print(f"failed tests ({len(all_failed_names)}):")
         for name in all_failed_names:
             print(f"  {name}")
-    return 1 if infra_chunks else 0
+    return 1 if (infra_chunks or totals['failed'] > 0 or totals['errors'] > 0) else 0
 
 
 if __name__ == "__main__":

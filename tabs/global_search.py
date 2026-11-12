@@ -119,10 +119,14 @@ class GlobalSearchWorker(QThread):
     """Background worker for multi-source vault and episodic search [EXT-24]."""
     results_ready = pyqtSignal(list)
 
-    def __init__(self, query: str, session_results: list, parent=None):
+    def __init__(self, query: str, session_results: list = None, parent=None,
+                 session_provider=None):
         super().__init__(parent)
         self.query = query
-        self.session_results = session_results
+        self.session_results = session_results or []
+        # When provided, in-memory history is scanned on the worker thread so
+        # a long conversation never costs the GUI thread on every keystroke.
+        self.session_provider = session_provider
         self._interrupted = False
 
     def requestInterruption(self):
@@ -143,7 +147,10 @@ class GlobalSearchWorker(QThread):
             return getattr(self, "_interrupted", False)
 
     def run(self):
-        results = list(self.session_results)
+        if self.session_provider is not None:
+            results = list(self.session_provider(self.query))
+        else:
+            results = list(self.session_results)
         if self.isInterruptionRequested():
             return
         try:
@@ -300,6 +307,7 @@ class GlobalSearchDialog(QDialog):
         search_icon.setStyleSheet("font-size: 14pt; color: #9CA3AF;")
         header.addWidget(search_icon)
         self.search_input = QLineEdit()
+        self.search_input.setAccessibleName("Global Search Query")
         self.search_input.setPlaceholderText(
             "Search current session, episodic journal, and memory vault...  (↑↓ navigate, ↵ restore, ⎋ close)"
         )
@@ -308,6 +316,7 @@ class GlobalSearchDialog(QDialog):
         self.search_input.setClearButtonEnabled(True)
         header.addWidget(self.search_input, stretch=1)
         self.result_count_label = QLabel("")
+        self.result_count_label.setAccessibleName("Search Result Count")
         self.result_count_label.setStyleSheet("font-size: 9pt; color: #9CA3AF;")
         header.addWidget(self.result_count_label)
         layout.addLayout(header)
@@ -416,14 +425,12 @@ class GlobalSearchDialog(QDialog):
         self.progress_bar.setRange(0, 0)
         self.progress_bar.setVisible(True)
 
-        session_results = self._search_session_history(query)
-
         if _sync is None:
             import sys
             _sync = "pytest" in sys.modules or "unittest" in sys.modules
 
         if _sync:
-            results = list(session_results)
+            results = list(self._search_session_history(query))
             try:
                 import memory_vault
                 vault_results = memory_vault.global_search(query, top_k=10)
@@ -455,7 +462,9 @@ class GlobalSearchDialog(QDialog):
             self._display_results(results)
             return
 
-        self._search_worker = GlobalSearchWorker(query, session_results, parent=self)
+        self._search_worker = GlobalSearchWorker(
+            query, parent=self, session_provider=self._search_session_history
+        )
         self._search_worker.results_ready.connect(self._on_search_results_ready)
         self._search_worker.finished.connect(lambda: self.progress_bar.setVisible(False))
         self._search_worker.start()
@@ -501,7 +510,12 @@ class GlobalSearchDialog(QDialog):
 
         query_lower = query.lower()
         query_words = set(query_lower.split())
-        history = getattr(ctrl, "history", [])
+        lock = getattr(ctrl, "_lock", None)
+        if lock is not None and hasattr(lock, "__enter__"):
+            with lock:
+                history = list(getattr(ctrl, "history", []))
+        else:
+            history = list(getattr(ctrl, "history", []))
         results = []
 
         for i, msg in enumerate(history):
@@ -657,6 +671,16 @@ class GlobalSearchDialog(QDialog):
 
     def _restore_selected(self):
         """Emit the full content of the selected item for chat input."""
+        if (
+            hasattr(self, "search_input")
+            and self.search_input is not None
+            and self.search_input.hasFocus()
+            and hasattr(self, "_search_timer")
+            and self._search_timer is not None
+            and self._search_timer.isActive()
+        ):
+            self._on_search_return_pressed()
+            return
         item = self.result_tree.currentItem()
         if not item:
             return
@@ -761,5 +785,14 @@ class GlobalSearchDialog(QDialog):
         """Handle Escape to cancel in-flight search or close [EXT-24]."""
         if event.key() == Qt.Key.Key_Escape:
             self._on_escape()
+        elif event.key() == Qt.Key.Key_Down and self.search_input.hasFocus():
+            if self.result_tree.topLevelItemCount() > 0:
+                self.result_tree.setFocus()
+                if not self.result_tree.currentItem():
+                    top = self.result_tree.topLevelItem(0)
+                    if top.childCount() > 0:
+                        self.result_tree.setCurrentItem(top.child(0))
+                    else:
+                        self.result_tree.setCurrentItem(top)
         else:
             super().keyPressEvent(event)

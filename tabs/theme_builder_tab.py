@@ -71,6 +71,35 @@ def _get_custom_themes_path():
     return CUSTOM_THEMES_FILE
 
 
+def calculate_relative_luminance(hex_code: str) -> float:
+    """Calculate WCAG relative luminance for a given hex color."""
+    if not isinstance(hex_code, str):
+        return 0.0
+    hex_code = hex_code.lstrip("#")
+    if len(hex_code) == 3:
+        hex_code = "".join(c * 2 for c in hex_code)
+    if len(hex_code) != 6:
+        return 0.0
+    try:
+        r, g, b = (int(hex_code[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+    except (ValueError, TypeError):
+        return 0.0
+
+    def _srgb_to_lin(c: float) -> float:
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * _srgb_to_lin(r) + 0.7152 * _srgb_to_lin(g) + 0.0722 * _srgb_to_lin(b)
+
+
+def calculate_contrast_ratio(hex1: str, hex2: str) -> float:
+    """Calculate WCAG contrast ratio between two hex colors."""
+    l1 = calculate_relative_luminance(hex1)
+    l2 = calculate_relative_luminance(hex2)
+    lighter = max(l1, l2)
+    darker = min(l1, l2)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
 def load_custom_themes() -> dict:
     """Load custom themes from the JSON file. Returns {name: colors_dict}."""
     path = _get_custom_themes_path()
@@ -187,6 +216,7 @@ def apply_theme_to_widget(widget, theme_colors: dict):
     if not theme_colors:
         return
     t = theme_colors
+    hover_fg = "#000000" if calculate_relative_luminance(t.get("accent1", "#374151")) > 0.179 else "#FFFFFF"
     widget.setStyleSheet(f"""
         QMainWindow {{ background-color: {t.get('bg', '#121212')}; }}
         QWidget {{ background-color: {t.get('bg', '#121212')}; color: {t.get('text', '#E0E0E0')}; font-family: 'Consolas', monospace; }}
@@ -196,7 +226,7 @@ def apply_theme_to_widget(widget, theme_colors: dict):
         QTextEdit, QLineEdit, QListWidget, QComboBox, QTreeWidget, QSpinBox, QTableWidget {{ background-color: {t.get('bg_alt', '#1C1C1C')}; border: 1px solid {t.get('accent1', '#374151')}; padding: 6px; color: {t.get('text', '#E0E0E0')}; gridline-color: {t.get('accent1', '#374151')}; }}
         QHeaderView::section {{ background-color: {t.get('bg_tab', '#1C1C1C')}; color: {t.get('text_tab', '#9CA3AF')}; padding: 4px; border: 1px solid {t.get('accent1', '#374151')}; font-weight: bold; }}
         QPushButton {{ background-color: {t.get('bg_tab', '#1C1C1C')}; color: {t.get('text', '#E0E0E0')}; border: 1px solid {t.get('accent1', '#374151')}; padding: 8px 16px; font-weight: bold; }}
-        QPushButton:hover {{ background-color: {t.get('accent1', '#374151')}; color: #000; border: 1px solid {t.get('accent2', '#10B981')}; }}
+        QPushButton:hover {{ background-color: {t.get('accent1', '#374151')}; color: {hover_fg}; border: 1px solid {t.get('accent2', '#10B981')}; }}
         QGroupBox {{ border: 1px solid {t.get('accent1', '#374151')}; padding-top: 15px; margin-top: 10px; font-weight: bold; }}
         QGroupBox::title {{ subcontrol-origin: margin; left: 10px; padding: 0 3px 0 3px; }}
         QFrame#Separator {{ background-color: {t.get('accent1', '#374151')}; }}
@@ -320,8 +350,11 @@ class ThemeBuilderTabMixin:
 
         self.tb_preview_bar = QFrame()
         self.tb_preview_bar.setFixedHeight(30)
+        self.tb_contrast_label = QLabel("")
+        self.tb_contrast_label.setStyleSheet("font-size: 8pt; color: #10B981;")
         self._tb_update_preview_bar()
         preview_layout.addWidget(self.tb_preview_bar)
+        preview_layout.addWidget(self.tb_contrast_label)
 
         preview_info = QLabel(
             "The preview bar shows accent1 → accent2 → text gradient. "
@@ -449,7 +482,7 @@ class ThemeBuilderTabMixin:
             self._tb_update_swatch(slot_key)
 
     def _tb_update_preview_bar(self):
-        """Update the gradient preview bar."""
+        """Update the gradient preview bar and WCAG contrast indicator."""
         c1 = self._tb_get_color("accent1", "#374151")
         c2 = self._tb_get_color("accent2", "#10B981")
         c3 = self._tb_get_color("text", "#E0E0E0")
@@ -459,6 +492,21 @@ class ThemeBuilderTabMixin:
                 f"stop:0 {c1}, stop:0.5 {c2}, stop:1 {c3}); "
                 f"border: 1px solid #555; border-radius: 3px;"
             )
+        if hasattr(self, "tb_contrast_label") and self.tb_contrast_label is not None:
+            bg_col = self._tb_get_color("bg", "#121212")
+            ratio = calculate_contrast_ratio(bg_col, c3)
+            if ratio < 4.5:
+                self.tb_contrast_label.setText(
+                    f"⚠️ Contrast ratio: {ratio:.2f}:1 (below WCAG AA 4.5:1)"
+                )
+                self.tb_contrast_label.setStyleSheet(
+                    "font-size: 8pt; color: #F59E0B; font-weight: bold;"
+                )
+            else:
+                self.tb_contrast_label.setText(
+                    f"✓ Contrast ratio: {ratio:.2f}:1 (WCAG AA Pass)"
+                )
+                self.tb_contrast_label.setStyleSheet("font-size: 8pt; color: #10B981;")
 
     def _tb_get_color(self, slot_key: str, fallback: str) -> str:
         """Get a hex color from the inputs or fallback.
@@ -522,6 +570,7 @@ class ThemeBuilderTabMixin:
             return
 
         colors = self._tb_get_current_colors()
+        contrast_warning = ""
 
         # Validate colors
         for slot_key, hex_val in colors.items():
@@ -532,6 +581,20 @@ class ThemeBuilderTabMixin:
                     "Use format #RRGGBB (e.g., #FF007F).",
                 )
                 return
+
+        # WCAG AA contrast check advisory
+        bg_col = colors.get("bg", "#000000")
+        text_col = colors.get("text", "#FFFFFF")
+        contrast = calculate_contrast_ratio(bg_col, text_col)
+        if contrast < 4.5:
+            contrast_warning = (
+                f"\n\n⚠️ Contrast advisory: {contrast:.2f}:1 between background "
+                "and text is below the WCAG AA 4.5:1 minimum."
+            )
+            logger.warning(
+                f"Theme '{name}' contrast ratio between bg ({bg_col}) and text ({text_col}) is {contrast:.2f}:1 "
+                "(below WCAG AA 4.5:1 recommended)."
+            )
 
         # Check for overwrite
         custom_themes = load_custom_themes()
@@ -568,7 +631,7 @@ class ThemeBuilderTabMixin:
 
         QMessageBox.information(
             self.tb_preset_list, "Theme Saved",
-            f"Custom theme '{name}' saved successfully.\n\n"
+            f"Custom theme '{name}' saved successfully.{contrast_warning}\n\n"
             "You can now choose it from the Settings → Dashboard Theme dropdown.",
         )
 

@@ -689,10 +689,10 @@ class VoiceLoopWorker(QThread):
             # Phase 1: VAD Recording Loop
             read_error_count = 0
             _MAX_READ_ERRORS = 3
-
+            max_frames = max(16, int((self.max_duration or DEFAULT_MAX_RECORD_SECONDS) * DEFAULT_SAMPLE_RATE / DEFAULT_CHUNK_SIZE))
             while not self.cancel_event.is_set() and not self.isInterruptionRequested():
                 now = time.time()
-                if now - start_time > self.max_duration:
+                if now - start_time > self.max_duration or len(frames) >= max_frames:
                     break
 
                 with stream_lock:

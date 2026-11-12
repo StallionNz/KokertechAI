@@ -37,6 +37,7 @@
                 promptText: '',
                 streaming: false,
                 chatHistory: [],
+                apiToken: localStorage.getItem('kokertech_api_token') || '',
                 async sendChat() {
                     const text = this.promptText.trim();
                     if (!text || this.streaming) return;
@@ -89,9 +90,15 @@
                         const prevHistory = this.chatHistory.slice();
                         this.chatHistory.push({ role: 'user', content: text });
 
+                        const reqHeaders = { 'Content-Type': 'application/json' };
+                        const savedToken = (this.apiToken || localStorage.getItem('kokertech_api_token') || '').trim();
+                        if (savedToken) {
+                            reqHeaders['Authorization'] = 'Bearer ' + savedToken;
+                        }
+
                         const resp = await fetch('/api/v2/chat/stream', {
                             method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
+                            headers: reqHeaders,
                             body: JSON.stringify({ text: text, history: prevHistory })
                         });
                         if (!resp.ok) throw new Error('HTTP ' + resp.status);
@@ -165,6 +172,13 @@
                 }
             };
         }
+
+        document.addEventListener('htmx:configRequest', (evt) => {
+            const t = (localStorage.getItem('kokertech_api_token') || '').trim();
+            if (t) {
+                evt.detail.headers['Authorization'] = 'Bearer ' + t;
+            }
+        });
     </script>
     <style>
         @keyframes fadeIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
@@ -215,9 +229,19 @@
                         <span class="text-zinc-500">Model</span>
                         <span class="font-semibold text-zinc-300 truncate max-w-[140px]">{{ model_name }}</span>
                     </div>
-                    <div class="flex justify-between">
+                    <div class="flex justify-between border-b border-zinc-800/50 pb-2">
                         <span class="text-zinc-500">Web Port</span>
                         <span class="font-semibold text-zinc-400">5050 (FastAPI)</span>
+                    </div>
+                    <div class="pt-1">
+                        <label for="api-token-input" class="block text-zinc-500 mb-1 text-[11px]">API Token (Optional)</label>
+                        <input id="api-token-input"
+                               type="password"
+                               x-model="apiToken"
+                               @input="localStorage.setItem('kokertech_api_token', apiToken)"
+                               placeholder="Bearer / X-API-Key..."
+                               autocomplete="off"
+                               class="w-full bg-zinc-950/80 border border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-blue-500">
                     </div>
                 </div>
             </div>

@@ -4,6 +4,22 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 
 ---
 
+## [Unreleased]
+
+- **Universal Audit & Pre-Release Hardening**:
+  - Hardened CI/CD pipelines (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) with SHA-pinned actions, explicit permissions, dependency installation, pre-release quality gates, and SHA-256 artifact checksums.
+  - Resolved PyInstaller frozen `_MEIPASS` resource and plugin resolution (`config.py`, `scripts/build_exe.py`), added WebEngine bundling, and included `LICENSE` in release archives.
+  - Propagated unit test failure exit codes in `scripts/run_parallel_chunked.py` and pinned all open-ended and plugin dependencies in `requirements.txt`.
+  - Moved chat-history serialization, provider process-table scans, and knowledge-graph imports off the GUI thread (`app_lifecycle.py`, `tabs/neural_graph_tab.py`), and cached parsed session-journal events against the journal's stat signature so the 5s refresh no longer re-reads the file from byte 0.
+  - Bounded `search_log` retention in `vault_cleaner.py`, added a pre-upgrade vault snapshot plus `PRAGMA user_version` in `vault_upgrade.py`, and switched `.db` files in `scripts/backup_session_chats.py` to SQLite's online backup API.
+  - Declared the `allow_network_tools` consent key in `config.py` so the existing plugin network-permission gate is user-configurable.
+  - Reconfirmation sweep closed the last audit gaps: session filtering now hides rows instead of rebuilding 4,000 items per keystroke, the parallel-context fallback catches explicit exception types, chat import states that messages stay in-memory, window geometry is persisted (debounced) on move/resize rather than only at close, theme contrast warnings surface in the save dialog, and the unused duplicate graph template was removed.
+  - Committed `requirements.lock` — the resolved transitive dependency closure for the pinned top-level manifest — so clean installs are reproducible (`requirements.txt` documents the regenerate command).
+  - Global Search now scans in-memory chat history inside the worker thread (`tabs/global_search.py`), graph-node drags persist in one `executemany` transaction (`tabs/neural_graph_tab.py`), and MCP errors redact URLs, host addresses and filesystem paths (`mcp_client.py`).
+  - Memory Browser now reads both tables on a worker thread and renders the preloaded rows on the GUI thread (`tabs/memory_browser_tab.py`); document ingestion batches chunks into one embedding pass and one transaction via `memory_vault.store_memories_batch` (`doc_pipeline.py`, `memory_vault.py`).
+
+---
+
 ## [0.41.0] - 2026-11-03 — Sprint 28: CLI Command Handler Registry, FastAPI Jinja2 Externalization, Prompt Assembly Middleware & Mini-HUD Dead Import Purge
 
 - **CLI Command Handler Registry Pattern (`cli/handlers/`, `cli/commands.py`) [REW-8]**:

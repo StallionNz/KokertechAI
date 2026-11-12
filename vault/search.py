@@ -731,6 +731,40 @@ def time_decay_rerank(results: list, decay_days: Optional[float] = None) -> list
         decay_days = float(_get_config().get("time_decay_half_life_days", 30.0))
     decayed = []
     now = datetime.now(timezone.utc)
+
+    # Batch-fetch timestamps for standard 4-tuple results (id, source, content, score)
+    # where element 2 is content text rather than a timestamp.
+    ts_by_source_id: dict[tuple[str, int], str] = {}
+    core_ids: list[int] = []
+    episodic_ids: list[int] = []
+    for r in results:
+        if isinstance(r, (tuple, list)) and len(r) == 4 and isinstance(r[0], int):
+            src = str(r[1] or "core")
+            if src == "episodic":
+                episodic_ids.append(r[0])
+            else:
+                core_ids.append(r[0])
+
+    if core_ids or episodic_ids:
+        try:
+            with get_conn() as conn:
+                if core_ids:
+                    ph = ",".join("?" for _ in core_ids)
+                    for row in conn.execute(
+                        f"SELECT id, timestamp FROM core_memories WHERE id IN ({ph})",  # noqa: S608
+                        tuple(core_ids),
+                    ).fetchall():
+                        ts_by_source_id[("core", row["id"])] = row["timestamp"]
+                if episodic_ids:
+                    ph = ",".join("?" for _ in episodic_ids)
+                    for row in conn.execute(
+                        f"SELECT id, timestamp FROM episodic_journal WHERE id IN ({ph})",  # noqa: S608
+                        tuple(episodic_ids),
+                    ).fetchall():
+                        ts_by_source_id[("episodic", row["id"])] = row["timestamp"]
+        except (sqlite3.Error, OSError, TypeError, KeyError) as e:
+            _get_logger().debug(f"Timestamp batch lookup in time_decay_rerank skipped: {e}")
+
     for r in results:
         if isinstance(r, dict):
             score = float(r.get("score", 1.0))
@@ -744,7 +778,7 @@ def time_decay_rerank(results: list, decay_days: Optional[float] = None) -> list
                         dt = datetime.strptime(str(ts)[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
                     days_old = max(0.0, (now - dt).total_seconds() / 86400.0)
                 except (ValueError, IndexError):
-                    pass
+                    days_old = 0.0
             decay_factor = math.exp(-days_old / max(decay_days, 1.0))
             r_copy = dict(r)
             r_copy["score"] = score * decay_factor
@@ -755,7 +789,10 @@ def time_decay_rerank(results: list, decay_days: Optional[float] = None) -> list
         ts = None
         if len(r) > 4:
             ts = r[4]
-        elif len(r) > 2:
+        elif len(r) == 4 and isinstance(r[0], int):
+            src_key = "episodic" if str(r[1] or "") == "episodic" else "core"
+            ts = ts_by_source_id.get((src_key, r[0]))
+        elif len(r) == 3:
             ts = r[2]
 
         days_old = 0.0
@@ -764,11 +801,11 @@ def time_decay_rerank(results: list, decay_days: Optional[float] = None) -> list
                 if isinstance(ts, (int, float)):
                     dt = datetime.fromtimestamp(ts, tz=timezone.utc)
                     days_old = max(0.0, (now - dt).total_seconds() / 86400.0)
-                elif isinstance(ts, str):
+                elif isinstance(ts, str) and len(ts) >= 19 and ts[4:5] == "-" and ts[7:8] == "-":
                     dt = datetime.strptime(ts[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
                     days_old = max(0.0, (now - dt).total_seconds() / 86400.0)
             except (ValueError, IndexError):
-                pass
+                days_old = 0.0
         decay_factor = math.exp(-days_old / max(decay_days, 1.0))
         if len(r) > 4:
             decayed.append((r[0], r[1], r[2], score * decay_factor, *r[4:]))
@@ -793,18 +830,25 @@ def log_search(
     search_type: str = "hybrid",
     metadata: dict = None,
 ) -> int:
-    """Log search query + metrics to search_log table."""
+    """Log search query + metrics to search_log table with bounded retention."""
     ensure_tables_exist()
     meta_json = json.dumps(metadata or {})
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    max_rows = int(_get_config().get("search_log_max_rows", 5000))
     with get_conn() as conn:
         cursor = conn.execute(
             "INSERT INTO search_log (timestamp, query, result_count, latency_ms, search_type, metadata) "
             "VALUES (?, ?, ?, ?, ?, ?)",
             (ts, query, result_count, latency_ms, search_type, meta_json),
         )
+        row_id = cursor.lastrowid
+        if max_rows > 0:
+            conn.execute(
+                "DELETE FROM search_log WHERE id <= (SELECT MAX(id) - ? FROM search_log)",
+                (max_rows,),
+            )
         conn.commit()
-        return cursor.lastrowid
+        return row_id
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -1020,10 +1064,21 @@ def global_search(query: str, top_k: int = 5, include_keywords: bool = True) -> 
 
     if include_keywords:
         with get_conn() as conn:
-            core_rows = conn.execute(
-                "SELECT id, content FROM core_memories WHERE INSTR(LOWER(content), LOWER(?)) > 0 LIMIT ?",
-                (query, top_k),
-            ).fetchall()
+            core_rows = []
+            safe_q = _sanitize_fts_query(query)
+            if safe_q:
+                try:
+                    core_rows = conn.execute(
+                        "SELECT rowid AS id, content FROM core_memories_fts WHERE core_memories_fts MATCH ? LIMIT ?",
+                        (safe_q, top_k),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    core_rows = []
+            if not core_rows:
+                core_rows = conn.execute(
+                    "SELECT id, content FROM core_memories WHERE INSTR(LOWER(content), LOWER(?)) > 0 LIMIT ?",
+                    (query, top_k),
+                ).fetchall()
             for r in core_rows:
                 if not any(
                     existing["id"] == r["id"] and existing["source"] == "core"

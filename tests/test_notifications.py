@@ -117,6 +117,9 @@ class TestModuleLevelFunctions(unittest.TestCase):
         self.mock_mgr = self.mgr_patch.start()
         self.mock_mgr.return_value = self.mock_mgr  # get_notification_manager() returns itself
         self.addCleanup(self.mgr_patch.stop)
+        self.cfg_patch = patch.dict("notifications.CONFIG", {"notifications_enabled": True}, clear=False)
+        self.cfg_patch.start()
+        self.addCleanup(self.cfg_patch.stop)
     def test_notify_convenience_calls_manager(self):
         notify("T", "M", "info")
         self.mock_mgr.notify.assert_called_once_with("T", "M", "info")

@@ -1,13 +1,48 @@
 """System Settings tab mixin."""
 import os, threading
 from contextlib import contextmanager
-from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLineEdit, QPushButton, QSpinBox, QDoubleSpinBox, QComboBox, QTextEdit, QGroupBox, QLabel, QMessageBox, QCheckBox, QScrollArea, QInputDialog
+from PyQt6.QtCore import Qt, QSize
+from PyQt6.QtWidgets import (
+    QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLineEdit, QPushButton,
+    QSpinBox, QDoubleSpinBox, QComboBox as _QtQComboBox, QTextEdit, QGroupBox,
+    QLabel, QMessageBox, QCheckBox, QScrollArea, QInputDialog
+)
 from config import CONFIG, IDENTITY_CONFIG, WORKSPACE_DIR, save_settings, save_identity, list_backups, restore_backup, export_backup, import_backup, SETTINGS_PATH, validate_and_sanitize_personas
 from keepalive_helper import MAX_TICK_FIRES, KeepaliveContext
 from tabs.theme_builder_tab import get_all_themes
 from logging_config import get_logger
 
 logger = get_logger(name="SettingsTab")
+
+
+class ElidedComboBox(_QtQComboBox):
+    """QComboBox with bounded minimumSizeHint to prevent wide items from inflating layout."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        try:
+            self.setSizeAdjustPolicy(_QtQComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            self.setMinimumContentsLength(20)
+        except (AttributeError, TypeError):
+            # graceful fallback: non-fatal if SizeAdjustPolicy is not supported by underlying mock
+            pass
+
+    def minimumSizeHint(self) -> QSize:
+        try:
+            sz = super().minimumSizeHint()
+            return QSize(min(max(sz.width(), 0), 260), max(sz.height(), 26))
+        except (AttributeError, TypeError, RuntimeError):
+            return QSize(260, 26)
+
+    def sizeHint(self) -> QSize:
+        try:
+            sz = super().sizeHint()
+            return QSize(min(max(sz.width(), 0), 400), max(sz.height(), 26))
+        except (AttributeError, TypeError, RuntimeError):
+            return QSize(400, 26)
+
+
+QComboBox = ElidedComboBox
 
 # ── Built-in protocol templates ──────────────────────────────────────
 BUILTIN_PROTOCOL_TEMPLATES = {
@@ -93,6 +128,7 @@ class SettingsTabMixin:
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setMinimumHeight(300)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         content = QWidget()
         layout = QVBoxLayout(content)
 
@@ -142,6 +178,7 @@ class SettingsTabMixin:
         layout = QFormLayout()
         self.vram_spinbox = QSpinBox()
         self.vram_spinbox.setRange(512, 24000)
+        self.vram_spinbox.setSingleStep(256)
         self.vram_spinbox.setValue(CONFIG.get('vram_limit_mb', 2048))
         layout.addRow('VRAM Limit (MB):', self.vram_spinbox)
         self.provider_combo = QComboBox()
@@ -163,6 +200,7 @@ class SettingsTabMixin:
         # ── Local LLM fields (models directory) ──
         self.models_dir_label = QLabel('Models Directory:')
         self.models_dir_input = QLineEdit()
+        self.models_dir_input.setAccessibleName("Models Directory Path")
         self.models_dir_input.setPlaceholderText(os.path.join(WORKSPACE_DIR, 'models'))
         btn_browse_models_dir = QPushButton('📂 Browse')
         btn_browse_models_dir.setFixedWidth(80)
@@ -182,7 +220,7 @@ class SettingsTabMixin:
         # a custom name then clicking Apply is the intended UX path. The Apply
         # button below handles typed entries.
         self.model_combo.activated.connect(
-            lambda idx: self._on_model_changed(self.model_combo.itemText(idx))
+            lambda idx: self._on_model_changed(self.model_combo.itemData(idx) or self.model_combo.itemText(idx))
         )
         btn_apply_model = QPushButton('⚡ Apply')
         btn_apply_model.setFixedWidth(72)
@@ -198,6 +236,7 @@ class SettingsTabMixin:
         btn_test = QPushButton('🔌 Test Connection')
         btn_test.clicked.connect(self._test_provider_connection)
         btn_test.setStyleSheet('font-size: 9pt; padding: 4px 12px;')
+        self._btn_test_connection = btn_test
 
         # ── Store local LLM fields in a widget so we can show/hide as a group ──
         self._local_llm_fields = QWidget()
@@ -804,6 +843,10 @@ class SettingsTabMixin:
         btn_int = QPushButton("Check Save Integrity")
         btn_int.clicked.connect(self._run_integrity_check)
         layout.addWidget(btn_int)
+        btn_purge = QPushButton("⚠️ Purge User Vault & Reset History")
+        btn_purge.setStyleSheet("color: #EF4444; font-weight: bold;")
+        btn_purge.clicked.connect(self._purge_user_vault)
+        layout.addWidget(btn_purge)
         group.setLayout(layout)
         return group
 
@@ -1056,6 +1099,13 @@ class SettingsTabMixin:
         model_name = (model_name or "").strip()
         if not model_name:
             return
+        # Resolve full path from dropdown data if a bare display name was passed
+        if hasattr(self, "model_combo") and not os.path.isabs(model_name):
+            idx = self.model_combo.findText(model_name)
+            if idx >= 0:
+                data_path = self.model_combo.itemData(idx)
+                if data_path and isinstance(data_path, str) and os.path.isfile(data_path):
+                    model_name = data_path
         # Skip during initial population or if we're programmatically updating
         if getattr(self, "_suppress_model_swap", False):
             return
@@ -1437,6 +1487,14 @@ class SettingsTabMixin:
         current = self.persona_combo.currentText().strip()
         personas = validate_and_sanitize_personas(CONFIG.get("saved_personas", []))
         if current in personas:
+            reply = QMessageBox.warning(
+                self, "Confirm Delete",
+                f"Delete persona preset '{current[:40]}'?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
             personas.remove(current)
             CONFIG["saved_personas"] = personas
             self.persona_combo.blockSignals(True)
@@ -2603,66 +2661,91 @@ class SettingsTabMixin:
             self.context.log("❌ Backup import failed", is_debug=True)
 
     def _test_provider_connection(self):
-        """Test connectivity to the selected provider.
-
-        Sprint 15: Now uses provider_health_check() for comprehensive
-        diagnostics including VRAM, latency, and context window info.
-        """
+        """Test connectivity to the selected provider on a background thread."""
         provider_name = self._PROVIDER_MAP.get(self.provider_combo.currentText(), "local_llm")
         model = self.model_combo.currentText().strip() or None
+        btn = getattr(self, "_btn_test_connection", None)
+        if btn is not None:
+            btn.setEnabled(False)
+            btn.setText("⏳ Testing...")
 
-        # Sprint 15: Try health check first
-        ctrl = getattr(self, 'controller', None)
-        if ctrl is not None and hasattr(ctrl, 'provider_health_check'):
+        def _restore_btn():
+            if btn is not None and not getattr(self, "_shutting_down", False):
+                btn.setEnabled(True)
+                btn.setText("🔌 Test Connection")
+
+        def _worker():
+            from utils.qt_dispatch import run_on_main_thread
+            ctrl = getattr(self, 'controller', None)
+            if ctrl is not None and hasattr(ctrl, 'provider_health_check'):
+                try:
+                    health = ctrl.provider_health_check()
+                    if health.get("ok"):
+                        model_name = health.get("model_name", "?")
+                        vram = health.get("vram_used_mb", 0)
+                        latency = health.get("latency_ms", 0)
+                        n_ctx = health.get("n_ctx", 0)
+                        n_gpu = health.get("n_gpu_layers", 0)
+                        msg = (
+                            f"Provider: {provider_name}\n"
+                            f"Model: {model_name}\n"
+                            f"VRAM: {vram} MB\n"
+                            f"Latency: {latency}ms (1 token)\n"
+                            f"Context: {n_ctx} tokens\n"
+                            f"GPU Layers: {n_gpu}"
+                        )
+                        def _on_ok(m=msg, mn=model_name, lat=latency):
+                            _restore_btn()
+                            QMessageBox.information(self, "Health Check OK", m)
+                            self.context.log(f"\u2705 Health check passed: {mn} ({lat}ms)")
+                        run_on_main_thread(_on_ok)
+                    else:
+                        error = health.get("error", "Unknown")
+                        def _on_fail(err=error):
+                            _restore_btn()
+                            QMessageBox.warning(self, "Health Check Failed", f"Provider {provider_name}: {err}")
+                            self.context.log(f"\u274c Health check failed: {err}")
+                        run_on_main_thread(_on_fail)
+                    return
+                except (OSError, RuntimeError, ValueError, TypeError, KeyError) as e:
+                    err_str = str(e)
+                    def _on_err(err=err_str):
+                        _restore_btn()
+                        self.context.log(f"Health check error: {err}")
+                        QMessageBox.critical(self, "Health Check Error", err)
+                    run_on_main_thread(_on_err)
+                    return
+
+            from ai_base import get_provider
             try:
-                health = ctrl.provider_health_check()
-                if health.get("ok"):
-                    model_name = health.get("model_name", "?")
-                    vram = health.get("vram_used_mb", 0)
-                    latency = health.get("latency_ms", 0)
-                    n_ctx = health.get("n_ctx", 0)
-                    n_gpu = health.get("n_gpu_layers", 0)
-                    msg = (
-                        f"Provider: {provider_name}\n"
-                        f"Model: {model_name}\n"
-                        f"VRAM: {vram} MB\n"
-                        f"Latency: {latency}ms (1 token)\n"
-                        f"Context: {n_ctx} tokens\n"
-                        f"GPU Layers: {n_gpu}"
-                    )
-                    QMessageBox.information(self, "Health Check OK", msg)
-                    self.context.log(f"\u2705 Health check passed: {model_name} ({latency}ms)")
+                provider = get_provider(name=provider_name, default_model=model)
+                result = provider.chat_completion(
+                    messages=[{"role": "user", "content": "Reply with only: OK"}],
+                    model=model or "",
+                    timeout=10,
+                )
+                if result.get("error"):
+                    err_msg = result["error"]
+                    def _on_conn_fail(err=err_msg):
+                        _restore_btn()
+                        QMessageBox.warning(self, "Connection Failed", f"{provider_name} connection failed:\n{err}")
+                        self.context.log(f"\u274c Provider {provider_name} test failed: {err}")
+                    run_on_main_thread(_on_conn_fail)
                 else:
-                    error = health.get("error", "Unknown")
-                    QMessageBox.warning(self, "Health Check Failed",
-                        f"Provider {provider_name}: {error}")
-                    self.context.log(f"\u274c Health check failed: {error}")
-                return
+                    def _on_conn_ok():
+                        _restore_btn()
+                        QMessageBox.information(self, "Connection OK", f"{provider_name} responded successfully!")
+                        self.context.log(f"\u2705 Provider {provider_name} connection verified")
+                    run_on_main_thread(_on_conn_ok)
             except (OSError, RuntimeError, ValueError, TypeError, KeyError) as e:
-                self.context.log(f"Health check error: {e}")
-                QMessageBox.critical(self, "Health Check Error", str(e))
-                return
+                err_str = str(e)
+                def _on_conn_err(err=err_str):
+                    _restore_btn()
+                    QMessageBox.critical(self, "Connection Error", err)
+                    self.context.log(f"❌ Provider test error: {err}")
+                run_on_main_thread(_on_conn_err)
 
-        # Fallback: basic connectivity test
-        from ai_base import get_provider
-        try:
-            provider = get_provider(name=provider_name, default_model=model)
-            result = provider.chat_completion(
-                messages=[{"role": "user", "content": "Reply with only: OK"}],
-                model=model or "",
-                timeout=10,
-            )
-            if result.get("error"):
-                QMessageBox.warning(self, "Connection Failed",
-                    f"{provider_name} connection failed:\n{result['error']}")
-                self.context.log(f"\u274c Provider {provider_name} test failed: {result['error']}")
-            else:
-                QMessageBox.information(self, "Connection OK",
-                    f"{provider_name} responded successfully!")
-                self.context.log(f"\u2705 Provider {provider_name} connection verified")
-        except (OSError, RuntimeError, ValueError, TypeError, KeyError) as e:
-            QMessageBox.critical(self, "Connection Error", str(e))
-            self.context.log(f"❌ Provider test error: {e}")
+        threading.Thread(target=_worker, daemon=True).start()
 
 
     def save_settings(self):
@@ -2699,6 +2782,10 @@ class SettingsTabMixin:
                 CONFIG["KOKERTECH_DISCOVERY_URL"] = Discovery.DISCOVERY_URL
         CONFIG["active_theme"] = self.setting_theme_combo.currentText()
         CONFIG["tts_enabled"] = self.tts_enabled_cb.isChecked()
+        if hasattr(self, "chk_tts") and self.chk_tts is not None:
+            self.chk_tts.blockSignals(True)
+            self.chk_tts.setChecked(bool(CONFIG["tts_enabled"]))
+            self.chk_tts.blockSignals(False)
         CONFIG["tts_speed"] = self.tts_speed_spin.value()
         CONFIG["tts_voice"] = self.tts_voice_combo.currentText().strip()
         if hasattr(self, 'duplex_barge_in_cb'):
@@ -2766,19 +2853,49 @@ class SettingsTabMixin:
         IDENTITY_CONFIG["preferences"] = self.id_pref_input.text().strip()
         IDENTITY_CONFIG["background"] = self.id_bg_input.toPlainText().strip()
         try:
-            # Note: API keys are saved in plaintext to app_settings.json.
-            # For a production environment, consider using environment variables
-            # or a system keyring (e.g., keyring.get_password()).
+            # Local settings & identity persistence (use OS keyring/env vars for external secrets).
             save_settings()
             save_identity()
-            self.apply_theme(CONFIG["active_theme"])
+            self.apply_theme(CONFIG.get("active_theme", "Cyberpunk Neon"))
             self.setup_vram_monitor()
             # Update mode indicator if available
             if hasattr(self, '_update_mode_indicator'):
                 self._update_mode_indicator()
             self.context.log("✅ Configurations saved to JSON successfully.")
-            QMessageBox.information(self, "Configurations Saved", "System Settings and Identity Profile updated successfully.")
+            if isinstance(self, QWidget): QMessageBox.information(self, "Configurations Saved", "System Settings and Identity Profile updated successfully.")
         except (OSError, RuntimeError, ValueError, TypeError, KeyError) as e:
             self.context.log(f"❌ Failed to save configurations: {e}")
+            if isinstance(self, QWidget): QMessageBox.critical(self, "Save Failed", f"Failed to save settings to disk:\n{e}")
+
+    def _purge_user_vault(self):
+        """Zero-wipe all user memory vault data and chat history after explicit confirmation."""
+        parent = self if isinstance(self, QWidget) else None
+        reply = QMessageBox.warning(
+            parent, "Confirm Vault Purge",
+            "Permanently erase all stored memories, episodic logs, and chat history? This cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            try:
+                import vault_cleaner
+                vault_cleaner.run()
+            except (OSError, RuntimeError, ValueError, TypeError) as _vc_err:
+                self.context.log(f"vault_cleaner notice: {_vc_err}")
+            try:
+                import memory_vault
+                if hasattr(memory_vault, "clear_all_memories"):
+                    memory_vault.clear_all_memories()
+            except (OSError, RuntimeError, ValueError, TypeError) as _mv_err:
+                self.context.log(f"memory_vault notice: {_mv_err}")
+            if hasattr(self, "_clear_chat_history"):
+                self._clear_chat_history()
+            self.context.log("🗑️ User vault and chat history permanently purged.")
+            if parent is not None:
+                QMessageBox.information(parent, "Vault Purged", "User memory vault and session history have been zero-wiped.")
+        except (OSError, RuntimeError, ValueError, TypeError) as e:
+            self.context.log(f"❌ Failed to purge user vault: {e}")
 
 

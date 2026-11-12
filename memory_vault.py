@@ -294,20 +294,20 @@ def _get_conn() -> sqlite3.Connection:
     if not hasattr(_connection_pool, 'pool'):
         _connection_pool.pool = []
     
-    with _pool_lock:
-        while _connection_pool.pool:
-            conn = _connection_pool.pool.pop()
-            if _conn_is_for_path(conn, DB_PATH):
-                return conn
-            # Stale connection bound to a different DB file (e.g. a prior
-            # test's temp vault after a DB_PATH change) -- close it and keep
-            # looking. Root-cause fix for the KNOWLEDGE.md section 20.6
-            # connection-pool bug class: test files that forget to call
-            # _clear_connection_pool() no longer reuse the wrong database.
-            try:
-                conn.close()
-            except Exception:
-                pass
+    while True:  # Evaluate _conn_is_for_path outside global _pool_lock
+        with _pool_lock:
+            conn = _connection_pool.pool.pop() if _connection_pool.pool else None
+        if conn is None:
+            break
+        if _conn_is_for_path(conn, DB_PATH):
+            return conn
+        # Stale connection bound to a different DB file (e.g. a prior test's
+        # temp vault after a DB_PATH change) -- close it and keep looking.
+        # Root-cause fix for KNOWLEDGE.md section 20.6 connection-pool bug.
+        try:
+            conn.close()
+        except Exception:
+            pass
     
     # Create new connection if pool is empty
     conn = sqlite3.connect(DB_PATH, timeout=15.0)
@@ -626,7 +626,7 @@ def ensure_tables_exist(force: bool = False):
             CREATE INDEX IF NOT EXISTS idx_kg_relationships_target ON kg_relationships(target_entity_id);
             CREATE INDEX IF NOT EXISTS idx_memory_links_source ON memory_links(source_id);
             CREATE INDEX IF NOT EXISTS idx_memory_links_target ON memory_links(target_id);
-        """)
+            CREATE INDEX IF NOT EXISTS idx_bias_ledger_agent ON bias_ledger(agent_id, id DESC); CREATE INDEX IF NOT EXISTS idx_growth_arcs_agent ON growth_arcs(agent_id, id DESC); CREATE INDEX IF NOT EXISTS idx_persona_votes_a ON persona_votes(persona_a); CREATE INDEX IF NOT EXISTS idx_persona_votes_b ON persona_votes(persona_b); CREATE INDEX IF NOT EXISTS idx_persona_votes_winner ON persona_votes(winner); CREATE INDEX IF NOT EXISTS idx_search_log_timestamp ON search_log(timestamp DESC); PRAGMA user_version = 2;""")
         # Ensure backward compatibility: safe schema migration for memory_links
         try:
             cursor = conn.execute("PRAGMA table_info(memory_links)")
@@ -674,27 +674,27 @@ def _get_embedding(text: str) -> Optional[list]:
     with _embedding_lock:
         if cache_key in _embedding_cache:
             getattr(_embedding_cache, "move_to_end", lambda k: None)(cache_key); return _embedding_cache[cache_key]
-        if _model_state.get("prewarming") and not _model_state.get("load_attempted") and not hasattr(_get_model, "_mock_name"):
-            return None
-        model = _get_model()
-        if model is None:
-            return None
-        try:
-            emb = model.encode(text[:2000])
-            if isinstance(emb, np.ndarray):
-                emb_list = emb.tolist()
-            else:
-                emb_list = list(emb)
-            with _embedding_lock:
-                max_cache = CONFIG.get("embedding_cache_max", _EMBEDDING_CACHE_MAX)
-                if len(_embedding_cache) >= max_cache:
-                    # Evict least recently used (popitem last=False)
-                    _embedding_cache.popitem(last=False) if hasattr(_embedding_cache, "popitem") else _embedding_cache.pop(next(iter(_embedding_cache)))
-                _embedding_cache[cache_key] = emb_list
-            return emb_list
-        except Exception as e:
-            logger.warning(f"Embedding failed: {e}")
-            return None
+    if _model_state.get("prewarming") and not _model_state.get("load_attempted") and not hasattr(_get_model, "_mock_name"):
+        return None
+    model = _get_model()
+    if model is None:
+        return None
+    try:
+        emb = model.encode(text[:2000])
+        if isinstance(emb, np.ndarray):
+            emb_list = emb.tolist()
+        else:
+            emb_list = list(emb)
+        with _embedding_lock:
+            max_cache = CONFIG.get("embedding_cache_max", _EMBEDDING_CACHE_MAX)
+            if len(_embedding_cache) >= max_cache:
+                # Evict least recently used (popitem last=False)
+                _embedding_cache.popitem(last=False) if hasattr(_embedding_cache, "popitem") else _embedding_cache.pop(next(iter(_embedding_cache)))
+            _embedding_cache[cache_key] = emb_list
+        return emb_list
+    except Exception as e:
+        logger.warning(f"Embedding failed: {e}")
+        return None
 
 
 # ─── Sprint 19.8: binary embedding codec + cached vector matrix ────
@@ -1049,6 +1049,78 @@ def store_memory(content: str, node_type: str = "fact", importance: int = 5,
     if CONFIG.get("vault_llm_tag_extraction", False):
         threading.Thread(target=_update_tags_async, args=(mem_id, content), daemon=True).start()
     return mem_id
+
+
+def store_memories_batch(items: list, node_type: str = "document",
+                         importance: int = 5) -> list:
+    """Insert many core memories in one transaction; return their row IDs.
+
+    ``items`` may be content strings or dicts with optional ``content``,
+    ``node_type`` and ``importance`` keys. Embeddings are computed in batches
+    (``vault.core.get_embeddings_batch``) and every row shares a single
+    commit, so indexing a 100-chunk document costs one disk flush instead of
+    one hundred, plus a single vector-cache rebuild.
+
+    Triples and async tag extraction are not supported here; use
+    :func:`store_memory` for those.
+    """
+    if not items:
+        return []
+
+    contents: list[str] = []
+    node_types: list[str] = []
+    importances: list[int] = []
+    for item in items:
+        if isinstance(item, dict):
+            contents.append(str(item.get("content", "")))
+            node_types.append(str(item.get("node_type", node_type)))
+            importances.append(int(item.get("importance", importance)))
+        else:
+            contents.append(str(item))
+            node_types.append(node_type)
+            importances.append(importance)
+
+    ensure_tables_exist()
+
+    try:
+        from vault.core import get_embeddings_batch
+
+        embeddings = get_embeddings_batch(contents)
+    except (ImportError, AttributeError, RuntimeError, OSError) as e:
+        logger.debug(f"Batch embeddings unavailable, using per-item lookup: {e}")
+        embeddings = [_get_embedding(content) for content in contents]
+
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    conn = _get_conn()
+    mem_ids: list[int] = []
+    try:
+        for content, kind, imp, embedding in zip(
+            contents, node_types, importances, embeddings, strict=False
+        ):
+            _check_embedding_dims(embedding, "store_memories_batch")
+            blob = _encode_embedding(embedding) if embedding is not None else None
+            cursor = conn.execute(
+                "INSERT INTO core_memories (timestamp, content, node_type, importance_score, embedding, tags) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (ts, content, kind, imp, blob, "[]"),
+            )
+            mem_ids.append(cursor.lastrowid)
+        conn.commit()
+        for mem_id, content in zip(mem_ids, contents, strict=False):
+            _fts_sync_core_insert(conn, mem_id, content)
+    finally:
+        _return_conn(conn)
+
+    _invalidate_vector_cache()
+    auto_checkpoint_wal()
+
+    if CONFIG.get("vault_llm_tag_extraction", False):
+        for mem_id, content in zip(mem_ids, contents, strict=False):
+            threading.Thread(
+                target=_update_tags_async, args=(mem_id, content), daemon=True
+            ).start()
+
+    return mem_ids
 
 
 def _decode_embedding(raw):
@@ -1432,37 +1504,37 @@ def traverse_subgraph(start_node_id: int, max_hops: int = 2,
 
             links = conn.execute(sql, params).fetchall()
 
+            valid_neighbors, missing_ids = [], []
             for link_row in links:
                 link = dict(link_row)
                 w = float(link.get("weight") if link.get("weight") is not None else 1.0)
                 if w < min_weight:
                     continue
-
-                src = link["source_id"]
-                tgt = link["target_id"]
+                src, tgt = link["source_id"], link["target_id"]
                 neighbor_id = tgt if src == curr_id else src
                 if neighbor_id == curr_id or neighbor_id in curr_path:
                     continue
-
                 next_weight = round(curr_weight * w, 4)
                 if next_weight < min_weight:
                     continue
-
-                # Normalize link fields for consistency
                 link["relation_type"] = link.get("relation_type") or link.get("relationship_type") or "RELATES_TO"
                 link["relationship_type"] = link["relation_type"]
                 link["weight"] = w
                 link["confidence"] = float(link.get("confidence") if link.get("confidence") is not None else w)
                 collected_links[link["id"]] = link
-
+                valid_neighbors.append((neighbor_id, next_weight))
+                if neighbor_id not in visited_nodes and neighbor_id not in missing_ids:
+                    missing_ids.append(neighbor_id)
+            fetched_rows = {
+                r["id"]: r for r in conn.execute(f"SELECT id, content, node_type, importance_score, timestamp FROM core_memories WHERE id IN ({','.join('?' for _ in missing_ids)})", tuple(missing_ids)).fetchall()  # noqa: S608
+            } if missing_ids else {}
+            for neighbor_id, next_weight in valid_neighbors:
                 if neighbor_id not in visited_weights or next_weight > visited_weights[neighbor_id]:
                     if neighbor_id not in visited_nodes:
-                        nrow = conn.execute(
-                            "SELECT id, content, node_type, importance_score, timestamp FROM core_memories WHERE id = ?",
-                            (neighbor_id,)
-                        ).fetchone()
+                        nrow = fetched_rows.get(neighbor_id)
                         if not nrow:
                             continue
+                        # Found valid unvisited neighbor node in batch lookup
                         visited_nodes[neighbor_id] = {
                             "id": nrow["id"],
                             "content": nrow["content"],
@@ -2187,16 +2259,16 @@ def log_search(query: str, result_count: int, latency_ms: float,
                search_type: str = "hybrid", metadata: dict = None) -> int:
     """Log search query + metrics to search_log table."""
     ensure_tables_exist()
-    meta_json = json.dumps(metadata or {})
+    meta_json, max_rows = json.dumps(metadata or {}), int(CONFIG.get("search_log_max_rows", 5000))
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with get_conn() as conn:
-        cursor = conn.execute(
+        row_id = conn.execute(
             "INSERT INTO search_log (timestamp, query, result_count, latency_ms, search_type, metadata) "
             "VALUES (?, ?, ?, ?, ?, ?)",
             (ts, query, result_count, latency_ms, search_type, meta_json)
-        )
-        conn.commit()
-        return cursor.lastrowid
+        ).lastrowid
+        conn.execute("DELETE FROM search_log WHERE id <= (SELECT MAX(id) - ? FROM search_log)", (max_rows,)) if max_rows > 0 else None; conn.commit()
+        return row_id
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -2825,18 +2897,16 @@ def fuzzy_merge_entities(threshold: float = 0.85) -> int:
         entities = conn.execute(
             "SELECT id, name, mention_count FROM kg_entities ORDER BY mention_count DESC"
         ).fetchall()
-    merges = 0
-    for i, e1 in enumerate(entities):
-        for e2 in entities[i + 1:]:
-            sim = _bigram_similarity(e1["name"], e2["name"])
-            if sim >= threshold:
-                # Merge e2 into e1 (higher mention count wins)
-                if e2["mention_count"] > e1["mention_count"]:
-                    primary, secondary = e2, e1
-                else:
-                    primary, secondary = e1, e2
-                with get_conn() as conn:
-                    # Update relationships
+        merges, deleted_ids = 0, set()
+        for i, e1 in enumerate(entities):
+            if e1["id"] in deleted_ids:
+                continue
+            for e2 in entities[i + 1:]:
+                if e2["id"] not in deleted_ids and _bigram_similarity(e1["name"], e2["name"]) >= threshold:
+                    if e2["mention_count"] > e1["mention_count"]:
+                        primary, secondary = e2, e1
+                    else:
+                        primary, secondary = e1, e2
                     conn.execute(
                         "UPDATE kg_relationships SET source_entity_id = ? WHERE source_entity_id = ?",
                         (primary["id"], secondary["id"])
@@ -2846,8 +2916,10 @@ def fuzzy_merge_entities(threshold: float = 0.85) -> int:
                         (primary["id"], secondary["id"])
                     )
                     conn.execute("DELETE FROM kg_entities WHERE id = ?", (secondary["id"],))
-                    conn.commit()
-                merges += 1
+                    deleted_ids.add(secondary["id"]); merges += 1
+                    if secondary["id"] == e1["id"]:
+                        break
+        conn.commit() if merges > 0 else None
     return merges
 
 
@@ -2946,25 +3018,25 @@ def import_graph(data: str) -> dict:
     ensure_tables_exist()
     try:
         graph = json.loads(data) if isinstance(data, str) else data
-        entity_count = 0
-        rel_count = 0
-        entity_id_map = {}
-        for e in graph.get("entities", []):
-            eid = store_entity(
-                e["name"], e.get("entity_type", "concept"),
-                e.get("description", ""), e.get("metadata")
-            )
-            entity_id_map[e.get("id")] = eid
-            entity_count += 1
-        for r in graph.get("relationships", []):
-            src = entity_id_map.get(r.get("source_entity_id"))
-            tgt = entity_id_map.get(r.get("target_entity_id"))
-            if src and tgt:
-                store_relationship(src, tgt, r.get("relationship_type", "related_to"),
-                                   r.get("confidence", 1.0), r.get("evidence", ""),
-                                   r.get("source_memory_id"), r.get("source_type", "imported"),
-                                   r.get("metadata"))
-                rel_count += 1
+        entity_count, rel_count, entity_id_map, ts = 0, 0, {}, datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with get_conn() as conn:
+            for e in graph.get("entities", []):
+                name, etype, desc = str(e["name"]).strip(), e.get("entity_type") or "concept", e.get("description", "")
+                meta_json = e["metadata"] if isinstance(e.get("metadata"), str) else json.dumps(e.get("metadata") or {})
+                ex = conn.execute("SELECT id, mention_count FROM kg_entities WHERE name = ? AND entity_type = ?", (name, etype)).fetchone()
+                if ex:
+                    conn.execute("UPDATE kg_entities SET mention_count = ?, last_seen = ? WHERE id = ?", (ex["mention_count"] + 1, ts, ex["id"])); eid = ex["id"]
+                else:
+                    eid = conn.execute("INSERT INTO kg_entities (name, entity_type, description, metadata, mention_count, first_seen, last_seen) VALUES (?, ?, ?, ?, 1, ?, ?)", (name, etype, desc, meta_json, ts, ts)).lastrowid
+                entity_id_map[e.get("id")] = eid; entity_count += 1
+            for r in graph.get("relationships", []):
+                src, tgt, rtype, conf = entity_id_map.get(r.get("source_entity_id")), entity_id_map.get(r.get("target_entity_id")), r.get("relationship_type") or "related_to", float(r.get("confidence", 1.0))
+                if src and tgt:
+                    ex_r = conn.execute("SELECT id, confidence FROM kg_relationships WHERE source_entity_id = ? AND target_entity_id = ? AND relationship_type = ?", (src, tgt, rtype)).fetchone()
+                    rmeta = r["metadata"] if isinstance(r.get("metadata"), str) else json.dumps(r.get("metadata") or {})
+                    conn.execute("UPDATE kg_relationships SET confidence = ? WHERE id = ?", (min(1.0, ex_r["confidence"] + conf * (1.0 - ex_r["confidence"])), ex_r["id"])) if ex_r else conn.execute("INSERT INTO kg_relationships (source_entity_id, target_entity_id, relationship_type, confidence, evidence, source_memory_id, source_type, metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (src, tgt, rtype, conf, r.get("evidence", ""), r.get("source_memory_id"), r.get("source_type", "imported"), rmeta))
+                    rel_count += 1
+            conn.commit()
         return {"entities_imported": entity_count, "relationships_imported": rel_count}
     except Exception as e:
         logger.error(f"Graph import failed: {e}")
@@ -3305,9 +3377,9 @@ def delete_session(session_id: str) -> bool:
     """
     ensure_tables_exist()
     with get_conn() as conn:
-        conn.execute("DELETE FROM episodic_journal WHERE session_id = ?", (session_id,))
-        conn.execute("DELETE FROM session_metadata WHERE session_id = ?", (session_id,))
-        conn.commit()
+        eids = [r["id"] for r in conn.execute("SELECT id FROM episodic_journal WHERE session_id = ?", (session_id,)).fetchall()]
+        conn.execute("DELETE FROM episodic_journal WHERE session_id = ?", (session_id,)); conn.execute("DELETE FROM session_metadata WHERE session_id = ?", (session_id,))
+        conn.commit(); [_fts_sync_episodic_delete(conn, eid) for eid in eids]
     return True
 
 
@@ -3335,12 +3407,12 @@ def store_episodic(summary: str, session_id: str = None,
             (ts, session_id, summary, tags_json, importance, meta_json)
         )
         eid = cursor.lastrowid
-        conn.commit()
-        # Update session entry count
+        # Update session entry count inside the same transaction
         conn.execute(
             "UPDATE session_metadata SET entry_count = entry_count + 1 WHERE session_id = ?",
             (session_id,)
         )
+        conn.commit()
         # FTS sync (inside with block while conn is open)
         _fts_sync_episodic_insert(conn, eid, summary)
     return eid
@@ -3543,10 +3615,10 @@ def global_search(query: str, top_k: int = 5, include_keywords: bool = True) -> 
     # Include keyword results if requested
     if include_keywords:
         with get_conn() as conn:
-            core_rows = conn.execute(
-                "SELECT id, content FROM core_memories WHERE INSTR(LOWER(content), LOWER(?)) > 0 LIMIT ?",
-                (query, top_k)
-            ).fetchall()
+            from vault.search import _sanitize_fts_query; safe_q = _sanitize_fts_query(query)
+            core_rows = conn.execute("SELECT rowid AS id, content FROM core_memories_fts WHERE core_memories_fts MATCH ? LIMIT ?", (safe_q, top_k)).fetchall() if safe_q and _FTS_SYNC_ENABLED else []
+            if not core_rows:
+                core_rows = conn.execute("SELECT id, content FROM core_memories WHERE INSTR(LOWER(content), LOWER(?)) > 0 LIMIT ?", (query, top_k)).fetchall()
             for r in core_rows:
                 if not any(existing["id"] == r["id"] and existing["source"] == "core" for existing in results):
                     results.append({"source": "core_keyword", "id": r["id"], "content": r["content"], "score": 0.5})
@@ -3603,22 +3675,22 @@ def get_persona_leaderboard(limit: int = 10) -> list:
     ensure_tables_exist()
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT persona_a AS persona FROM persona_votes "
-            "UNION SELECT persona_b AS persona FROM persona_votes"
+            "WITH personas AS ("
+            "  SELECT persona_a AS persona FROM persona_votes "
+            "  UNION "
+            "  SELECT persona_b AS persona FROM persona_votes"
+            ") "
+            "SELECT p.persona AS persona, "
+            "       COUNT(v.id) AS total, "
+            "       SUM(CASE WHEN v.winner = p.persona THEN 1 ELSE 0 END) AS wins "
+            "FROM personas p "
+            "JOIN persona_votes v ON (v.persona_a = p.persona OR v.persona_b = p.persona) "
+            "GROUP BY p.persona"
         ).fetchall()
-    leaderboard = {}
-    for r in rows:
-        persona = r["persona"]
-        with get_conn() as conn:
-            total = conn.execute(
-                "SELECT COUNT(*) AS c FROM persona_votes WHERE persona_a = ? OR persona_b = ?",
-                (persona, persona)
-            ).fetchone()["c"]
-            wins = conn.execute(
-                "SELECT COUNT(*) AS c FROM persona_votes WHERE winner = ?",
-                (persona,)
-            ).fetchone()["c"]
-        leaderboard[persona] = {"persona": persona, "wins": wins, "total": total}
+    leaderboard = {
+        r["persona"]: {"persona": r["persona"], "wins": int(r["wins"] or 0), "total": int(r["total"] or 0)}
+        for r in rows
+    }
     return sorted(leaderboard.values(), key=lambda x: x["wins"] / max(x["total"], 1), reverse=True)[:limit]
 
 

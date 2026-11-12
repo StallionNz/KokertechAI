@@ -1,5 +1,6 @@
 """cli.formatting — Rich console output helpers for KokertechAI CLI (50+ functions)."""
 
+import io
 import logging
 import os
 import re
@@ -65,42 +66,70 @@ _PRESET_THEMES = {
     }),
 }
 
+class SafeConsole(Console):
+    """Console that survives closed stdout file descriptors under test runners."""
+
+    def _write_buffer(self) -> None:
+        try:
+            super()._write_buffer()
+        except (ValueError, OSError):
+            # graceful fallback: redirect to in-memory buffer for this flush without permanently mutating self.file
+            orig_file = self._file
+            self.file = io.StringIO()
+            try:
+                super()._write_buffer()
+            except (ValueError, OSError):
+                # graceful fallback: discard buffer if fallback write fails
+                del self._buffer[:]
+            finally:
+                self._file = orig_file
+
+
 _current_theme = "dark"
-console = Console(theme=_PRESET_THEMES["dark"], highlight=False)
+console = SafeConsole(theme=_PRESET_THEMES["dark"], highlight=False)
 
 
 def switch_theme(name: str) -> None:
     global console, _current_theme
     theme = _PRESET_THEMES.get(name, _PRESET_THEMES["dark"])
-    console = Console(theme=theme, highlight=False)
+    console = SafeConsole(theme=theme, highlight=False)
     _current_theme = name
+
+
+def _ensure_live_console() -> SafeConsole:
+    global console
+    if console is None or getattr(getattr(console, "file", None), "closed", False):
+        theme = _PRESET_THEMES.get(_current_theme, _PRESET_THEMES["dark"])
+        console = SafeConsole(theme=theme, highlight=False)
+    return console
 
 
 # ── Basic output ──
 
 def print_system(msg: str) -> None:
-    console.print(f"[system]{msg}[/system]")
+    _ensure_live_console().print(f"[system]{msg}[/system]")
 
 
 def print_error(msg: str) -> None:
-    console.print(f"[error]ERROR: {msg}[/error]")
+    _ensure_live_console().print(f"[error]ERROR: {msg}[/error]")
 
 
 def print_success(msg: str) -> None:
-    console.print(f"[success]✓ {msg}[/success]")
+    _ensure_live_console().print(f"[success]✓ {msg}[/success]")
 
 
 def print_user(msg: str, turn_num: int = 0) -> None:
     ts = datetime.now().strftime("%H:%M:%S")
     num_part = f"[timestamp]{turn_num}[/timestamp] " if turn_num else ""
-    console.print(f"\n{num_part}[timestamp][{ts}][/timestamp] [user]You:[/user] {msg}")
+    _ensure_live_console().print(f"\n{num_part}[timestamp][{ts}][/timestamp] [user]You:[/user] {msg}")
 
 
 def print_thinking(text: str, animated: bool = False) -> None:
     if not text.strip():
         return
+    live_console = _ensure_live_console()
     if animated:
-        with console.status("[thinking]Thinking...[/thinking]", spinner="dots"):
+        with live_console.status("[thinking]Thinking...[/thinking]", spinner="dots"):
             pass  # spinner only, text displayed after in print_response
     panel = Panel(
         Text(text, style="thinking"),
@@ -108,7 +137,7 @@ def print_thinking(text: str, animated: bool = False) -> None:
         border_style="dim",
         padding=(0, 1),
     )
-    console.print(panel)
+    live_console.print(panel)
 
 
 def print_response(text: str) -> None:

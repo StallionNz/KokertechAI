@@ -106,7 +106,7 @@ class SettingsCacheService:
 
     def load_user_profile(
         self,
-        cached_json_reader,
+        cached_json_reader=None,
         workspace: Optional[str] = None,
     ) -> str:
         """Load user_identity.json with TTL cache (returns formatted string).
@@ -115,9 +115,10 @@ class SettingsCacheService:
         -- the facade passes its own ``_read_cached_json`` (which tests
         patch). Mirrors ``ContextService.load_user_profile`` semantics.
         """
+        reader = cached_json_reader if cached_json_reader is not None else self.read_cached_json
         base = workspace if workspace is not None else self.workspace
         pil_path = os.path.join(base, "user_identity.json")
-        data = cached_json_reader(pil_path)
+        data = reader(pil_path)
         if not data:
             return _DEFAULT_PROFILE
         return (
@@ -127,7 +128,7 @@ class SettingsCacheService:
 
     def load_target_model(
         self,
-        cached_json_reader,
+        cached_json_reader=None,
         last_loaded_model: Optional[str] = None,
         workspace: Optional[str] = None,
     ) -> tuple:
@@ -145,6 +146,7 @@ class SettingsCacheService:
         (tests set ``ctrl._last_loaded_model`` directly).
         """
         import config
+        reader = cached_json_reader if cached_json_reader is not None else self.read_cached_json
         base = workspace if workspace is not None else self.workspace
         # config.SETTINGS_PATH is the canonical settings file ONLY for the
         # default workspace; any custom workspace resolves to its own file.
@@ -159,7 +161,7 @@ class SettingsCacheService:
             settings_path = getattr(config, "SETTINGS_PATH", os.path.join(base, "app_settings.json"))
         else:
             settings_path = os.path.join(base, "app_settings.json")
-        data = cached_json_reader(settings_path)
+        data = reader(settings_path)
         if not data:
             return _DEFAULT_MODEL, last_loaded_model
         new_model = data.get("model_name", _DEFAULT_MODEL)

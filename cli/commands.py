@@ -76,7 +76,7 @@ def dispatch(user_input: str, context: dict) -> bool:
     if handler:
         try:
             return handler(args, context)
-        except Exception as e:
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError) as e:
             print_error(f"Command '{cmd}' failed: {e}")
             return True
 
@@ -539,6 +539,16 @@ def cmd_web(args: str, context: dict) -> bool:
     if not url.startswith("http"):
         url = "https://" + url
 
+    from config import CONFIG
+    if not CONFIG.get("allow_local_web_fetch", False):
+        try:
+            from plugins.fetch_web import _is_private_or_loopback_url
+            if _is_private_or_loopback_url(url):
+                print_error(f"Security Exception: Fetching internal, loopback, or private address ({url}) is blocked.")
+                return True
+        except ImportError as err:
+            logger.debug(f"fetch_web SSRF helper unavailable: {err}")
+
     try:
         import urllib.request
         import urllib.error
@@ -569,7 +579,17 @@ def cmd_web(args: str, context: dict) -> bool:
 
 @register("/scan")
 def cmd_scan(args: str, context: dict) -> bool:
-    target = args.strip() or context.get("workspace", ".")
+    from config import is_within_workspace
+    ws = os.path.abspath(context.get("workspace", "."))
+    raw_target = args.strip()
+    target = (
+        os.path.abspath(raw_target)
+        if (raw_target and os.path.isabs(raw_target))
+        else (os.path.abspath(os.path.join(ws, raw_target)) if raw_target else ws)
+    )
+    if not is_within_workspace(os.path.realpath(target), ws):
+        print_error("Security Exception: Target outside workspace")
+        return True
 
     def _tree(dirpath: str, prefix: str = "", max_depth: int = 3, depth: int = 0) -> list:
         if depth > max_depth:
@@ -583,9 +603,11 @@ def cmd_scan(args: str, context: dict) -> bool:
             if entry.startswith(".") or entry == "__pycache__":
                 continue
             full = os.path.join(dirpath, entry)
+            if not is_within_workspace(os.path.realpath(full), ws):
+                continue
             is_last = i == len(entries) - 1
             connector = "└── " if is_last else "├── "
-            if os.path.isdir(full):
+            if os.path.isdir(full) and not os.path.islink(full):
                 lines.append(f"{prefix}{connector}{entry}/")
                 sub_prefix = prefix + ("    " if is_last else "│   ")
                 lines.extend(_tree(full, sub_prefix, max_depth, depth + 1))
@@ -1431,9 +1453,17 @@ def cmd_pipe(args: str, context: dict) -> bool:
     # system); there is no untrusted input path. Do NOT "fix" to list-args:
     # that silently breaks /pipe ls | grep x. Ruff S602 remains baselined.
     try:
+        from docker_sandbox import _scrubbed_env
+        pipe_env = _scrubbed_env()
+    except ImportError:
+        pipe_env = {
+            k: v for k, v in os.environ.items()
+            if not any(m in k.upper() for m in ("API_KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "PRIVATE_KEY"))
+        }
+    try:
         output = subprocess.check_output(
             args, shell=True, text=True, timeout=30, stderr=subprocess.STDOUT,
-            cwd=context.get("workspace", "."))
+            cwd=context.get("workspace", "."), env=pipe_env)
     except subprocess.TimeoutExpired:
         print_error("Command timed out (30s)")
         return True
@@ -1664,6 +1694,13 @@ def cmd_workflow(args: str, context: dict) -> bool:
         return True
     if not sub.endswith(".yaml") and not sub.endswith(".yml"):
         sub += ".yaml"
+    from config import is_within_workspace
+    ws = os.path.abspath(context.get("workspace", "."))
+    cand_path = os.path.abspath(sub) if os.path.isabs(sub) else os.path.abspath(os.path.join(ws, sub))
+    wf_dir = os.path.abspath(getattr(engine, "workflows_dir", os.path.join(ws, "workflows")))
+    if not is_within_workspace(os.path.realpath(cand_path), ws) and not is_within_workspace(os.path.realpath(cand_path), wf_dir):
+        print_error("Security Exception: Workflow path outside workspace")
+        return True
     try:
         result = engine.execute(sub)
         if result.get("ok"):

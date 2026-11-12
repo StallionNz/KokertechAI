@@ -191,14 +191,32 @@ def verify_copied(snapshot_dir, source_root, files):
 # the BACKUP direction tolerates torn writes because we re-verify post-copy).
 # --------------------------------------------------------------------------
 def apply_copy(snapshot_dir, source_root, files, verbose):
-    """Copy each file into snapshot_dir. Returns list of (rel, err) failures."""
+    """Copy each file into snapshot_dir. Returns list of (rel, err) failures.
+
+    ``.db`` files are copied through SQLite's online backup API rather than
+    ``shutil.copy2``: a live WAL-mode database copied as plain bytes can miss
+    uncheckpointed transactions and restore torn. The backup API takes a
+    consistent snapshot of the database as seen by the running process.
+    """
     failures = []
     for p in files:
         rel = str(p.relative_to(source_root)).replace("\\", "/")
         tgt = snapshot_dir / rel
         try:
             tgt.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(str(p), str(tgt))
+            if p.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
+                import sqlite3
+
+                src_conn = sqlite3.connect(str(p), timeout=15.0)
+                dst_conn = sqlite3.connect(str(tgt), timeout=15.0)
+                try:
+                    with dst_conn:
+                        src_conn.backup(dst_conn)
+                finally:
+                    dst_conn.close()
+                    src_conn.close()
+            else:
+                shutil.copy2(str(p), str(tgt))
             if verbose:
                 print("  OK   " + rel)
         except Exception as e:

@@ -96,14 +96,17 @@ def cmd_stats(args: str, context: dict) -> bool:
 
 @default_registry.register("/changelog")
 def cmd_changelog(args: str, context: dict) -> bool:
-    """Display latest release notes from docs/CHANGELOG.md."""
-    cl_path = os.path.join(context.get("workspace", "."), "docs", "CHANGELOG.md")
+    """Display latest release notes from CHANGELOG.md."""
+    ws = context.get("workspace", ".")
+    cl_path = os.path.join(ws, "CHANGELOG.md")
+    if not os.path.isfile(cl_path):
+        cl_path = os.path.join(ws, "docs", "CHANGELOG.md")
     try:
         with open(cl_path, "r", encoding="utf-8") as f:
             lines = f.readlines()
         print_changelog(lines[:100])
-    except FileNotFoundError:
-        print_error("docs/CHANGELOG.md not found")
+    except (FileNotFoundError, OSError):
+        print_error("CHANGELOG.md not found")
     return True
 
 

@@ -111,9 +111,19 @@ def _register_route(app, cmd, plugin_fn):
     @app.route(f"/webhook/{cmd}", methods=["POST"])
     @functools.wraps(wrapper_target)
     def _webhook_handler():
+        import os
+        import secrets
+        from config import CONFIG
         from flask import request, jsonify
         import plugin_registry
         pr = plugin_registry.registry
+
+        expected = str(CONFIG.get("web_api_token") or os.environ.get("KOKERTECH_WEB_TOKEN", "")).strip()
+        if expected:
+            auth_header = request.headers.get("Authorization", "").strip()
+            token = auth_header[7:].strip() if auth_header.startswith("Bearer ") else request.headers.get("X-API-Key", "").strip()
+            if not secrets.compare_digest(token, expected):
+                return jsonify({"ok": False, "error": "Unauthorized: invalid or missing bearer token"}), 401
 
         if not pr.is_enabled(cmd):
             return jsonify({"ok": False, "error": f"Plugin '{cmd}' is disabled"}), 403
@@ -256,6 +266,17 @@ def register_fastapi(fastapi_app):
 
             def _make_handler(command_name, func):
                 async def _handler(request: Request):
+                    import os
+                    import secrets
+                    from config import CONFIG
+
+                    expected = str(CONFIG.get("web_api_token") or os.environ.get("KOKERTECH_WEB_TOKEN", "")).strip()
+                    if expected:
+                        auth_header = request.headers.get("Authorization", "").strip()
+                        token = auth_header[7:].strip() if auth_header.startswith("Bearer ") else request.headers.get("X-API-Key", "").strip()
+                        if not secrets.compare_digest(token, expected):
+                            return JSONResponse({"ok": False, "error": "Unauthorized: invalid or missing bearer token"}, status_code=401)
+
                     if not pr.is_enabled(command_name):
                         return JSONResponse({"ok": False, "error": f"Plugin '{command_name}' is disabled"}, status_code=403)
                     try:

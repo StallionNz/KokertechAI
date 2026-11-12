@@ -70,7 +70,7 @@ def handle_ai_intent(intent_json):
             # file handling below (action still served).
             pass
 
-    norm_root = os.path.normcase(os.path.abspath(WORKSPACE_DIR))
+    norm_root = os.path.normcase(os.path.realpath(WORKSPACE_DIR))
 
     # ── Direct file operations ──────────────────────────────────
     if action == "CREATE_FOLDER":
@@ -79,7 +79,7 @@ def handle_ai_intent(intent_json):
             return "Missing 'path' in CREATE_FOLDER intent"
         raw_str = str(path).strip()
         full_path = os.path.abspath(raw_str) if os.path.isabs(raw_str) else os.path.abspath(os.path.join(WORKSPACE_DIR, raw_str.lstrip("\\/")))
-        if not is_within_workspace(full_path, WORKSPACE_DIR) or os.path.normcase(full_path) == norm_root:
+        if not is_within_workspace(full_path, WORKSPACE_DIR) or os.path.normcase(os.path.realpath(full_path)) == norm_root:
             return f"Security Exception: Target path is outside workspace or is workspace root: {path}"
         try:
             os.makedirs(full_path, exist_ok=True)
@@ -94,7 +94,7 @@ def handle_ai_intent(intent_json):
             return "Missing 'filename' in WRITE_FILE intent"
         raw_str = str(filename).strip()
         full_path = os.path.abspath(raw_str) if os.path.isabs(raw_str) else os.path.abspath(os.path.join(WORKSPACE_DIR, raw_str.lstrip("\\/")))
-        if not is_within_workspace(full_path, WORKSPACE_DIR) or os.path.normcase(full_path) == norm_root:
+        if not is_within_workspace(full_path, WORKSPACE_DIR) or os.path.normcase(os.path.realpath(full_path)) == norm_root:
             return f"Security Exception: Target path is outside workspace or is workspace root: {filename}"
         try:
             parent_dir = pathlib.Path(full_path).parent
@@ -111,7 +111,7 @@ def handle_ai_intent(intent_json):
             return "Missing 'filename' in READ_FILE intent"
         raw_str = str(filename).strip()
         full_path = os.path.abspath(raw_str) if os.path.isabs(raw_str) else os.path.abspath(os.path.join(WORKSPACE_DIR, raw_str.lstrip("\\/")))
-        if not is_within_workspace(full_path, WORKSPACE_DIR) or os.path.normcase(full_path) == norm_root:
+        if not is_within_workspace(full_path, WORKSPACE_DIR) or os.path.normcase(os.path.realpath(full_path)) == norm_root:
             return f"Security Exception: Target path is outside workspace or is workspace root: {filename}"
         if not os.path.exists(full_path):
             return f"File not found: {filename}"
@@ -128,7 +128,7 @@ def handle_ai_intent(intent_json):
             return "Missing 'path' in DELETE_FILE intent"
         raw_str = str(path).strip()
         full_path = os.path.abspath(raw_str) if os.path.isabs(raw_str) else os.path.abspath(os.path.join(WORKSPACE_DIR, raw_str.lstrip("\\/")))
-        if not is_within_workspace(full_path, WORKSPACE_DIR) or os.path.normcase(full_path) == norm_root:
+        if not is_within_workspace(full_path, WORKSPACE_DIR) or os.path.normcase(os.path.realpath(full_path)) == norm_root:
             return f"Security Exception: Target path is outside workspace or is workspace root: {path}"
         if not os.path.exists(full_path):
             return f"File not found: {path}"

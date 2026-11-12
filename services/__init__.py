@@ -87,6 +87,11 @@ from services.prompt_pipeline import (
     PromptPipeline,
     ToolSchemaFilter,
 )
+from services.template_service import (
+    TemplateEngine,
+    get_template_engine,
+    _reset_template_engine,
+)
 
 # L99 Sprint 3 modularization: ServiceRegistry + get_services used to live in
 # a top-level services.py module that was shadowed by this services/
@@ -133,5 +138,8 @@ __all__ = [
     "PersonaFilter",
     "MemoryFilter",
     "ToolSchemaFilter",
+    "TemplateEngine",
+    "get_template_engine",
+    "_reset_template_engine",
 ]
 

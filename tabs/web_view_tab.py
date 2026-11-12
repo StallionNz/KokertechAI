@@ -258,7 +258,7 @@ class WebViewTabMixin:
     # ── Web server lifecycle ──
 
     def _start_web_server(self):
-        """Start the Flask web server as a managed subprocess."""
+        """Start the Flask/FastAPI web server as a managed subprocess or in-process thread when frozen."""
         with self._web_server_lock:
             if self._web_server_proc is not None and self._web_server_proc.poll() is None:
                 self.web_status_lbl.setText("⚠ Already running")
@@ -269,19 +269,55 @@ class WebViewTabMixin:
             script_fastapi = os.path.normpath(os.path.join(root_dir, "kokerpro_fastapi.py"))
             script_flask = os.path.normpath(os.path.join(root_dir, "kokerpro_web.py"))
             script_path = script_fastapi if os.path.exists(script_fastapi) else script_flask
+            is_frozen = getattr(sys, "frozen", False)
 
-            if not os.path.exists(script_path):
+            if not is_frozen and not os.path.exists(script_path):
                 self.web_status_lbl.setText("❌ Web server script not found")
                 self.web_page_status.setText(f"Missing: {script_path}")
                 return
 
             try:
-                self._web_server_proc = subprocess.Popen(  # noqa: S603
-                    [sys.executable, script_path, "--port", str(port)],
-                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
+                if is_frozen:
+                    import threading
+                    import uvicorn
+                    import kokerpro_fastapi
+
+                    cfg = uvicorn.Config(
+                        kokerpro_fastapi.app, host="127.0.0.1", port=int(port), log_level="warning"
+                    )
+                    srv = uvicorn.Server(cfg)
+                    th = threading.Thread(target=srv.run, daemon=True)
+                    th.start()
+
+                    class _InProcessWebHandle:
+                        def __init__(self, server, thread):
+                            self._server = server
+                            self._thread = thread
+                            self.pid = os.getpid()
+
+                        def poll(self):
+                            if self._server.should_exit or not self._thread.is_alive():
+                                return 0
+                            return None
+
+                        def terminate(self):
+                            self._server.should_exit = True
+
+                        def wait(self, timeout=None):
+                            self._thread.join(timeout=timeout)
+                            return 0
+
+                        def kill(self):
+                            self._server.should_exit = True
+
+                    self._web_server_proc = _InProcessWebHandle(srv, th)
+                else:
+                    self._web_server_proc = subprocess.Popen(  # noqa: S603
+                        [sys.executable, script_path, "--port", str(port)],
+                        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
                 self.web_status_lbl.setText(f"▶ Starting on :{port}")
                 self.web_status_lbl.setStyleSheet(
                     "font-size: 10pt; color: #F59E0B; font-weight: bold;"
@@ -297,7 +333,7 @@ class WebViewTabMixin:
                 QTimer.singleShot(1500, self._load_web_view)
                 self._server_poll_timer.start()
 
-            except (OSError, subprocess.SubprocessError) as e:
+            except (OSError, subprocess.SubprocessError, ImportError, RuntimeError) as e:
                 self.web_status_lbl.setText("❌ Failed to start")
                 self.web_page_status.setText(f"Error: {e}")
                 logger.error(f"Failed to start web server: {e}")

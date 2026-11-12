@@ -43,7 +43,16 @@ def execute(intent_json):
         return f"❌ Invalid line range: start_line ({start_line}) cannot be greater than end_line ({end_line})."
 
     # Strip leading slashes to prevent absolute path override hacks
-    full_path = os.path.abspath(os.path.join(WORKSPACE_DIR, raw_path.lstrip("\\/")))
+    raw_stem = os.path.splitext(os.path.basename(str(raw_path).rstrip("\\/")))[0].upper()
+    full_path = os.path.realpath(os.path.abspath(os.path.join(WORKSPACE_DIR, raw_path.lstrip("\\/"))))
+    full_stem = os.path.splitext(os.path.basename(full_path))[0].upper()
+    _reserved_devices = {
+        "CON", "PRN", "AUX", "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+    if raw_stem in _reserved_devices or full_stem in _reserved_devices:
+        return "❌ Security Exception: Target path is a reserved Windows device name."
 
     # Critical Security Gate: Prevent path traversal (e.g., ../../../Windows/System32)
     if not is_within_workspace(full_path, WORKSPACE_DIR):

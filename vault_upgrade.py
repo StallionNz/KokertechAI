@@ -11,6 +11,7 @@ Both share the same audit-before-mutate pattern via utils.log_scanner.
 """
 
 import os
+import shutil
 import sqlite3
 
 from config import CONFIG
@@ -37,6 +38,17 @@ def upgrade_schema():
     # ── Audit ────────────────────────────────────────────────────
     warning_count = scan_execution_log(LOG_FILE, logger)
 
+    # ── Snapshot before mutating ─────────────────────────────────
+    # ALTER TABLE is not reversible; keep one point-in-time copy so a failed
+    # or unwanted upgrade can be restored without hand-recovering the vault.
+    if os.path.isfile(db_path):
+        backup_path = db_path + ".pre_upgrade.bak"
+        try:
+            shutil.copy2(db_path, backup_path)
+            logger.info(f"Pre-upgrade snapshot written: {backup_path}")
+        except OSError as exc:
+            logger.warning(f"Pre-upgrade snapshot failed (continuing): {exc}")
+
     # ── Mutate ───────────────────────────────────────────────────
     conn = sqlite3.connect(db_path, timeout=15.0)
     try:
@@ -55,6 +67,9 @@ def upgrade_schema():
             except sqlite3.OperationalError:
                 pass  # column already exists
 
+        # Record the schema revision so future migrations can detect this
+        # state instead of re-running ALTER TABLE blindly.
+        cursor.execute("PRAGMA user_version = 3")
         conn.commit()
         logger.ok(
             f"Schema expansion complete: added last_accessed, metadata, tags "

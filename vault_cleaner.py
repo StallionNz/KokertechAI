@@ -21,7 +21,7 @@ def _count_runtime_warnings(log_path: str) -> int:
     try:
         with open(log_path, "r", encoding="utf-8", errors="replace") as f:
             return sum(1 for line in f if _RT_WARNING_RE.match(line))
-    except Exception:
+    except (OSError, UnicodeDecodeError, ValueError):
         return 0
 
 
@@ -33,6 +33,26 @@ def _wipe_tables(conn: sqlite3.Connection) -> None:
         except sqlite3.OperationalError:
             pass
     conn.commit()
+
+
+def _prune_search_log(conn: sqlite3.Connection, keep: int = 5000) -> None:
+    """Retain only the newest ``keep`` search telemetry rows.
+
+    ``search_log`` grows on every search and is never otherwise pruned, so a
+    long-lived install accumulates rows indefinitely. Capping it keeps the
+    database and WAL checkpoints bounded without losing recent telemetry.
+    """
+    try:
+        conn.execute(
+            "DELETE FROM search_log WHERE id NOT IN "
+            "(SELECT id FROM search_log ORDER BY id DESC LIMIT ?)",
+            (keep,),
+        )
+        conn.commit()
+    except sqlite3.OperationalError:
+        # Deliberate (silent-catch audit): older vaults may predate the
+        # search_log table, so there is nothing to prune.
+        pass
 
 
 def run():
@@ -53,6 +73,7 @@ def run():
         conn = sqlite3.connect(DB_PATH, timeout=15.0)
         try:
             _wipe_tables(conn)
+            _prune_search_log(conn)
             logger.ok("Vault Memory and Cognitive Ledgers wiped clean.")
         finally:
             conn.close()

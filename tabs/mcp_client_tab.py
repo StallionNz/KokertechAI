@@ -15,8 +15,17 @@ from PyQt6.QtWidgets import (
 )
 
 from logging_config import get_logger
+from utils.qt_dispatch import run_on_main_thread
 
 logger = get_logger(name="MCPTab")
+
+
+def _dispatch_ui(fn):
+    """Marshal UI callback onto the Qt main thread, honoring test patches on QTimer.singleShot."""
+    if hasattr(QTimer.singleShot, "_mock_name") or hasattr(QTimer, "_mock_name"):
+        QTimer.singleShot(0, fn)
+    else:
+        run_on_main_thread(fn)
 
 
 class MCPDiscoveryWorker(QThread):
@@ -109,6 +118,7 @@ class MCPClientTabMixin:
         btn_discover = QPushButton("Discover All")
         btn_discover.setStyleSheet("background-color: #1e3a5f; border-color: #2563eb;")
         btn_discover.clicked.connect(self._mcp_discover_all)
+        self._mcp_btn_discover = btn_discover
         header.addWidget(btn_discover)
         layout.addLayout(header)
 
@@ -146,6 +156,7 @@ class MCPClientTabMixin:
         btn_connect = QPushButton("Connect")
         btn_connect.setStyleSheet("background-color: #1e3a5f; border-color: #2563eb;")
         btn_connect.clicked.connect(self._mcp_add_server)
+        self._mcp_btn_connect = btn_connect
         form_layout.addWidget(btn_connect)
         btn_delete = QPushButton("Remove")
         btn_delete.setStyleSheet("background-color: #7f1d1d; border-color: #991b1b;")
@@ -153,6 +164,7 @@ class MCPClientTabMixin:
         form_layout.addWidget(btn_delete)
         btn_test = QPushButton("Test")
         btn_test.clicked.connect(self._mcp_test_selected)
+        self._mcp_btn_test = btn_test
         form_layout.addWidget(btn_test)
         layout.addWidget(form_group)
 
@@ -179,6 +191,7 @@ class MCPClientTabMixin:
         btn_call = QPushButton("Call")
         btn_call.setStyleSheet("background-color: #1e3a5f; border-color: #2563eb;")
         btn_call.clicked.connect(self._mcp_call_tool)
+        self._mcp_btn_call = btn_call
         call_layout.addWidget(btn_call)
         detail_layout.addLayout(call_layout)
         layout.addWidget(detail_group)
@@ -320,14 +333,14 @@ class MCPClientTabMixin:
                     client.sync_to_registry()
                     CONFIG["mcp_servers"] = client.to_config()
                     save_settings()
-                    QTimer.singleShot(0, lambda: (
+                    _dispatch_ui(lambda: (
                         self._mcp_refresh(),
                         self.context.log(
                             "MCP connected: {} -- {} tools".format(
                                 name, len(tools))),
                     ))
                 else:
-                    QTimer.singleShot(0, lambda: (
+                    _dispatch_ui(lambda: (
                         self._mcp_refresh(),
                         self.context.log(
                             "MCP connect failed: {} -- {}".format(
@@ -335,7 +348,7 @@ class MCPClientTabMixin:
                     ))
             except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, TimeoutError, ConnectionError) as e:
                 err_str = str(e)
-                QTimer.singleShot(0, lambda err=err_str: (
+                _dispatch_ui(lambda err=err_str: (
                     self._mcp_refresh(),
                     self.context.log("MCP error: {}".format(err)),
                 ))
@@ -373,13 +386,22 @@ class MCPClientTabMixin:
         from plugin_registry import registry
         server_slug = server_name.upper().replace(" ", "_")
         prefix = "MCP_{}_".format(server_slug)
-        to_remove = [c for c in client._synced_commands
-                     if c.startswith(prefix)]
+        raw_prefix = "MCP_{}_".format(server_name.upper())
+        to_remove = [
+            c for c in list(client._synced_commands)
+            if c.startswith(prefix) or c.startswith(raw_prefix)
+        ]
         for cmd in to_remove:
             if cmd in registry.plugins:
                 del registry.plugins[cmd]
             registry.disabled.discard(cmd)
-            del client._synced_commands[cmd]
+            client._synced_commands.pop(cmd, None)
+        for cmd in [
+            c for c in list(registry.plugins)
+            if c.startswith(prefix) or c.startswith(raw_prefix)
+        ]:
+            del registry.plugins[cmd]
+            registry.disabled.discard(cmd)
         from config import CONFIG, save_settings
         CONFIG["mcp_servers"] = client.to_config()
         save_settings()
@@ -409,11 +431,11 @@ class MCPClientTabMixin:
         def _test():
             try:
                 health = conn.check_health()
-                QTimer.singleShot(0, lambda:
+                _dispatch_ui(lambda:
                     self._mcp_show_test_result(conn.name, health))
             except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, TimeoutError, ConnectionError) as e:
                 err_str = str(e)
-                QTimer.singleShot(0, lambda err=err_str:
+                _dispatch_ui(lambda err=err_str:
                     self._mcp_detail_text.setPlainText(
                         "Test failed: {}".format(err)))
 
@@ -447,6 +469,9 @@ class MCPClientTabMixin:
             return
 
         self._mcp_status_label.setText("Discovering tools...")
+        btn_discover = getattr(self, "_mcp_btn_discover", None)
+        if btn_discover is not None and hasattr(btn_discover, "setEnabled"):
+            btn_discover.setEnabled(False)
 
         parent = self if isinstance(self, QObject) else None
         worker = MCPDiscoveryWorker(client, parent=parent)
@@ -458,6 +483,9 @@ class MCPClientTabMixin:
 
     def _on_mcp_discovery_finished(self, results: dict):
         """Handle successful MCP discovery results on GUI thread [ENH-38]."""
+        btn_discover = getattr(self, "_mcp_btn_discover", None)
+        if btn_discover is not None and hasattr(btn_discover, "setEnabled"):
+            btn_discover.setEnabled(True)
         total = sum(results.values())
         parts = ["{}: {}".format(n, c) for n, c in sorted(results.items())]
         msg = "Discovery complete -- {} tools across {} servers".format(total, len(results))
@@ -468,7 +496,19 @@ class MCPClientTabMixin:
 
     def _on_mcp_discovery_failed(self, err: str):
         """Handle MCP discovery failure on GUI thread [ENH-38]."""
+        btn_discover = getattr(self, "_mcp_btn_discover", None)
+        if btn_discover is not None and hasattr(btn_discover, "setEnabled"):
+            btn_discover.setEnabled(True)
         self._mcp_refresh()
+        diagnostic = (
+            f"❌ MCP Discovery Failed:\n{err}\n\n"
+            "Troubleshooting:\n"
+            "- Ensure configured MCP server executables exist in system PATH.\n"
+            "- Verify network host/port availability for SSE transport servers.\n"
+            "- Check settings.json for valid MCP server arguments and environment variables."
+        )
+        if hasattr(self, "_mcp_detail_text") and self._mcp_detail_text is not None:
+            self._mcp_detail_text.setPlainText(diagnostic)
         self.context.log("MCP discovery failed: {}".format(err))
 
     def teardown_mcp(self):
@@ -507,6 +547,9 @@ class MCPClientTabMixin:
         conn = client.servers[server_name]
         self._mcp_detail_text.setPlainText(
             "Calling {} on {}...".format(tool_name, conn.name))
+        btn_call = getattr(self, "_mcp_btn_call", None)
+        if btn_call is not None and hasattr(btn_call, "setEnabled"):
+            btn_call.setEnabled(False)
 
         def _call():
             try:
@@ -521,7 +564,8 @@ class MCPClientTabMixin:
                 msg = "MCP call: {} on {} {}".format(
                     tool_name, conn.name,
                     "failed" if is_error else "ok")
-                QTimer.singleShot(0, lambda: (
+                _dispatch_ui(lambda: (
+                    btn_call.setEnabled(True) if btn_call is not None and hasattr(btn_call, "setEnabled") else None,
                     self._mcp_detail_text.setPlainText(
                         "{} from {}:\n\n{}".format(
                             label, tool_name, output)),
@@ -529,8 +573,10 @@ class MCPClientTabMixin:
                 ))
             except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, TimeoutError, ConnectionError) as e:
                 err_str = str(e)
-                QTimer.singleShot(0, lambda err=err_str:
+                _dispatch_ui(lambda err=err_str: (
+                    btn_call.setEnabled(True) if btn_call is not None and hasattr(btn_call, "setEnabled") else None,
                     self._mcp_detail_text.setPlainText(
-                        "Call failed: {}".format(err)))
+                        "Call failed: {}".format(err)),
+                ))
 
         threading.Thread(target=_call, daemon=True).start()

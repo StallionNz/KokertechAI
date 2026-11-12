@@ -515,13 +515,13 @@ def run_agent_team(
     results: Dict[str, str] = {}
 
     if parallel:
-        threads = []
+        threads, active = [], True
         lock = threading.Lock()
 
         def _run_agent(agent: SubAgent):
             result = agent.execute(task)
             with lock:
-                results[agent.persona] = result
+                if active: results[agent.persona] = result
 
         for agent in agents:
             t = threading.Thread(target=_run_agent, args=(agent,), daemon=True)
@@ -530,10 +530,10 @@ def run_agent_team(
 
         for t in threads:
             t.join(timeout=120)
+        with lock: active = False; return dict(results)
     else:
         for agent in agents:
             results[agent.persona] = agent.execute(task)
-
     return results
 
 
@@ -631,7 +631,7 @@ def _keyword_detect_intent(text: str) -> str:
 
     # Code / editing tasks -> Coder
     code_markers = [
-        r"\bwrite\b", r"\bcode\b", r"\bimplement\b", r"\bfix\b", r"\bbug\b",
+        r"\bwrite\b(?!.*\b(?:summary|summarise|summarize|research|plan|roadmap|strategy|review|audit|critique)\b)", r"\bcode\b", r"\bimplement\b", r"\bfix\b", r"\bbug\b",
         r"\brefactor\b", r"\bedit\b", r"\bpatch\b", r"\bprogram\b",
         r"\bscript\b", r"\bcompile\b",
     ]
@@ -642,7 +642,7 @@ def _keyword_detect_intent(text: str) -> str:
     research_markers = [
         r"\bresearch\b", r"\bsearch\b", r"\blook\s+up\b", r"\bfind\s+out\b",
         r"\bwhat\s+is\b", r"\bwhy\s+is\b", r"\bwho\s+is\b", r"\bexplain\b",
-        r"\bsummarize\b", r"\bsummarise\b",
+        r"\bsummarize\b", r"\bsummarise\b", r"\bsummary\b",
     ]
     if any(re.search(p, lower) for p in research_markers):
         return "research"

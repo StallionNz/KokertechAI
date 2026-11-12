@@ -87,16 +87,19 @@ def _get_conn() -> sqlite3.Connection:
     if not hasattr(_connection_pool, "pool"):
         _connection_pool.pool = []
 
-    with _pool_lock:
-        while _connection_pool.pool:
+    while True:
+        with _pool_lock:
+            if not _connection_pool.pool:
+                break
             conn = _connection_pool.pool.pop()
-            if _conn_is_for_path(conn, active_path):
-                return conn
+        if _conn_is_for_path(conn, active_path):
+            return conn
+        with _pool_lock:
             _all_active_conns.discard(conn)
-            try:
-                conn.close()
-            except (sqlite3.Error, OSError):
-                pass
+        try:
+            conn.close()
+        except (sqlite3.Error, OSError):
+            pass
 
     conn = sqlite3.connect(active_path, timeout=15.0)
     conn.execute("PRAGMA journal_mode = WAL")
@@ -423,6 +426,12 @@ def ensure_tables_exist(force: bool = False) -> None:
             CREATE INDEX IF NOT EXISTS idx_kg_relationships_target ON kg_relationships(target_entity_id);
             CREATE INDEX IF NOT EXISTS idx_memory_links_source ON memory_links(source_id);
             CREATE INDEX IF NOT EXISTS idx_memory_links_target ON memory_links(target_id);
+            CREATE INDEX IF NOT EXISTS idx_bias_ledger_agent ON bias_ledger(agent_id, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_growth_arcs_agent ON growth_arcs(agent_id, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_persona_votes_a ON persona_votes(persona_a);
+            CREATE INDEX IF NOT EXISTS idx_persona_votes_b ON persona_votes(persona_b);
+            CREATE INDEX IF NOT EXISTS idx_persona_votes_winner ON persona_votes(winner);
+            CREATE INDEX IF NOT EXISTS idx_search_log_timestamp ON search_log(timestamp DESC);
         """)
         try:
             cursor = conn.execute("PRAGMA table_info(memory_links)")
@@ -483,9 +492,88 @@ def ensure_tables_exist(force: bool = False) -> None:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_memory_links_relation ON memory_links(relation_type)"
             )
+            for opt_tbl, opt_idx, opt_col in (
+                ("user_corrections", "idx_user_corrections_ts", "timestamp DESC"),
+                ("system_instructions", "idx_system_instructions_ts", "timestamp DESC"),
+                ("workflow_rules", "idx_workflow_rules_ts", "timestamp DESC"),
+                ("failure_patterns", "idx_failure_patterns_ts", "timestamp DESC"),
+            ):
+                if conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                    (opt_tbl,),
+                ).fetchone():
+                    conn.execute(
+                        f"CREATE INDEX IF NOT EXISTS {opt_idx} ON {opt_tbl}({opt_col})"
+                    )
+            cur_ver_row = conn.execute("PRAGMA user_version").fetchone()
+            cur_ver = int(cur_ver_row[0]) if cur_ver_row else 0
+            if cur_ver < 2:
+                conn.execute("PRAGMA user_version = 2")
         except (sqlite3.Error, OSError, ValueError, KeyError) as e:
             logger.debug(f"memory_links schema migration check: {e}")
         conn.commit()
     finally:
         _return_conn(conn)
     set_db_initialized(True)
+
+
+SCHEMA_VERSION: int = 2
+
+
+def get_schema_version(db_path: Optional[str] = None) -> int:
+    """Return the current SQLite PRAGMA user_version for the vault database."""
+    target_path = db_path or get_db_path()
+    if not os.path.isfile(target_path):
+        return 0
+    conn = sqlite3.connect(target_path, timeout=15.0)
+    try:
+        row = conn.execute("PRAGMA user_version").fetchone()
+        return int(row[0]) if row else 0
+    except sqlite3.Error as e:
+        logger.debug(f"get_schema_version failed: {e}")
+        return 0
+    finally:
+        conn.close()
+
+
+def backup_before_migration(db_path: Optional[str] = None) -> Optional[str]:
+    """Create a safe online SQLite snapshot backup before running schema migrations."""
+    target_path = db_path or get_db_path()
+    if not os.path.isfile(target_path):
+        return None
+    backup_path = f"{target_path}.pre_migration.bak"
+    src_conn = sqlite3.connect(target_path, timeout=15.0)
+    try:
+        dst_conn = sqlite3.connect(backup_path, timeout=15.0)
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+        return backup_path
+    except (sqlite3.Error, OSError) as e:
+        logger.warning(f"Pre-migration backup failed for {target_path}: {e}")
+        return None
+    finally:
+        src_conn.close()
+
+
+def rollback_schema(backup_path: str, db_path: Optional[str] = None) -> bool:
+    """Restore the vault database from a pre-migration snapshot on migration failure or downgrade."""
+    target_path = db_path or get_db_path()
+    if not backup_path or not os.path.isfile(backup_path):
+        return False
+    _clear_connection_pool()
+    src_conn = sqlite3.connect(backup_path, timeout=15.0)
+    try:
+        dst_conn = sqlite3.connect(target_path, timeout=15.0)
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+        set_db_initialized(False)
+        return True
+    except (sqlite3.Error, OSError) as e:
+        logger.error(f"Schema rollback from {backup_path} failed: {e}")
+        return False
+    finally:
+        src_conn.close()

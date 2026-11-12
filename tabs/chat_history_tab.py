@@ -16,10 +16,10 @@ from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QTreeWidget, QTreeWidgetItem, QLineEdit, QSplitter,
-    QTextEdit, QGroupBox, QApplication, QFileDialog, QMessageBox,
+    QTextEdit, QGroupBox, QApplication, QFileDialog, QMessageBox, QMenu,
 )
 
-from PyQt6.QtGui import QColor
+from PyQt6.QtGui import QColor, QKeySequence, QShortcut
 
 from config import CONFIG
 from logging_config import get_logger
@@ -65,7 +65,10 @@ class ChatHistoryTabMixin:
         toolbar = QHBoxLayout()
         self.chat_search_input = QLineEdit()
         self.chat_search_input.setPlaceholderText("Search messages... (Ctrl+F)")
+        self.chat_search_input.setClearButtonEnabled(True)
         self.chat_search_input.textChanged.connect(self._filter_chat_tree)
+        self.chat_search_shortcut = QShortcut(QKeySequence("Ctrl+F"), tab)
+        self.chat_search_shortcut.activated.connect(self.chat_search_input.setFocus)
         toolbar.addWidget(self.chat_search_input)
 
         toolbar.addStretch()
@@ -248,7 +251,8 @@ class ChatHistoryTabMixin:
                 except (RuntimeError, OSError, ValueError, TypeError, KeyError, sqlite3.Error) as err:
                     logger.warning(f"Failed to load vault memories: {err}")
 
-                QTimer.singleShot(0, lambda: self._populate_journal_and_vault(
+                from utils.qt_dispatch import run_on_main_thread
+                run_on_main_thread(lambda: self._populate_journal_and_vault(
                     past_sessions_item, vault_item, episodes, vault_text, total_messages
                 ))
 
@@ -284,70 +288,74 @@ class ChatHistoryTabMixin:
         try:
             while isinstance(past_sessions_item.childCount(), int) and past_sessions_item.childCount() > 0:
                 past_sessions_item.removeChild(past_sessions_item.child(0))
-        except (TypeError, AttributeError):
-            pass  # best-effort cleanup
+        except (RuntimeError, TypeError, AttributeError):
+            return  # item was deleted by tree clear
 
         try:
             while isinstance(vault_item.childCount(), int) and vault_item.childCount() > 0:
                 vault_item.removeChild(vault_item.child(0))
-        except (TypeError, AttributeError):
-            pass  # best-effort cleanup
+        except (RuntimeError, TypeError, AttributeError):
+            return  # item was deleted by tree clear
 
-        if not episodes:
-            child = QTreeWidgetItem(past_sessions_item, ["(no past sessions recorded yet)", "", ""])
-            child.setForeground(0, Qt.GlobalColor.gray)
-        else:
-            for ep in episodes:
-                ep_ts = ep.get("timestamp", "?")
-                summary = ep.get("summary", "")
-                importance = ep.get("importance_score", 0)
-                preview = summary[:150] + ("..." if len(summary) > 150 else "")
-                tags_raw = ep.get("tags", "[]")
-                if isinstance(tags_raw, str):
-                    try:
-                        tags = json.loads(tags_raw)
-                    except (json.JSONDecodeError, TypeError):
-                        tags = []
-                else:
-                    tags = tags_raw or []
-                tags_str = ", ".join(tags[:3]) if tags else ""
+        try:
+            if not episodes:
+                child = QTreeWidgetItem(past_sessions_item, ["(no past sessions recorded yet)", "", ""])
+                child.setForeground(0, Qt.GlobalColor.gray)
+            else:
+                for ep in episodes:
+                    ep_ts = ep.get("timestamp", "?")
+                    summary = ep.get("summary", "")
+                    importance = ep.get("importance_score", 0)
+                    preview = summary[:150] + ("..." if len(summary) > 150 else "")
+                    tags_raw = ep.get("tags", "[]")
+                    if isinstance(tags_raw, str):
+                        try:
+                            tags = json.loads(tags_raw)
+                        except (json.JSONDecodeError, TypeError):
+                            tags = []
+                    else:
+                        tags = tags_raw or []
+                    tags_str = ", ".join(tags[:3]) if tags else ""
 
-                ses_item = QTreeWidgetItem(
-                    past_sessions_item,
-                    [preview, f"⭐ {importance}", ep_ts],
-                )
-                ses_item.setToolTip(0, f"Tags: {tags_str}" if tags_str else f"Importance: {importance}")
-                ses_item.setData(0, Qt.ItemDataRole.UserRole, {
-                    "type": "episodic",
-                    "summary": summary,
-                    "ts": ep_ts,
-                    "importance": importance,
-                    "tags": tags,
-                    "source": "journal",
-                })
-                total_messages += 1
+                    ses_item = QTreeWidgetItem(
+                        past_sessions_item,
+                        [preview, f"⭐ {importance}", ep_ts],
+                    )
+                    ses_item.setToolTip(0, f"Tags: {tags_str}" if tags_str else f"Importance: {importance}")
+                    ses_item.setData(0, Qt.ItemDataRole.UserRole, {
+                        "type": "episodic",
+                        "summary": summary,
+                        "ts": ep_ts,
+                        "importance": importance,
+                        "tags": tags,
+                        "source": "journal",
+                    })
+                    total_messages += 1
 
-            past_sessions_item.setText(2, f"{len(episodes)} entries")
+                past_sessions_item.setText(2, f"{len(episodes)} entries")
 
-        self.chat_history_tree.expandItem(past_sessions_item)
+            self.chat_history_tree.expandItem(past_sessions_item)
 
-        if vault_text and vault_text != "Vault empty." and vault_text != "Vault unavailable.":
-            entries = vault_text.split(" | ")
-            for entry_text in entries[:20]:
-                preview = entry_text[:150] + ("..." if len(entry_text) > 150 else "")
-                child = QTreeWidgetItem(vault_item, [preview, "📄", ""])
-                child.setData(0, Qt.ItemDataRole.UserRole, {
-                    "type": "vault",
-                    "content": entry_text,
-                    "source": "vault",
-                })
-                total_messages += 1
-            vault_item.setText(2, f"{min(len(entries), 20)} entries")
-        else:
-            child = QTreeWidgetItem(vault_item, ["(no long-term memories)", "", ""])
-            child.setForeground(0, Qt.GlobalColor.gray)
+            if vault_text and vault_text != "Vault empty." and vault_text != "Vault unavailable.":
+                entries = vault_text.split(" | ")
+                for entry_text in entries[:20]:
+                    preview = entry_text[:150] + ("..." if len(entry_text) > 150 else "")
+                    child = QTreeWidgetItem(vault_item, [preview, "📄", ""])
+                    child.setData(0, Qt.ItemDataRole.UserRole, {
+                        "type": "vault",
+                        "content": entry_text,
+                        "source": "vault",
+                    })
+                    total_messages += 1
+                vault_item.setText(2, f"{min(len(entries), 20)} entries")
+            else:
+                child = QTreeWidgetItem(vault_item, ["(no long-term memories)", "", ""])
+                child.setForeground(0, Qt.GlobalColor.gray)
 
-        self.chat_history_tree.expandItem(vault_item)
+            self.chat_history_tree.expandItem(vault_item)
+        except (RuntimeError, TypeError, AttributeError) as err:
+            logger.debug(f"Tree items deleted before async population finished: {err}")
+            return
 
         # Update stats
         session_count = 2  # Current + Past
@@ -389,6 +397,7 @@ class ChatHistoryTabMixin:
         # Extract messages and restore first user message to chat input
         messages_found = 0
         first_user_content = None
+        imported_messages = []
 
         for section in sessions:
             items = section.get("items", []) if isinstance(section, dict) else \
@@ -399,7 +408,13 @@ class ChatHistoryTabMixin:
                     content = item.get("content") or item.get("summary") or ""
                     if content:
                         messages_found += 1
-                        if first_user_content is None and role.lower() in ("user", "👤"):
+                        norm_role = "user" if role.lower() in ("user", "👤", "👤 user") else ("assistant" if "ai" in role.lower() or "assistant" in role.lower() else (role or "user"))
+                        imported_messages.append({
+                            "role": norm_role,
+                            "content": content,
+                            "ts": item.get("timestamp") or item.get("ts") or "",
+                        })
+                        if first_user_content is None and role.lower() in ("user", "👤", "👤 user"):
                             first_user_content = content
 
         if messages_found == 0:
@@ -408,6 +423,11 @@ class ChatHistoryTabMixin:
                 "No messages found in the imported file."
             )
             return
+
+        ctrl = getattr(self.context, "controller", None) if hasattr(self, "context") else getattr(self, "controller", None)
+        if ctrl is not None and isinstance(getattr(ctrl, "history", None), list):
+            ctrl.history.extend(imported_messages)
+            self._refresh_chat_history()
 
         # Restore the first user message to the chat input via context bridge or fallback
         restored = False
@@ -424,8 +444,9 @@ class ChatHistoryTabMixin:
             QMessageBox.information(
                 self.chat_history_tree, "Import Complete",
                 f"Found {messages_found} message(s).\n"
-                f"First user message restored to chat input.\n"
-                f"Refresh the Chat History tree to see imported data in context."
+                f"Messages loaded into the current conversation context (in memory); "
+                f"they are not written to the vault journal.\n"
+                f"First user message restored to chat input."
             )
         else:
             QMessageBox.information(
@@ -744,10 +765,10 @@ class ChatHistoryTabMixin:
         data = item.data(0, Qt.ItemDataRole.UserRole)
         msg_type = (data or {}).get("type", "")
 
-        menu = QApplication.instance().createPopupMenu() if QApplication.instance() else None
-        # Fallback if QApplication.instance() is None (shouldn't happen)
-        if menu is None:
-            return
+        parent_widget = self if isinstance(self, QWidget) else (
+            self.chat_history_tree if isinstance(getattr(self, "chat_history_tree", None), QWidget) else None
+        )
+        menu = QMenu(parent_widget)
 
         # Common actions
         action_copy_preview = menu.addAction("Copy preview")

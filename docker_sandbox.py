@@ -229,12 +229,12 @@ def _execute_in_docker(code, config):
         cpu_quota = config.cpu_quota or 50000
         timeout = config.timeout or 30
 
-        mem_swap_limit = None
+        mem_swap_limit = mem_limit
         try:
             mem_mb = int(''.join(c for c in mem_limit if c.isdigit()))
             mem_swap_limit = f"{mem_mb * 2}m"
         except (ValueError, TypeError):
-            pass
+            mem_swap_limit = mem_limit
 
         container = client.containers.run(
             config.image,
@@ -302,10 +302,13 @@ def _execute_in_docker(code, config):
 def _scrubbed_env() -> dict[str, str]:
     """Return a copy of os.environ with API keys, tokens, and secrets removed."""
     sensitive_markers = ("API_KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "PRIVATE_KEY")
-    return {
+    env = {
         k: v for k, v in os.environ.items()
         if not any(m in k.upper() for m in sensitive_markers)
     }
+    for var in ("PYTHONPATH", "PYTHONHOME"):
+        env.pop(var, None)
+    return env
 
 
 class DockerSandbox:
@@ -344,10 +347,11 @@ def _execute_local(code, config):
     """
     import tempfile
 
+    fpath = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False, encoding="utf-8") as f:
-            f.write(code)
             fpath = f.name
+            f.write(code)
 
         start = time.time()
         result = subprocess.run(
@@ -370,11 +374,6 @@ def _execute_local(code, config):
         if config.max_output_chars and len(stderr) > config.max_output_chars:
             stderr = stderr[:config.max_output_chars] + "\n... [truncated]"
 
-        try:
-            os.unlink(fpath)
-        except OSError:
-            pass
-
         return ExecutionResult(
             exit_code=result.returncode,
             stdout=stdout,
@@ -383,30 +382,25 @@ def _execute_local(code, config):
             timed_out=False,
         )
     except subprocess.TimeoutExpired:
-        try:
-            os.unlink(fpath)
-        except (OSError, NameError):
-            pass
         return ExecutionResult(
             exit_code=-1,
             error="Execution timed out",
             timed_out=True,
         )
     except PermissionError as e:
-        try:
-            os.unlink(fpath)
-        except (OSError, NameError):
-            pass
         return ExecutionResult(
             exit_code=-1,
             error=str(e),
         )
-    except Exception as e:
-        try:
-            os.unlink(fpath)
-        except (OSError, NameError):
-            pass
+    except (OSError, RuntimeError, ValueError) as e:
         return ExecutionResult(
             exit_code=-1,
             error=str(e),
         )
+    finally:
+        if fpath:
+            try:
+                if os.path.exists(fpath):
+                    os.unlink(fpath)
+            except OSError:
+                pass

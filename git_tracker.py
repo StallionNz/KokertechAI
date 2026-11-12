@@ -151,7 +151,7 @@ class GitTracker(QObject):
             result = subprocess.run(
                 ["git", "log", f"-{count}", "--format=%h %s"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=target,
-                timeout=10, creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if result.returncode == 0:
                 return [line.strip() for line in result.stdout.split("\n") if line.strip()]
@@ -263,7 +263,7 @@ class GitTracker(QObject):
             result = subprocess.run(
                 ["git", "diff", "--", filepath],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=target,
-                timeout=10, creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if result.returncode == 0:
                 return result.stdout
@@ -271,7 +271,7 @@ class GitTracker(QObject):
             result = subprocess.run(
                 ["git", "diff", "--cached", "--", filepath],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=target,
-                timeout=10, creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             return result.stdout if result.returncode == 0 else ""
         except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
@@ -284,7 +284,7 @@ class GitTracker(QObject):
         try:
             result = subprocess.run(
                 cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=target,
-                timeout=10, creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             return result.stdout if result.returncode == 0 else ""
         except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
@@ -297,7 +297,7 @@ class GitTracker(QObject):
             result = subprocess.run(
                 ["git", "add", "--", filepath],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=target,
-                timeout=10, creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             return result.returncode == 0
         except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
@@ -310,7 +310,7 @@ class GitTracker(QObject):
             result = subprocess.run(
                 ["git", "restore", "--staged", "--", filepath],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=target,
-                timeout=10, creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             return result.returncode == 0
         except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
@@ -343,7 +343,7 @@ class GitTracker(QObject):
             result = subprocess.run(
                 ["git", "commit", "-m", message],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=target,
-                timeout=10, creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             ok = result.returncode == 0
             output = result.stdout if ok else result.stderr

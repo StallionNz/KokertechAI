@@ -17,7 +17,7 @@ COMMAND_NAME = "SEARCH_WEB"
 SCHEMA = {
     "action": "SEARCH_WEB",
     "query": "<search term here>",
-    "max_results": "<optional integer, default 3, max 20>"
+    "max_results": "<optional integer, default 5, max 20>"
 }
 
 
@@ -45,9 +45,9 @@ def execute(intent_json):
         return "❌ Missing 'query' for SEARCH_WEB."
         
     try:
-        max_results = max(1, min(20, int(intent_json.get("max_results", 3))))
+        max_results = max(1, min(20, int(intent_json.get("max_results", 5))))
     except (ValueError, TypeError):
-        max_results = 3
+        max_results = 5
         
     try:
         url = f"https://html.duckduckgo.com/html/?q={query}"

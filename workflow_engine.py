@@ -633,6 +633,7 @@ def execute_workflow(
     result = WorkflowResult()
     step_results = []
     completed_map = {}  # step_name -> status
+    stopped_due_to_failure, aborted_skip = False, False
 
     if stop_event and stop_event.is_set():
         for s in workflow.steps:
@@ -714,7 +715,7 @@ def execute_workflow(
 
         for s in workflow.steps:
             if stop_event and stop_event.is_set():
-                step_results.append(StepResult(step_name=s.name, status="skipped"))
+                step_results.append(StepResult(step_name=s.name, status="skipped")); aborted_skip = True
                 continue
 
             # Check resume-from-step handling [EXT-26]
@@ -778,7 +779,7 @@ def execute_workflow(
                     break
 
             if not deps_met:
-                step_results.append(StepResult(step_name=s.name, status="skipped"))
+                step_results.append(StepResult(step_name=s.name, status="skipped")); aborted_skip = True
                 completed_map[s.name] = "skipped"
                 if checkpoint_id:
                     save_workflow_checkpoint(
@@ -808,10 +809,12 @@ def execute_workflow(
 
     # Determine overall status
     result.steps = step_results
-    if any(sr.status == "failed" for sr in step_results):
+    if any(sr.status == "failed" for sr in step_results) or stopped_due_to_failure:
         result.overall = "failed"
-    elif any(sr.status == "skipped" for sr in step_results):
+    elif aborted_skip or (not any(sr.status == "success" for sr in step_results) and any(sr.status == "skipped" for sr in step_results)):
         result.overall = "skipped"
+    elif any(sr.status == "success" for sr in step_results):
+        result.overall = "success"
     else:
         result.overall = "success"
 

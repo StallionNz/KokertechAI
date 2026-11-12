@@ -25,7 +25,7 @@ from logging_config import get_logger
 
 logger = get_logger(name="AIBase")
 
-_BACKENDS_LOADED: bool = False
+_BACKENDS_LOADED, _DLL_DIR_HANDLES = False, []
 
 
 def _init_llama_gpu_backend(load_backends: bool = False) -> None:
@@ -43,11 +43,11 @@ def _init_llama_gpu_backend(load_backends: bool = False) -> None:
     ]
     for lp in candidates:
         if lp and os.path.isdir(lp) and os.path.isfile(os.path.join(lp, "llama.dll")):
-            os.environ.setdefault("LLAMA_CPP_LIB_PATH", lp)
+            # Standalone server binaries in models/lp are not ctypes ABI-compatible; keep wheel DLL
             os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
             if hasattr(os, "add_dll_directory"):
                 try:
-                    os.add_dll_directory(lp)
+                    _DLL_DIR_HANDLES.append(os.add_dll_directory(lp))
                 except OSError:
                     pass  # graceful fallback: non-fatal if already registered or path invalid
             if lp not in os.environ.get("PATH", ""):
@@ -385,7 +385,7 @@ def _compute_cache_key(messages: list, model: str = "",
     rf_str = "" if response_format is None else repr(response_format)
     tools_str = "" if tools is None else repr(tools)
     raw = f"{model}|{temperature}|{max_tokens}|{rf_str}|{tools_str}|{repr(messages)}"
-    return hashlib.md5(raw.encode("utf-8")).hexdigest()
+    return hashlib.md5(raw.encode("utf-8"), usedforsecurity=False).hexdigest()
 
 
 def cached_chat_completion(provider: AIProvider, messages: list,
@@ -1057,7 +1057,7 @@ class LocalLLMProvider(AIProvider):
         self._cache = None
         self._vision_handler = None
         self._vision_model_path = None
-        self._inference_lock = threading.Lock()
+        self._inference_lock = threading.RLock()
         self._load_lock = threading.RLock()
         self._last_model_name = ""
         self._last_latency_ms = 0.0
@@ -1292,27 +1292,27 @@ class LocalLLMProvider(AIProvider):
 
     def unload_model(self):
         """Unload the current model and free GPU memory."""
-        if self._model_instance is not None:
-            try:
-                if hasattr(self._model_instance, "set_cache"):
-                    self._model_instance.set_cache(None)
-            except Exception as e:  # noqa: BLE001
-                logger.debug("Cache detach failed (non-fatal): %s", e)
-            if self._cache is not None:
+        with self._load_lock, self._inference_lock:
+            if self._model_instance is not None:
                 try:
-                    if hasattr(self._cache, "cache_state") and isinstance(self._cache.cache_state, dict):
-                        self._cache.cache_state.clear()
-                    self._cache.cache_size = 0
+                    if hasattr(self._model_instance, "set_cache"): self._model_instance.set_cache(None)
                 except Exception as e:  # noqa: BLE001
-                    logger.debug("Cache clear failed (non-fatal): %s", e)
-                self._cache = None
-            try:
-                del self._model_instance
-            except Exception as e:
-                logger.debug(f"Model instance deletion failed (non-fatal): {e}")
-            self._model_instance = None
-        self._vision_handler = None
-        self._vision_model_path = None
+                    logger.debug("Cache detach failed (non-fatal): %s", e)
+                if self._cache is not None:
+                    try:
+                        if hasattr(self._cache, "cache_state") and isinstance(self._cache.cache_state, dict):
+                            self._cache.cache_state.clear()
+                        self._cache.cache_size = 0
+                    except Exception as e:  # noqa: BLE001
+                        logger.debug("Cache clear failed (non-fatal): %s", e)
+                    self._cache = None
+                try:
+                    del self._model_instance
+                except Exception as e:
+                    logger.debug(f"Model instance deletion failed (non-fatal): {e}")
+                self._model_instance = None
+            self._vision_handler = None
+            self._vision_model_path = None
         import gc
         gc.collect()
         try:

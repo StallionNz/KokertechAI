@@ -10,6 +10,7 @@ Sprint 7 extended scope (Feature suggestion #13).
 
 import json
 import sqlite3
+import threading
 from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import Qt, QTimer
@@ -212,17 +213,32 @@ class MemoryBrowserTabMixin:
 
     # ── Data Loading ───────────────────────────────────────────────
 
-    def _refresh_memory_browser(self):
-        """Reload both tables from the memory vault."""
-        # Guard: this may be called from a QTimer after the tab's C++
-        # widgets have been deleted (e.g., during test teardown or shutdown).
-        # hasattr isn't sufficient — the Python wrapper survives even when
-        # the underlying C++ object is deleted.
+    def _load_memory_browser_data(self):
+        """Read both tables' rows from the vault (pure data, thread-safe)."""
+        import memory_vault
+
+        episodes, memories = [], []
+        errors = {"episodic": None, "core": None}
+        try:
+            episodes = memory_vault.get_recent_episodic(limit=500)
+        except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
+            errors["episodic"] = e
+        try:
+            memories = memory_vault.get_all_core_memories(limit=200)
+        except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
+            errors["core"] = e
+        return episodes, memories, errors
+
+    def _render_memory_browser(self, episodes, memories, errors=None):
+        """Populate both tables on the GUI thread from preloaded rows."""
+        # Guard: this may run after the tab's C++ widgets have been deleted
+        # (e.g., during test teardown or shutdown). hasattr isn't sufficient —
+        # the Python wrapper survives even when the C++ object is deleted.
         try:
             self.mem_btn_save.isEnabled()
         except RuntimeError:
             return
-        import memory_vault
+        errors = errors or {}
 
         self._current_mem_id = None
         self._current_mem_source = None
@@ -230,79 +246,95 @@ class MemoryBrowserTabMixin:
         self.mem_btn_boost.setEnabled(False)
         self.mem_btn_delete.setEnabled(False)
 
-        # Load episodic journal
+        # Render episodic journal rows
+        self.episodic_table.setUpdatesEnabled(False)
         try:
-            episodes = memory_vault.get_recent_episodic(limit=500)
-            self.episodic_table.setRowCount(len(episodes))
-            for row, ep in enumerate(episodes):
-                ep_id = ep.get("id", "?")
-                ts = ep.get("timestamp", "")
-                summary = ep.get("summary", "")
-                importance = ep.get("importance_score", 5)
-                tags_raw = ep.get("tags", "[]")
-                session_id = ep.get("session_id", "")
-                if isinstance(tags_raw, str):
-                    try:
-                        tags = json.loads(tags_raw)
-                    except (json.JSONDecodeError, TypeError):
-                        tags = []
-                else:
-                    tags = tags_raw or []
-                tags_str = ", ".join(t[:15] for t in tags[:3])
-
-                self.episodic_table.setItem(row, 0, QTableWidgetItem(str(ep_id)))
-                self.episodic_table.setItem(row, 1, QTableWidgetItem(ts or ""))
-                preview = summary[:120] + ("..." if len(summary) > 120 else "")
-                self.episodic_table.setItem(row, 2, QTableWidgetItem(preview))
-                self.episodic_table.setItem(row, 3, QTableWidgetItem(str(importance)))
-                self.episodic_table.setItem(row, 4, QTableWidgetItem(tags_str))
-                self.episodic_table.setItem(row, 5, QTableWidgetItem(session_id[:40] if session_id else ""))
-
-                # Store full data in UserRole
-                self.episodic_table.item(row, 0).setData(
-                    Qt.ItemDataRole.UserRole,
-                    {
-                        "id": ep_id,
-                        "source": "episodic",
-                        "full_content": summary,
-                        "importance": importance,
-                        "tags": tags,
-                        "session_id": session_id,
-                        "timestamp": ts,
-                    }
+            if errors.get("episodic") is not None:
+                self.episodic_table.setRowCount(1)
+                self.episodic_table.setItem(
+                    0, 0, QTableWidgetItem(f"Error: {errors['episodic']}")
                 )
+            else:
+                self.episodic_table.setRowCount(len(episodes))
+                for row, ep in enumerate(episodes):
+                    ep_id = ep.get("id", "?")
+                    ts = ep.get("timestamp", "")
+                    summary = ep.get("summary", "")
+                    importance = ep.get("importance_score", 5)
+                    tags_raw = ep.get("tags", "[]")
+                    session_id = ep.get("session_id", "")
+                    if isinstance(tags_raw, str):
+                        try:
+                            tags = json.loads(tags_raw)
+                        except (json.JSONDecodeError, TypeError):
+                            tags = []
+                    else:
+                        tags = tags_raw or []
+                    tags_str = ", ".join(t[:15] for t in tags[:3])
+
+                    self.episodic_table.setItem(row, 0, QTableWidgetItem(str(ep_id)))
+                    self.episodic_table.setItem(row, 1, QTableWidgetItem(ts or ""))
+                    preview = summary[:120] + ("..." if len(summary) > 120 else "")
+                    self.episodic_table.setItem(row, 2, QTableWidgetItem(preview))
+                    self.episodic_table.setItem(row, 3, QTableWidgetItem(str(importance)))
+                    self.episodic_table.setItem(row, 4, QTableWidgetItem(tags_str))
+                    self.episodic_table.setItem(row, 5, QTableWidgetItem(session_id[:40] if session_id else ""))
+
+                    # Store full data in UserRole
+                    self.episodic_table.item(row, 0).setData(
+                        Qt.ItemDataRole.UserRole,
+                        {
+                            "id": ep_id,
+                            "source": "episodic",
+                            "full_content": summary,
+                            "importance": importance,
+                            "tags": tags,
+                            "session_id": session_id,
+                            "timestamp": ts,
+                        }
+                    )
         except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
             self.episodic_table.setRowCount(1)
             self.episodic_table.setItem(0, 0, QTableWidgetItem(f"Error: {e}"))
+        finally:
+            self.episodic_table.setUpdatesEnabled(True)
 
-        # Load core memories
+        # Render core memory rows
+        self.core_table.setUpdatesEnabled(False)
         try:
-            memories = memory_vault.get_all_core_memories(limit=200)
-            self.core_table.setRowCount(len(memories))
-            for row, r in enumerate(memories):
-                self.core_table.setItem(row, 0, QTableWidgetItem(str(r["id"])))
-                self.core_table.setItem(row, 1, QTableWidgetItem((r.get("timestamp") or "")))
-                content = r.get("content", "")
-                preview = content[:120] + ("..." if len(content) > 120 else "")
-                self.core_table.setItem(row, 2, QTableWidgetItem(preview))
-                self.core_table.setItem(row, 3, QTableWidgetItem(r.get("node_type") or "fact"))
-                self.core_table.setItem(row, 4, QTableWidgetItem(str(r.get("importance_score") or 5)))
-
-                self.core_table.item(row, 0).setData(
-                    Qt.ItemDataRole.UserRole,
-                    {
-                        "id": r["id"],
-                        "source": "core",
-                        "full_content": content,
-                        "node_type": r.get("node_type"),
-                        "importance": r.get("importance_score") or 5,
-                        "tags": r.get("tags"),
-                        "timestamp": r.get("timestamp"),
-                    }
+            if errors.get("core") is not None:
+                self.core_table.setRowCount(1)
+                self.core_table.setItem(
+                    0, 0, QTableWidgetItem(f"Error: {errors['core']}")
                 )
+            else:
+                self.core_table.setRowCount(len(memories))
+                for row, r in enumerate(memories):
+                    self.core_table.setItem(row, 0, QTableWidgetItem(str(r["id"])))
+                    self.core_table.setItem(row, 1, QTableWidgetItem((r.get("timestamp") or "")))
+                    content = r.get("content", "")
+                    preview = content[:120] + ("..." if len(content) > 120 else "")
+                    self.core_table.setItem(row, 2, QTableWidgetItem(preview))
+                    self.core_table.setItem(row, 3, QTableWidgetItem(r.get("node_type") or "fact"))
+                    self.core_table.setItem(row, 4, QTableWidgetItem(str(r.get("importance_score") or 5)))
+
+                    self.core_table.item(row, 0).setData(
+                        Qt.ItemDataRole.UserRole,
+                        {
+                            "id": r["id"],
+                            "source": "core",
+                            "full_content": content,
+                            "node_type": r.get("node_type"),
+                            "importance": r.get("importance_score") or 5,
+                            "tags": r.get("tags"),
+                            "timestamp": r.get("timestamp"),
+                        }
+                    )
         except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
             self.core_table.setRowCount(1)
             self.core_table.setItem(0, 0, QTableWidgetItem(f"Error: {e}"))
+        finally:
+            self.core_table.setUpdatesEnabled(True)
 
         # Update stats
         epi_count = self.episodic_table.rowCount()
@@ -310,6 +342,33 @@ class MemoryBrowserTabMixin:
         self.mem_stats_label.setText(
             f"📓 {epi_count} episodic  |  📦 {core_count} core memories"
         )
+
+    def _refresh_memory_browser(self, background: bool = True):
+        """Reload both tables from the memory vault.
+
+        ``background=True`` (the tab/timer path) reads up to 700 rows off the
+        GUI thread and renders when the load returns, so switching tabs no
+        longer freezes the window for 150-400 ms. ``background=False`` is the
+        synchronous path used by tests and shutdown-sensitive callers.
+        """
+        try:
+            self.mem_btn_save.isEnabled()
+        except RuntimeError:
+            return
+
+        if not background:
+            self._render_memory_browser(*self._load_memory_browser_data())
+            return
+
+        from utils.qt_dispatch import run_on_main_thread
+
+        def _load_worker():
+            data = self._load_memory_browser_data()
+            run_on_main_thread(lambda: self._render_memory_browser(*data))
+
+        threading.Thread(
+            target=_load_worker, daemon=True, name="memory-browser-load"
+        ).start()
 
     def _on_mem_source_changed(self, index):
         """Clear detail panel when switching tabs."""

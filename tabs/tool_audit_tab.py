@@ -172,21 +172,41 @@ class ToolAuditTabMixin:
             self._ta_stats_label.setText("Plugin registry unavailable")
             return
 
-        # Update command filter dropdown
+        # Update command filter dropdown only when items changed and popup is closed
         current_filter = self._ta_cmd_filter.currentText()
-        self._ta_cmd_filter.blockSignals(True)
-        self._ta_cmd_filter.clear()
-        self._ta_cmd_filter.addItem("-- All --")
-        for cmd in sorted(pr.plugins.keys()):
-            self._ta_cmd_filter.addItem(cmd)
-        idx = self._ta_cmd_filter.findText(current_filter)
-        if idx >= 0:
-            self._ta_cmd_filter.setCurrentIndex(idx)
-        self._ta_cmd_filter.blockSignals(False)
+        desired_cmds = ["-- All --"] + sorted(pr.plugins.keys())
+        popup_open = False
+        try:
+            view = self._ta_cmd_filter.view() if hasattr(self._ta_cmd_filter, "view") else None
+            if view is not None and hasattr(view, "isVisible") and view.isVisible() is True:
+                popup_open = True
+        except (RuntimeError, AttributeError, TypeError) as err:
+            logger.debug(f"Dropdown popup check skipped: {err}")
+
+        existing_cmds = []
+        if hasattr(self._ta_cmd_filter, "count") and hasattr(self._ta_cmd_filter, "itemText"):
+            try:
+                cnt = self._ta_cmd_filter.count()
+                if isinstance(cnt, int):
+                    existing_cmds = [self._ta_cmd_filter.itemText(i) for i in range(cnt)]
+            except (RuntimeError, AttributeError, TypeError) as err:
+                logger.debug(f"Dropdown item check skipped: {err}")
+
+        if not popup_open and existing_cmds != desired_cmds:
+            self._ta_cmd_filter.blockSignals(True)
+            self._ta_cmd_filter.clear()
+            for cmd in desired_cmds:
+                self._ta_cmd_filter.addItem(cmd)
+            idx = self._ta_cmd_filter.findText(current_filter)
+            if isinstance(idx, int) and idx >= 0:
+                self._ta_cmd_filter.setCurrentIndex(idx)
+            self._ta_cmd_filter.blockSignals(False)
 
         cmd_filter = None if current_filter in ("", "-- All --") else current_filter
         entries = pr.get_execution_log(limit=200, cmd_filter=cmd_filter)
-        if not entries:
+        if entries:
+            self._ta_cleared = False
+        elif not getattr(self, "_ta_cleared", False):
             try:
                 import os, json
                 from config import WORKSPACE_DIR
@@ -374,7 +394,17 @@ class ToolAuditTabMixin:
 
         pr = self._ta_get_registry()
         if pr:
+            self._ta_cleared = True
             pr.clear_execution_log()
+            if "PYTEST_CURRENT_TEST" not in os.environ:
+                try:
+                    from config import WORKSPACE_DIR
+                    jsonl_path = os.path.join(WORKSPACE_DIR, "data", "tool_execution_audit.jsonl")
+                    if os.path.isfile(jsonl_path):
+                        with open(jsonl_path, "w", encoding="utf-8") as f:
+                            f.truncate(0)
+                except OSError as err:
+                    logger.debug(f"Could not truncate disk tool audit log: {err}")
             self._ta_refresh_table()
             self.context.log("Tool audit trail cleared")
 

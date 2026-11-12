@@ -17,6 +17,31 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication
 from PyQt6.QtGui import QIcon, QGuiApplication
 from app_core import KokertechDashboard
+import traceback
+from datetime import datetime, timezone
+
+
+def _fatal_exception_handler(exc_type, exc_value, exc_traceback):
+    """Log fatal uncaught exceptions to crash.log before terminating."""
+    if issubclass(exc_type, KeyboardInterrupt):
+        sys.__excepthook__(exc_type, exc_value, exc_traceback)
+        return
+    import tempfile
+    ts = datetime.now(timezone.utc).isoformat()
+    for target_dir in (WORKSPACE, tempfile.gettempdir()):
+        try:
+            crash_log = os.path.join(target_dir, "crash.log")
+            with open(crash_log, "a", encoding="utf-8") as f:
+                f.write(f"\n--- FATAL EXCEPTION ({ts}) ---\n")
+                traceback.print_exception(exc_type, exc_value, exc_traceback, file=f)
+            break
+        except OSError:
+            # best-effort: fall through to temp directory if workspace is read-only
+            continue
+    sys.__excepthook__(exc_type, exc_value, exc_traceback)
+
+
+sys.excepthook = _fatal_exception_handler
 
 
 def main():

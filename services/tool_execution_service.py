@@ -147,7 +147,7 @@ class CommandPolicyGuard:
 
         try:
             tree = ast.parse(code)
-        except SyntaxError as e:
+        except (SyntaxError, ValueError) as e:
             return RiskLevel.DESTRUCTIVE, f"Python SyntaxError: {e}"
 
         # Track imported names and aliases to resolve direct/aliased calls
@@ -167,8 +167,11 @@ class CommandPolicyGuard:
             "rmtree", "system", "unlink", "remove", "rmdir",
             "shutil.rmtree", "os.system", "posix.system",
             "os.unlink", "os.remove", "os.rmdir",
+            "Path.unlink", "Path.rmdir", "pathlib.Path.unlink", "pathlib.Path.rmdir",
             "subprocess.Popen", "subprocess.call", "subprocess.run",
-            "eval", "exec", "__import__",
+            "eval", "exec", "__import__", "importlib.import_module",
+            "import_module", "builtins.__import__",
+            "builtins.eval", "builtins.exec",
         }
 
         for node in ast.walk(tree):
@@ -183,7 +186,7 @@ class CommandPolicyGuard:
                 elif isinstance(node.func, ast.Attribute):
                     attr = node.func.attr
                     # Unambiguous filesystem wipe methods are dangerous even without prefix
-                    if attr in {"rmtree", "rmdir"}:
+                    if attr in {"rmtree", "rmdir", "unlink"}:
                         resolved_names.add(attr)
                     val = node.func.value
                     if isinstance(val, ast.Name):
@@ -427,11 +430,20 @@ class ToolExecutionService:
         })
 
         try:
+            sensitive_markers = ("API_KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "PRIVATE_KEY")
+            scrubbed_env = {
+                k: v for k, v in os.environ.items()
+                if not any(m in k.upper() for m in sensitive_markers)
+            }
+            for var in ("PYTHONPATH", "PYTHONHOME"):
+                scrubbed_env.pop(var, None)
+
             res = safe_subprocess.run_with_limits(
                 exec_args,
                 timeout=effective_timeout,
                 memory_mb=effective_memory_mb,
                 cwd=work_dir,
+                env=scrubbed_env,
                 creationflags=_CREATE_NO_WINDOW,
             )
             elapsed_ms = round((time.time() - t0) * 1000, 2)
@@ -551,8 +563,14 @@ class ToolExecutionService:
             with open(script_path, "w", encoding="utf-8") as f:
                 f.write(code)
 
+            import shutil
+            py_bin = (
+                (shutil.which("python") or shutil.which("python3") or "python")
+                if getattr(sys, "frozen", False)
+                else sys.executable
+            )
             return self.execute_sandboxed_command(
-                cmd=[sys.executable, script_path],
+                cmd=[py_bin, script_path],
                 timeout=timeout,
                 memory_mb=memory_mb,
                 cwd=cwd or self.workspace,

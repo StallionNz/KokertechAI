@@ -717,7 +717,7 @@ class TestFullPipeline(unittest.TestCase):
         self, mock_store_episodic, mock_search_episodic,
         mock_semantic_search, mock_get_provider,
     ):
-        """When no contexts found in hop 0, should short-circuit and not retry."""
+        """When no contexts found, should continue sub-questions but not retry gaps."""
         mock_provider = MagicMock()
         mock_provider.chat_completion.side_effect = [
             {"content": '["Q1", "Q2"]', "error": None},
@@ -729,7 +729,7 @@ class TestFullPipeline(unittest.TestCase):
         mock_store_episodic.return_value = 1
 
         result = self.engine.answer("Any question?")
-        self.assertEqual(result["hops"], 1)
+        self.assertEqual(result["hops"], 2)
 
     def test_init_defaults(self):
         """Should initialize with sensible defaults."""

@@ -100,6 +100,18 @@ class TestPersonaFilter(unittest.TestCase):
         res = flt.apply(ctx)
         self.assertEqual(res.system_prompt, "Base prompt")
 
+    @patch.dict("config.CONFIG", {"god_reviewer_contract": True, "active_agent": "Kokertech"}, clear=False)
+    def test_contract_skipped_when_budget_deficit(self):
+        """When avail_contract <= 0, contract injection is cleanly omitted to defend context window."""
+        ctx = PromptContext(
+            system_prompt="Base prompt " + ("A" * 2000),
+            budget_chars=3000,
+            workspace=self.temp_dir.name,
+        )
+        flt = PersonaFilter(workspace=self.temp_dir.name)
+        res = flt.apply(ctx)
+        self.assertNotIn("[AGENT CONTRACT: Kokertech]", res.system_prompt)
+
 
 class TestMemoryFilter(unittest.TestCase):
     """Verifies memory metrics cleaning, KV-cache prefixing, and context construction."""
@@ -108,6 +120,11 @@ class TestMemoryFilter(unittest.TestCase):
         raw = "User preference (importance=0.85, score=0.92) for dark mode (score=0.7)."
         cleaned = MemoryFilter.clean_memory_metrics(raw)
         self.assertEqual(cleaned, "User preference for dark mode.")
+
+    def test_clean_memory_metrics_handles_unclosed_and_bracketed_tags(self):
+        raw = "Memory item [METRIC: score=0.92, importance=5 with trailing text [METRIC: truncated"
+        cleaned = MemoryFilter.clean_memory_metrics(raw)
+        self.assertNotIn("[METRIC:", cleaned)
 
     def test_clean_memory_metrics_empty(self):
         self.assertEqual(MemoryFilter.clean_memory_metrics(""), "")

@@ -87,7 +87,9 @@ class TestMemoryBrowserTabMixin(unittest.TestCase):
                    return_value=[])
         pv.start(); pc.start()
         try:
-            obj._refresh_memory_browser()
+            # background=False: the table-population contract is tested
+            # synchronously; the threaded path is covered by the render split.
+            obj._refresh_memory_browser(background=False)
         finally:
             pv.stop(); pc.stop()
         self.assertEqual(obj.episodic_table.rowCount(), 2)
@@ -106,7 +108,9 @@ class TestMemoryBrowserTabMixin(unittest.TestCase):
                    return_value=memories)
         pv.start(); pc.start()
         try:
-            obj._refresh_memory_browser()
+            # background=False: the table-population contract is tested
+            # synchronously; the threaded path is covered by the render split.
+            obj._refresh_memory_browser(background=False)
         finally:
             pv.stop(); pc.stop()
         self.assertEqual(obj.core_table.rowCount(), 1)
@@ -130,7 +134,9 @@ class TestMemoryBrowserTabMixin(unittest.TestCase):
         ])
         pv.start(); pc.start()
         try:
-            obj._refresh_memory_browser()
+            # background=False: the table-population contract is tested
+            # synchronously; the threaded path is covered by the render split.
+            obj._refresh_memory_browser(background=False)
         finally:
             pv.stop(); pc.stop()
         self.assertIn("1 episodic", obj.mem_stats_label.text())
@@ -146,7 +152,9 @@ class TestMemoryBrowserTabMixin(unittest.TestCase):
                    side_effect=sqlite3.Error("fail"))
         pv.start(); pc.start()
         try:
-            obj._refresh_memory_browser()
+            # background=False: the table-population contract is tested
+            # synchronously; the threaded path is covered by the render split.
+            obj._refresh_memory_browser(background=False)
         finally:
             pv.stop(); pc.stop()
         self.assertIn("Error", obj.episodic_table.item(0, 0).text())

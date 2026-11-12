@@ -20,8 +20,8 @@ from logging_config import get_logger
 logger = get_logger("RepoGraph")
 
 EXCLUDE_DIRS = {
-    '.venv', 'dist', 'build', '.tox', '.git', '__pycache__', 'node_modules',
-    'vscode-freebuff-agents', '_scratch', 'tests', '.agents', '.claude',
+    '.venv', 'venv', 'env', 'dist', 'build', '.tox', '.git', '__pycache__', 'node_modules',
+    'vscode-freebuff-agents', '_scratch', '_runs', '_diag', 'Backups', 'tests', '.agents', '.claude',
     '.blackbox', '.blackboxcli', '.freebuff', '.fsc', '.sessions', '.vs', '.vscode'
 }
 
@@ -138,13 +138,13 @@ def classify_module(rel_path: str) -> str:
     return 'infrastructure'
 
 
-def analyze_repo() -> Tuple[Dict[str, Any], Dict[str, Any]]:
+def analyze_repo() -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
     repo_files: Dict[str, str] = {}
-    for root, dirs, files in os.walk('.'):
+    for root, dirs, files in os.walk(_REPO_ROOT):
         dirs[:] = [d for d in dirs if d not in EXCLUDE_DIRS and not d.startswith('.')]
         for f in files:
             if f.endswith('.py'):
-                rel = os.path.relpath(os.path.join(root, f), '.').replace('\\', '/')
+                rel = os.path.relpath(os.path.join(root, f), _REPO_ROOT).replace('\\', '/')
                 mod_name = os.path.splitext(rel)[0].replace('/', '.')
                 if mod_name.endswith('.__init__'):
                     mod_name = mod_name[:-9]
@@ -161,7 +161,8 @@ def analyze_repo() -> Tuple[Dict[str, Any], Dict[str, Any]]:
         functions: List[str] = []
 
         try:
-            with open(rel, 'r', encoding='utf-8', errors='ignore') as f:
+            file_abs = os.path.join(_REPO_ROOT, rel)
+            with open(file_abs, 'r', encoding='utf-8', errors='ignore') as f:
                 content = f.read()
             lines = content.splitlines()
             loc = len([line for line in lines if line.strip() and not line.strip().startswith('#')])
@@ -1101,15 +1102,16 @@ def main():
     nodes, edges, macro_data = analyze_repo()
     print(f"Discovered {len(nodes)} modules and {len(edges)} internal import dependencies.")
 
-    os.makedirs('assets', exist_ok=True)
+    assets_dir = os.path.join(_REPO_ROOT, 'assets')
+    os.makedirs(assets_dir, exist_ok=True)
     html_content = generate_html(nodes, edges, macro_data)
 
-    html_path = os.path.join('assets', 'repo_graph_map.html')
+    html_path = os.path.join(assets_dir, 'repo_graph_map.html')
     with open(html_path, 'w', encoding='utf-8') as f:
         f.write(html_content)
     print(f"Saved interactive standalone offline graph visualizer to {html_path}")
 
-    json_path = os.path.join('assets', 'repo_graph_data.json')
+    json_path = os.path.join(assets_dir, 'repo_graph_data.json')
     with open(json_path, 'w', encoding='utf-8') as f:
         json.dump({
             'nodes': list(nodes.values()),

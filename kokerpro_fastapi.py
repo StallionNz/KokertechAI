@@ -16,6 +16,7 @@ import asyncio
 import html
 import json
 import os
+import secrets
 import sqlite3
 import threading
 import time
@@ -194,14 +195,26 @@ class LogsResponse(BaseModel):
 _START_TIME = time.time()
 
 
-def _is_authorized(request: Request) -> bool:
-    """Validate bearer token or X-API-Key if web authentication is configured."""
+def _is_authorized(request: Optional[Request]) -> bool:
+    """Validate bearer token, X-API-Key, or query param token if web authentication is configured."""
     expected = str(CONFIG.get("web_api_token") or os.environ.get("KOKERTECH_WEB_TOKEN", "")).strip()
-    if not expected:
+    if not expected or request is None:
         return True
     auth_header = request.headers.get("Authorization", "").strip()
     token = auth_header[7:].strip() if auth_header.startswith("Bearer ") else request.headers.get("X-API-Key", "").strip()
-    return token == expected
+    if not token and hasattr(request, "query_params"):
+        token = str(request.query_params.get("token", "")).strip()
+    return secrets.compare_digest(token, expected)
+
+
+_verify_api_token = _is_authorized
+
+
+def _sanitize_csv_cell(val: Any) -> Any:
+    """Prevent CSV formula injection by prefixing leading formula characters with a single quote."""
+    if isinstance(val, str) and val.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return f"'{val}"
+    return val
 
 
 def create_app() -> FastAPI:
@@ -323,8 +336,13 @@ def create_app() -> FastAPI:
             return ClassifyResponse(intent="General", confidence=0.0, error=str(e))
 
     @app.post("/api/v2/chat", response_model=ChatResponse, tags=["Chat"])
-    def chat_endpoint(req: ChatRequest) -> ChatResponse:
+    def chat_endpoint(req: ChatRequest, request: Request) -> ChatResponse:
         """Primary synchronous chat inference endpoint with memory context and bridge actions."""
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
         start_t = time.perf_counter()
 
         user_text = (req.text or "").strip()
@@ -421,10 +439,16 @@ def create_app() -> FastAPI:
     @app.get("/api/v2/chat/stream", tags=["Chat"])
     @app.post("/api/v2/chat/stream", tags=["Chat"])
     async def chat_stream_endpoint(
+        request: Request,
         req: Optional[ChatRequest] = None,
         text: Optional[str] = Query(default=None),
     ) -> StreamingResponse:
         """Token-by-token streaming inference using Server-Sent Events (SSE)."""
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
         messages: List[Dict[str, str]] = []
         user_text = ""
         if req is not None:
@@ -682,8 +706,18 @@ def create_app() -> FastAPI:
         )
 
     @app.get("/api/v2/graph/nodes", tags=["Graph"])
-    def get_graph_nodes_endpoint(limit: int = 50, offset: int = 0, query: Optional[str] = None) -> Dict[str, Any]:
+    def get_graph_nodes_endpoint(
+        request: Request = None,
+        limit: int = 50,
+        offset: int = 0,
+        query: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Fetch core memory nodes with optional filtering and stripped binary embeddings."""
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
         safe_limit = max(1, min(limit, 200))
         try:
             nodes = memory_vault.get_all_core_memories()
@@ -712,12 +746,18 @@ def create_app() -> FastAPI:
 
     @app.get("/api/v2/graph/links", tags=["Graph"])
     def get_graph_links_endpoint(
+        request: Request = None,
         node_id: Optional[int] = None,
         direction: str = "both",
         min_weight: float = 0.0,
         limit: int = 100,
     ) -> Dict[str, Any]:
         """Fetch relationship links across neural graph nodes with normalized endpoints."""
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
         safe_limit = max(1, min(limit, 500))
         try:
             links = memory_vault.get_memory_links(node_id=node_id, direction=direction, min_weight=min_weight)
@@ -744,8 +784,17 @@ def create_app() -> FastAPI:
             return {"count": 0, "links": [], "error": str(e)}
 
     @app.get("/api/v2/graph/triples", tags=["Graph"])
-    def get_graph_triples_endpoint(node_id: Optional[int] = None, limit: int = 50) -> Dict[str, Any]:
+    def get_graph_triples_endpoint(
+        request: Request = None,
+        node_id: Optional[int] = None,
+        limit: int = 50,
+    ) -> Dict[str, Any]:
         """Fetch structured RDF semantic triples (<Subject, Predicate, Object>)."""
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
         safe_limit = max(1, min(limit, 200))
         try:
             triples = memory_vault.get_semantic_triples(node_id=node_id, limit=safe_limit)
@@ -756,10 +805,16 @@ def create_app() -> FastAPI:
     @app.get("/api/v2/graph/traverse/{node_id}", response_model=GraphTraverseResponse, tags=["Graph"])
     def traverse_graph_endpoint(
         node_id: int,
+        request: Request = None,
         max_hops: int = 2,
         min_weight: float = 0.1,
     ) -> GraphTraverseResponse:
         """Multi-hop subgraph traversal from a starting node."""
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
         safe_hops = max(1, min(max_hops, 5))
         try:
             res = memory_vault.traverse_subgraph(start_node_id=node_id, max_hops=safe_hops, min_weight=min_weight)
@@ -777,8 +832,13 @@ def create_app() -> FastAPI:
             ) from e
 
     @app.get("/api/v2/graph/export/nodes.csv", tags=["Graph"])
-    def export_graph_nodes_csv() -> Response:
+    def export_graph_nodes_csv(request: Request = None) -> Response:
         """Export all core memory nodes as a CSV file."""
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
         import csv
         import io
         out = io.StringIO()
@@ -790,7 +850,12 @@ def create_app() -> FastAPI:
                     "SELECT id, node_type, importance_score, content FROM core_memories ORDER BY id"
                 ).fetchall()
                 for r in rows:
-                    writer.writerow([r[0], r[1] or "fact", r[2] if r[2] is not None else 5, r[3] or ""])
+                    writer.writerow([
+                        r[0],
+                        _sanitize_csv_cell(r[1] or "fact"),
+                        r[2] if r[2] is not None else 5,
+                        _sanitize_csv_cell(r[3] or ""),
+                    ])
         except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
             logger.warning(f"Error querying nodes for CSV export: {e}")
 
@@ -801,8 +866,13 @@ def create_app() -> FastAPI:
         )
 
     @app.get("/api/v2/graph/export/edges.csv", tags=["Graph"])
-    def export_graph_edges_csv() -> Response:
+    def export_graph_edges_csv(request: Request = None) -> Response:
         """Export all memory relation links as a CSV file."""
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
         import csv
         import io
         out = io.StringIO()
@@ -816,7 +886,13 @@ def create_app() -> FastAPI:
                     "COALESCE(weight, 1.0) AS weight FROM memory_links ORDER BY rowid"
                 ).fetchall()
                 for r in rows:
-                    writer.writerow([r[0], r[1], r[2], r[3] or "RELATES_TO", r[4] if r[4] is not None else 1.0])
+                    writer.writerow([
+                        r[0],
+                        r[1],
+                        r[2],
+                        _sanitize_csv_cell(r[3] or "RELATES_TO"),
+                        r[4] if r[4] is not None else 1.0,
+                    ])
         except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
             logger.warning(f"Error querying edges for CSV export: {e}")
 
@@ -831,8 +907,17 @@ def create_app() -> FastAPI:
     # ------------------------------------------------------------------------
 
     @app.get("/api/v2/logs/recent", response_model=LogsResponse, tags=["Logs"])
-    def get_recent_logs_endpoint(limit: int = 50, category: Optional[str] = None) -> LogsResponse:
+    def get_recent_logs_endpoint(
+        request: Request = None,
+        limit: int = 50,
+        category: Optional[str] = None,
+    ) -> LogsResponse:
         """Fetch recent session journal events or plugin execution logs."""
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
         safe_limit = max(1, min(limit, 200))
         events = []
         try:
@@ -856,8 +941,13 @@ def create_app() -> FastAPI:
         return LogsResponse(count=len(events), logs=events)
 
     @app.get("/api/v2/logs/stream", tags=["Logs"])
-    async def stream_logs_endpoint() -> StreamingResponse:
+    async def stream_logs_endpoint(request: Request = None) -> StreamingResponse:
         """Stream live system log events via Server-Sent Events."""
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
         async def log_generator() -> AsyncGenerator[str, None]:
             last_count = 0
             for _ in range(30):
@@ -912,9 +1002,9 @@ def create_app() -> FastAPI:
         if not user_text:
             return ""
 
-        # Invoke chat endpoint logic
+        # Invoke chat endpoint logic off the main event loop
         req = ChatRequest(text=user_text)
-        resp = chat_endpoint(req)
+        resp = await asyncio.to_thread(chat_endpoint, req, request)
 
         user_escaped = html.escape(str(user_text), quote=True)
         thinking_escaped = html.escape(str(resp.thinking), quote=True) if resp.thinking else ""
@@ -1043,8 +1133,13 @@ def create_app() -> FastAPI:
         """
 
     @app.post("/htmx/plugins/{name}/toggle", response_class=HTMLResponse, tags=["HTMX"])
-    def htmx_plugin_toggle(name: str) -> str:
+    def htmx_plugin_toggle(name: str, request: Request = None) -> str:
         """HTMX endpoint: toggles plugin and returns single updated <tr>."""
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
         cmd = name.strip()
         if cmd not in plugin_registry.plugins:
             return ""
@@ -1082,132 +1177,32 @@ def create_app() -> FastAPI:
 
         triple_items = "".join([
             f"<li class='text-xs font-mono text-zinc-300 py-1 border-b border-zinc-800/40'>"
-            f"<span class='text-blue-400 font-semibold'>[{t.get('predicate', 'RELATES_TO')}]</span> "
-            f"{str(t.get('subject', ''))[:40]}... &rarr; {str(t.get('object', ''))[:40]}...</li>"
+            f"<span class='text-blue-400 font-semibold'>[{html.escape(str(t.get('predicate', 'RELATES_TO')))}]</span> "
+            f"{html.escape(str(t.get('subject', ''))[:40])}... &rarr; {html.escape(str(t.get('object', ''))[:40])}...</li>"
             for t in triples
         ]) if triples else "<li class='text-xs text-zinc-500'>No semantic triples found.</li>"
 
-        return f"""
-        <div class="space-y-4 p-4 flex flex-col h-full" x-data="window.graphVisualizer ? window.graphVisualizer() : {{}}" x-init="if (typeof initGraph === 'function') initGraph()">
-            <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
-                <div class="bg-zinc-900/80 p-3 rounded-xl border border-zinc-800 text-center shadow-sm">
-                    <span class="block text-2xl font-bold text-blue-400 font-mono">{stats.node_count}</span>
-                    <span class="text-[11px] uppercase tracking-wider text-zinc-500">Core Nodes</span>
-                </div>
-                <div class="bg-zinc-900/80 p-3 rounded-xl border border-zinc-800 text-center shadow-sm">
-                    <span class="block text-2xl font-bold text-purple-400 font-mono">{stats.link_count}</span>
-                    <span class="text-[11px] uppercase tracking-wider text-zinc-500">Memory Links</span>
-                </div>
-                <div class="bg-zinc-900/80 p-3 rounded-xl border border-zinc-800 text-center shadow-sm">
-                    <span class="block text-2xl font-bold text-emerald-400 font-mono">{len(stats.entity_types)}</span>
-                    <span class="text-[11px] uppercase tracking-wider text-zinc-500">Entity Types</span>
-                </div>
-                <div class="bg-zinc-900/80 p-3 rounded-xl border border-zinc-800 text-center shadow-sm">
-                    <span class="block text-2xl font-bold text-amber-400 font-mono">{len(stats.relationship_types)}</span>
-                    <span class="text-[11px] uppercase tracking-wider text-zinc-500">Relation Types</span>
-                </div>
-            </div>
-
-            <!-- Interactive Force-Directed Canvas + Detail Inspector -->
-            <div class="bg-zinc-950/90 rounded-2xl border border-zinc-800/80 overflow-hidden relative flex flex-col lg:flex-row shadow-2xl min-h-[460px]">
-                <!-- Canvas Viewport -->
-                <div class="flex-1 relative overflow-hidden bg-black/40 min-h-[350px]">
-                    <canvas id="graph-canvas" class="w-full h-full block cursor-grab active:cursor-grabbing"></canvas>
-                    
-                    <!-- Floating Type Filter Pills -->
-                    <div class="absolute top-3 left-3 flex flex-wrap items-center gap-1.5 bg-zinc-900/95 backdrop-blur-md px-3 py-1.5 rounded-xl border border-zinc-800 text-[11px] font-mono shadow-lg">
-                        <span class="text-zinc-500 font-semibold mr-1">Filter:</span>
-                        <button type="button" @click="toggleType('concept')" :class="activeTypes && activeTypes.includes('concept') ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40' : 'text-zinc-600 border-zinc-800/80'" class="px-2 py-0.5 rounded border transition-all">Concept</button>
-                        <button type="button" @click="toggleType('system')" :class="activeTypes && activeTypes.includes('system') ? 'bg-indigo-500/20 text-indigo-400 border-indigo-500/40' : 'text-zinc-600 border-zinc-800/80'" class="px-2 py-0.5 rounded border transition-all">System</button>
-                        <button type="button" @click="toggleType('entity')" :class="activeTypes && activeTypes.includes('entity') ? 'bg-pink-500/20 text-pink-400 border-pink-500/40' : 'text-zinc-600 border-zinc-800/80'" class="px-2 py-0.5 rounded border transition-all">Entity</button>
-                        <button type="button" @click="toggleType('episodic')" :class="activeTypes && activeTypes.includes('episodic') ? 'bg-amber-500/20 text-amber-400 border-amber-500/40' : 'text-zinc-600 border-zinc-800/80'" class="px-2 py-0.5 rounded border transition-all">Episodic</button>
-                    </div>
-
-                    <!-- Floating View Controls -->
-                    <div class="absolute bottom-3 left-3 flex items-center gap-1 bg-zinc-900/95 backdrop-blur-md px-2 py-1 rounded-xl border border-zinc-800 text-xs font-mono shadow-lg">
-                        <button type="button" @click="zoomIn()" class="w-6 h-6 rounded hover:bg-zinc-800 text-zinc-300 font-bold" title="Zoom In">+</button>
-                        <button type="button" @click="zoomOut()" class="w-6 h-6 rounded hover:bg-zinc-800 text-zinc-300 font-bold" title="Zoom Out">-</button>
-                        <button type="button" @click="resetView()" class="px-2 h-6 rounded hover:bg-zinc-800 text-[11px] text-zinc-400" title="Reset View">Reset</button>
-                    </div>
-
-                    <!-- Loading / Error Overlay -->
-                    <div x-show="loading" class="absolute inset-0 bg-zinc-950/80 flex items-center justify-center text-xs font-mono text-zinc-400">
-                        <div class="flex items-center gap-2">
-                            <span class="animate-spin text-purple-400">🌀</span>
-                            <span>Simulating Neural Memory Topology...</span>
-                        </div>
-                    </div>
-                    <div x-show="error" class="absolute inset-0 bg-zinc-950/90 flex items-center justify-center text-xs font-mono text-red-400 p-4 text-center" x-text="error"></div>
-                </div>
-
-                <!-- Node Inspector Sidebar -->
-                <div class="w-full lg:w-80 bg-zinc-900/90 border-t lg:border-t-0 lg:border-l border-zinc-800 p-4 flex flex-col justify-between">
-                    <div>
-                        <div class="flex items-center justify-between pb-3 border-b border-zinc-800/80 mb-3">
-                            <span class="text-xs font-bold uppercase tracking-wider text-zinc-400 font-mono">Node Inspector</span>
-                            <span x-show="selectedNode" class="text-xs font-mono text-purple-400 font-semibold" x-text="'#' + (selectedNode ? selectedNode.id : '')"></span>
-                        </div>
-                        <template x-if="selectedNode">
-                            <div class="space-y-3">
-                                <div>
-                                    <span class="text-[10px] uppercase font-bold font-mono px-2 py-0.5 rounded"
-                                          :class="typeBadgeClass ? typeBadgeClass(selectedNode.node_type) : ''"
-                                          x-text="selectedNode.node_type"></span>
-                                </div>
-                                <div>
-                                    <h4 class="text-[10px] uppercase font-mono text-zinc-500 font-semibold mb-1">Content</h4>
-                                    <p class="text-xs text-zinc-200 bg-zinc-950/80 p-2.5 rounded-lg border border-zinc-800/80 font-mono leading-relaxed max-h-32 overflow-y-auto" x-text="selectedNode.content"></p>
-                                </div>
-                                <div class="grid grid-cols-2 gap-2 text-xs font-mono">
-                                    <div class="bg-zinc-950/60 p-2 rounded border border-zinc-800/60">
-                                        <span class="text-zinc-500 text-[10px] block">Importance</span>
-                                        <span class="text-emerald-400 font-bold" x-text="selectedNode.importance + '/10'"></span>
-                                    </div>
-                                    <div class="bg-zinc-950/60 p-2 rounded border border-zinc-800/60">
-                                        <span class="text-zinc-500 text-[10px] block">Connected Links</span>
-                                        <span class="text-purple-400 font-bold" x-text="selectedNodeNeighbors ? selectedNodeNeighbors.length : 0"></span>
-                                    </div>
-                                </div>
-                                <div x-show="selectedNodeNeighbors && selectedNodeNeighbors.length > 0">
-                                    <h4 class="text-[10px] uppercase font-mono text-zinc-500 font-semibold mb-1">Relationships</h4>
-                                    <div class="space-y-1 max-h-28 overflow-y-auto">
-                                        <template x-for="link in selectedNodeNeighbors" :key="link.id">
-                                            <div class="text-[10px] font-mono p-1 rounded bg-zinc-950/50 border border-zinc-800/40 text-zinc-300 flex items-center justify-between">
-                                                <span class="text-purple-400 font-semibold" x-text="link.relation_type"></span>
-                                                <span class="text-zinc-500" x-text="'#' + (link.sourceId === selectedNode.id ? link.targetId : link.sourceId)"></span>
-                                            </div>
-                                        </template>
-                                    </div>
-                                </div>
-                            </div>
-                        </template>
-                        <template x-if="!selectedNode">
-                            <div class="py-12 text-center text-zinc-500 font-mono text-xs">
-                                <span class="text-2xl block mb-2">🔍</span>
-                                <p>Click any node in the canvas to inspect content and relations.</p>
-                            </div>
-                        </template>
-                    </div>
-
-                    <!-- Actions / CSV Download Links -->
-                    <div class="pt-3 border-t border-zinc-800/80 flex items-center justify-between text-[11px] font-mono mt-4">
-                        <a href="/api/v2/graph/export/nodes.csv" download class="text-blue-400 hover:text-blue-300 transition-colors flex items-center gap-1">
-                            <span>📥</span> <span>Nodes CSV</span>
-                        </a>
-                        <a href="/api/v2/graph/export/edges.csv" download class="text-purple-400 hover:text-purple-300 transition-colors flex items-center gap-1">
-                            <span>📥</span> <span>Edges CSV</span>
-                        </a>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Recent Triples List -->
-            <div class="bg-zinc-900/60 p-4 rounded-xl border border-zinc-800/80">
-                <h3 class="text-xs font-bold uppercase tracking-wider text-zinc-400 font-mono mb-2">Recent RDF Semantic Triples</h3>
-                <ul class="space-y-1">{triple_items}</ul>
-            </div>
-        </div>
-        """
+        fallback_graph_html = (
+            f'<div class="space-y-4 p-4 flex flex-col h-full">'
+            f'<div><span>{stats.node_count}</span><span>Core Nodes</span>'
+            f'<span>{stats.link_count}</span><span>Memory Links</span>'
+            f'<span>{len(stats.entity_types)}</span><span>Entity Types</span>'
+            f'<span>{len(stats.relationship_types)}</span><span>Relation Types</span></div>'
+            f'<canvas id="graph-canvas"></canvas>'
+            f'<a href="/api/v2/graph/export/nodes.csv" download>Nodes CSV</a>'
+            f'<a href="/api/v2/graph/export/edges.csv" download>Edges CSV</a>'
+            f'<ul>{triple_items}</ul></div>'
+        )
+        engine = get_template_engine()
+        ctx = {
+            "stats": stats,
+            "node_count": stats.node_count,
+            "link_count": stats.link_count,
+            "entity_type_count": len(stats.entity_types),
+            "relationship_type_count": len(stats.relationship_types),
+            "triples": triples,
+        }
+        return engine.render("graph_viewer.html", context=ctx, fallback_str=fallback_graph_html)
 
     @app.get("/htmx/logs", response_class=HTMLResponse, tags=["HTMX"])
     def htmx_logs_summary() -> str:

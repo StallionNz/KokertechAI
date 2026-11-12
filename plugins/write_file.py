@@ -43,8 +43,8 @@ def execute(intent_json):
     full_path = os.path.abspath(os.path.join(WORKSPACE_DIR, clean_path))
     
     # Critical Security Gate: containment, not a string prefix.
-    norm_root = os.path.normcase(os.path.abspath(WORKSPACE_DIR))
-    if not is_within_workspace(full_path, WORKSPACE_DIR) or os.path.normcase(full_path) == norm_root: 
+    norm_root = os.path.normcase(os.path.realpath(WORKSPACE_DIR))
+    if not is_within_workspace(full_path, WORKSPACE_DIR) or os.path.normcase(os.path.realpath(full_path)) == norm_root: 
         return "❌ Security Exception: Target path is outside the strictly enforced workspace or is the workspace root."
         
     try:

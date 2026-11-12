@@ -114,6 +114,8 @@ def ensure_agency_tables():
                     energy_shift REAL DEFAULT 0.0
                 )
             """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_bias_ledger_timestamp ON bias_ledger(timestamp DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_growth_arcs_timestamp ON growth_arcs(timestamp DESC)")
             conn.commit()
         finally:
             if hasattr(conn, "close"):

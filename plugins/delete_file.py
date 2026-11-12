@@ -34,8 +34,8 @@ def execute(intent_json):
     full_path = os.path.abspath(os.path.join(WORKSPACE_DIR, clean_path))
     
     # Security Gate: Prevent traversing out of workspace or deleting workspace root
-    norm_root = os.path.normcase(os.path.abspath(WORKSPACE_DIR))
-    if not is_within_workspace(full_path, WORKSPACE_DIR) or os.path.normcase(full_path) == norm_root: 
+    norm_root = os.path.normcase(os.path.realpath(WORKSPACE_DIR))
+    if not is_within_workspace(full_path, WORKSPACE_DIR) or os.path.normcase(os.path.realpath(full_path)) == norm_root: 
         return "❌ Security Exception: Target path is outside the strictly enforced workspace or is the workspace root."
         
     if not os.path.exists(full_path):
@@ -49,6 +49,10 @@ def execute(intent_json):
         permanent = permanent.strip().lower() in ("true", "1", "yes")
         
     use_soft_delete = bool(soft) and not bool(permanent)
+    require_confirm = bool(intent_json.get("require_confirmation", False)) or (intent_json.get("confirm") is False)
+    confirmed = bool(intent_json.get("confirmed", False) or intent_json.get("confirmed_by_user", False))
+    if not use_soft_delete and require_confirm and not confirmed:
+        return f"⚠️ Dangerous Action: Permanent deletion of '{full_path}' requires explicit user confirmation."
 
     try:
         if use_soft_delete:

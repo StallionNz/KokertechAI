@@ -55,16 +55,20 @@ def store_episodic(
             (ts, session_id, summary, tags_json, importance, meta_json),
         )
         eid = cursor.lastrowid
-        conn.commit()
-        # Update session entry count
+        # Update session entry count inside the same transaction
         conn.execute(
             "UPDATE session_metadata SET entry_count = entry_count + 1 WHERE session_id = ?",
             (session_id,),
         )
+        conn.commit()
         # FTS sync (inside with block while conn is open)
         mv = _get_mv()
         if mv and hasattr(mv, "_fts_sync_episodic_insert"):
             mv._fts_sync_episodic_insert(conn, eid, summary)
+        else:
+            from vault.search import _fts_sync_episodic_insert
+
+            _fts_sync_episodic_insert(conn, eid, summary)
     return eid
 
 

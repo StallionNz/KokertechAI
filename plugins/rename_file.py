@@ -36,8 +36,8 @@ def execute(intent_json):
     full_src = os.path.abspath(os.path.join(WORKSPACE_DIR, clean_src))
     full_dst = os.path.abspath(os.path.join(WORKSPACE_DIR, clean_dst))
     
-    norm_root = os.path.normcase(os.path.abspath(WORKSPACE_DIR))
-    if os.path.normcase(full_src) == norm_root or os.path.normcase(full_dst) == norm_root:
+    norm_root = os.path.normcase(os.path.realpath(WORKSPACE_DIR))
+    if os.path.normcase(os.path.realpath(full_src)) == norm_root or os.path.normcase(os.path.realpath(full_dst)) == norm_root:
         return "❌ Security Exception: Moving or replacing the workspace root is forbidden."
 
     # Security Gate: Both paths must be inside the workspace

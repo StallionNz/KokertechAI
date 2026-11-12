@@ -15,7 +15,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtGui import QShortcut, QKeySequence, QAction, QTextCursor
 
 from config import CONFIG, WORKSPACE_DIR, save_settings
-from tabs.theme_builder_tab import get_all_themes
+from tabs.theme_builder_tab import get_all_themes, calculate_relative_luminance
 import plugin_registry
 
 # Wake word availability — defined in app_hotkeys.py
@@ -846,6 +846,10 @@ class AppUIMixin:
 
     def _set_tts_enabled(self, enabled):
         CONFIG["tts_enabled"] = enabled
+        if hasattr(self, "tts_enabled_cb") and self.tts_enabled_cb is not None:
+            self.tts_enabled_cb.blockSignals(True)
+            self.tts_enabled_cb.setChecked(bool(enabled))
+            self.tts_enabled_cb.blockSignals(False)
         save_settings()
 
     def apply_theme(self, theme_name):
@@ -854,21 +858,30 @@ class AppUIMixin:
         # Merge built-in + custom themes
         all_themes = get_all_themes()
         t = all_themes.get(theme_name, all_themes.get("Classic (Charcoal)", self.THEMES["Classic (Charcoal)"]))
+        hover_fg = "#000000" if calculate_relative_luminance(t.get("accent1", "#374151")) > 0.179 else "#FFFFFF"
         self.setStyleSheet(f"""
             QMainWindow {{ background-color: {t['bg']}; }}
             QWidget {{ background-color: {t['bg']}; color: {t['text']}; font-family: 'Consolas', monospace; }}
             QTabWidget::pane {{ border: 1px solid {t['accent1']}; }}
             QTabBar::tab {{ background-color: {t['bg_tab']}; border: 1px solid {t['accent1']}; padding: 8px 16px; color: {t['text_tab']}; }}
             QTabBar::tab:selected {{ background-color: {t['bg']}; color: {t['text']}; border-top: 2px solid {t['accent2']}; }}
-            QTextEdit, QLineEdit, QListWidget, QComboBox, QTreeWidget, QSpinBox, QTableWidget {{ background-color: {t['bg_alt']}; border: 1px solid {t['accent1']}; padding: 6px; color: {t['text']}; gridline-color: {t['accent1']}; }}
+            QTextEdit, QListWidget, QTreeWidget, QTableWidget {{ background-color: {t['bg_alt']}; border: 1px solid {t['accent1']}; padding: 6px; color: {t['text']}; gridline-color: {t['accent1']}; }}
+            QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{ background-color: {t['bg_alt']}; border: 1px solid {t['accent1']}; min-height: 24px; padding: 2px 6px; color: {t['text']}; }}
             QHeaderView::section {{ background-color: {t['bg_tab']}; color: {t['text_tab']}; padding: 4px; border: 1px solid {t['accent1']}; font-weight: bold; }}
             QPushButton {{ background-color: {t['bg_tab']}; color: {t['text']}; border: 1px solid {t['accent1']}; padding: 8px 16px; font-weight: bold; }}
-            QPushButton:hover {{ background-color: {t['accent1']}; color: #000; border: 1px solid {t['accent2']}; }}
+            QPushButton:hover {{ background-color: {t['accent1']}; color: {hover_fg}; border: 1px solid {t['accent2']}; }}
             QGroupBox {{ border: 1px solid {t['accent1']}; padding-top: 15px; margin-top: 10px; font-weight: bold; }}
             QGroupBox::title {{ subcontrol-origin: margin; left: 10px; padding: 0 3px 0 3px; }}
             QFrame#Separator {{ background-color: {t['accent1']}; }}
             QTextEdit#ThinkingDisplay {{ color: {t['text_tab']}; background-color: {t['bg_tab']}; font-size: 10pt; }}
             QTextEdit#AuditLog {{ background-color: {t['bg_tab']}; font-size: 9pt; color: {t['accent2']}; }}
+            QScrollBar:horizontal {{ height: 8px; background: {t['bg']}; border: none; }}
+            QScrollBar::handle:horizontal {{ background: {t['accent1']}; border-radius: 3px; min-width: 20px; }}
+            QScrollBar::handle:horizontal:hover {{ background: {t['accent2']}; }}
+            QScrollBar:vertical {{ width: 8px; background: {t['bg']}; border: none; }}
+            QScrollBar::handle:vertical {{ background: {t['accent1']}; border-radius: 3px; min-height: 20px; }}
+            QScrollBar::handle:vertical:hover {{ background: {t['accent2']}; }}
+            QScrollBar::add-line, QScrollBar::sub-line {{ width: 0px; height: 0px; border: none; background: none; }}
         """)
 
     def _update_protocol_badge(self):
@@ -1103,7 +1116,7 @@ class AppUIMixin:
         menu.addSeparator()
 
         act_clear = QAction("🗑️ Clear Display", self)
-        act_clear.triggered.connect(self.chat_display.clear)
+        act_clear.triggered.connect(lambda: (self.chat_display.clear(), self._show_welcome_card_if_empty()))
         menu.addAction(act_clear)
 
         menu.exec(self.chat_display.mapToGlobal(pos))
@@ -1700,7 +1713,7 @@ class AppUIMixin:
         self.brand_label = QLabel("KOKERTECH AI")
         self.brand_label.setToolTip("KokertechAI — autonomous desktop AI agent. 100% offline, user-owned, no telemetry.")
         sidebar_layout.addWidget(self.brand_label)
-        self.vram_status_lbl = QLabel(f"STATUS: VRAM Capped ({CONFIG['vram_limit_mb']}MB)")
+        self.vram_status_lbl = QLabel(f"STATUS: VRAM Capped ({CONFIG.get('vram_limit_mb', 4096)}MB)")
         self.vram_status_lbl.setStyleSheet("font-size: 9pt; color: #9CA3AF; padding: 2px;")
         self.vram_status_lbl.setToolTip("VRAM usage monitor — shows current GPU memory capped at configured limit")
         sidebar_layout.addWidget(self.vram_status_lbl)
@@ -1870,7 +1883,7 @@ class AppUIMixin:
         upper_header.addWidget(self.main_model_header_lbl)
         upper_header.addStretch()
         btn_clear = QPushButton("Clear")
-        btn_clear.clicked.connect(lambda: self.chat_display.clear())
+        btn_clear.clicked.connect(lambda: (self.chat_display.clear(), self._show_welcome_card_if_empty()))
         upper_header.addWidget(btn_clear)
         self.btn_toggle_inspector = QPushButton("📊 Inspector")
         self.btn_toggle_inspector.setToolTip("Toggle Right Inspector Drawer (Ctrl+\\)")

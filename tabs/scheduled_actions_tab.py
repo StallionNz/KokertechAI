@@ -549,8 +549,8 @@ class ScheduledActionsTabMixin:
                 logger.error(f"Failed to update task #{task['id']}: {e}")
 
             # Update UI on main thread
-            from PyQt6.QtCore import QTimer
-            QTimer.singleShot(0, lambda: (
+            from utils.qt_dispatch import run_on_main_thread
+            run_on_main_thread(lambda: (
                 self._sa_refresh_tasks(),
                 self._sa_result_label.setText(
                     f"Last: {status} ({now_str})"

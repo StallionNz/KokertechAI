@@ -30,13 +30,25 @@ def get_project_version(workspace_dir: str = WORKSPACE_DIR) -> Tuple[Tuple[int, 
         try:
             with open(changelog, "r", encoding="utf-8") as f:
                 for line in f:
-                    m = re.search(r"##\s*\[(\d+)\.(\d+)\.(\d+)\]", line)
+                    m = re.search(r"##\s*\[?v?(\d+)\.(\d+)\.(\d+)\]?", line)
                     if m:
                         version_str = f"{m.group(1)}.{m.group(2)}.{m.group(3)}"
                         parts = [int(m.group(1)), int(m.group(2)), int(m.group(3)), 0]
                         return (parts[0], parts[1], parts[2], parts[3]), version_str
         except (OSError, ValueError):
-            pass
+            version_str = "0.37.0"
+    for candidate in ("version.py", "main.py", "config.py"):
+        cand_path = os.path.join(workspace_dir, candidate)
+        if os.path.exists(cand_path):
+            try:
+                with open(cand_path, "r", encoding="utf-8") as f:
+                    text = f.read()
+                m = re.search(r'__version__\s*=\s*["\']v?(\d+)\.(\d+)\.(\d+)["\']', text)
+                if m:
+                    version_str = f"{m.group(1)}.{m.group(2)}.{m.group(3)}"
+                    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), 0), version_str
+            except (OSError, ValueError):
+                version_str = "0.37.0"
     return (0, 37, 0, 0), version_str
 
 
@@ -46,7 +58,7 @@ def create_version_info_file(
     version_str: str = "0.37.0",
     company_name: str = "KokertechAI",
     file_description: str = "KokertechAI Desktop Automation System",
-    copyright_str: str = "Copyright (c) 2026 Jacques de Koker",
+    copyright_str: str = "Copyright (C) 2026 Kokertech Pty Ltd (Jacques de Koker)",
     product_name: str = "KokertechAI",
 ) -> str:
     """Generate a PyInstaller-compatible Windows version_info.txt resource file [EXT-34]."""
@@ -100,8 +112,9 @@ def main():
     try:
         import PyInstaller  # noqa: F401
     except ImportError:
-        print("[..] PyInstaller not found. Installing via pip...")
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "pyinstaller"])  # noqa: S603
+        print("[!] ERROR: PyInstaller is not installed in the active environment.")
+        print("    Please install it explicitly before building: pip install pyinstaller==6.12.0")
+        return 1
 
     # Guard: Windows file locking prevents overwriting a running executable and its DLLs
     try:
@@ -120,7 +133,7 @@ def main():
 
     icon_path = os.path.join(WORKSPACE_DIR, "kokertech.ico")
     main_script = os.path.join(WORKSPACE_DIR, "main.py")
-    version_file = os.path.join(WORKSPACE_DIR, "scripts", "version_info.txt")
+    version_file = os.path.join(WORKSPACE_DIR, "build", "version_info.txt")
 
     v_tuple, v_str = get_project_version(WORKSPACE_DIR)
     create_version_info_file(version_file, version_tuple=v_tuple, version_str=v_str)
@@ -142,16 +155,17 @@ def main():
         f"--add-data={os.path.join(WORKSPACE_DIR, 'vault')};vault",
         f"--add-data={os.path.join(WORKSPACE_DIR, 'services')};services",
         f"--add-data={os.path.join(WORKSPACE_DIR, 'tabs')};tabs",
-        f"--add-data={os.path.join(WORKSPACE_DIR, '.agents')};.agents",
-        f"--add-data={os.path.join(WORKSPACE_DIR, 'conductor')};conductor",
         f"--add-data={os.path.join(WORKSPACE_DIR, 'cli')};cli",
         f"--add-data={os.path.join(WORKSPACE_DIR, 'subagents')};subagents",
         f"--add-data={os.path.join(WORKSPACE_DIR, 'agent')};agent",
         f"--add-data={os.path.join(WORKSPACE_DIR, 'static')};static",
+        f"--add-data={os.path.join(WORKSPACE_DIR, 'templates')};templates",
         "--hidden-import=PyQt6",
         "--hidden-import=PyQt6.QtCore",
         "--hidden-import=PyQt6.QtGui",
         "--hidden-import=PyQt6.QtWidgets",
+        "--hidden-import=PyQt6.QtWebEngineCore",
+        "--hidden-import=PyQt6.QtWebEngineWidgets",
         "--hidden-import=logging_config",
         "--hidden-import=config",
         "--hidden-import=ai_base",
@@ -164,6 +178,9 @@ def main():
         "--hidden-import=cli.commands",
         "--hidden-import=cli.session",
         "--collect-all=llama_cpp",
+        "--collect-all=PyQt6_WebEngine",
+        "--exclude-module=tests",
+        "--exclude-module=pytest",
     ]
 
     # Explicitly bundle llama_cpp shared libraries if available
@@ -201,19 +218,23 @@ def main():
             try:
                 with open(readme_path, "w", encoding="utf-8") as f:
                     f.write(
-                        "Place your .gguf model files in this folder, or select a custom models directory in Settings.\n"
+                        "Place your .gguf model files in this folder, or select a custom models directory in Settings.\n\n"
+                        "Recommended Architectures & Quantizations:\n"
+                        "- 4GB-8GB VRAM / RAM: Q4_K_M or Q5_K_M (e.g. Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf)\n"
+                        "- 8GB-16GB VRAM / RAM: Q5_K_M or Q8_0 (e.g. Qwen2.5-Coder-14B-Instruct-Q5_K_M.gguf)\n"
+                        "- 16GB+ VRAM / RAM: Q8_0 or 32B models\n"
                     )
             except OSError:
                 pass
-        for cfg_file in ("app_settings.json", "user_identity.json", "kokertech.ico", "kokertech_icon.png"):
-            src = os.path.join(WORKSPACE_DIR, cfg_file)
-            dst = os.path.join(dist_dir, cfg_file)
+        for asset_file in ("kokertech.ico", "kokertech_icon.png", "LICENSE", "README.md"):
+            src = os.path.join(WORKSPACE_DIR, asset_file)
+            dst = os.path.join(dist_dir, asset_file)
             if os.path.exists(src) and not os.path.exists(dst):
                 try:
                     import shutil
                     shutil.copy2(src, dst)
                 except OSError as e:
-                    print(f"[!] Warning: could not copy {cfg_file} to dist: {e}")
+                    print(f"[!] Warning: could not copy {asset_file} to dist: {e}")
         print("\n" + "=" * 60)
         print("BUILD SUCCESSFUL!")
         print(f"Output available in: {dist_dir}")

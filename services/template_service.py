@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import html
 import logging
 import os
+import re
 from typing import Any, Optional
 
 try:
@@ -63,15 +65,34 @@ class TemplateEngine:
         if fallback_str is not None:
             return fallback_str
 
+        # Path traversal guard for template_name
+        norm_dir = os.path.normcase(os.path.realpath(self.templates_dir))
+        template_path = os.path.abspath(os.path.join(self.templates_dir, template_name))
+        norm_target = os.path.normcase(os.path.realpath(template_path))
+        if not norm_target.startswith(norm_dir + os.sep) and norm_target != norm_dir:
+            logger.warning("Path traversal rejected for template_name: %s", template_name)
+            return ""
+
         # Basic key substitution fallback if Jinja2 is unavailable
-        template_path = os.path.join(self.templates_dir, template_name)
         if os.path.isfile(template_path):
             try:
                 with open(template_path, "r", encoding="utf-8") as f:
                     content = f.read()
-                for k, v in ctx.items():
-                    content = content.replace(f"{{{{ {k} }}}}", str(v))
-                return content
+
+                def _token_replacer(match):
+                    expr = match.group(1)
+                    parts = expr.split(".")
+                    val: Any = ctx
+                    for part in parts:
+                        if isinstance(val, dict) and part in val:
+                            val = val[part]
+                        elif hasattr(val, part):
+                            val = getattr(val, part)
+                        else:
+                            return match.group(0)
+                    return html.escape(str(val))
+
+                return re.sub(r"\{\{\s*([\w.]+)\s*\}\}", _token_replacer, content)
             except OSError as err:
                 logger.debug("Fallback file read failed for %s: %s", template_name, err)
 
@@ -87,3 +108,12 @@ def get_template_engine() -> TemplateEngine:
     if _GLOBAL_ENGINE is None:
         _GLOBAL_ENGINE = TemplateEngine()
     return _GLOBAL_ENGINE
+
+
+def _reset_template_engine() -> None:
+    """Reset the global TemplateEngine singleton (for tests and teardown)."""
+    global _GLOBAL_ENGINE
+    _GLOBAL_ENGINE = None
+
+
+_reset_template_engine_for_tests = _reset_template_engine

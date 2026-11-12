@@ -37,16 +37,34 @@ def _detect_workspace_dir() -> str:
             return exe_dir
         if os.path.exists(os.path.join(parent, "app_settings.json")):
             return parent
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass and not os.path.exists(exe_dir) and os.path.exists(meipass):
+            return meipass
         return exe_dir
 
     return os.path.dirname(os.path.abspath(__file__))
 
 
+def _resolve_bundled_dir(subpath: str) -> str:
+    """Resolve bundled directory, checking WORKSPACE_DIR first then PyInstaller _MEIPASS when frozen."""
+    candidate = os.path.join(WORKSPACE_DIR, subpath)
+    if os.path.exists(candidate):
+        return candidate
+    import sys
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bundled = os.path.join(meipass, subpath)
+        if os.path.exists(bundled):
+            return bundled
+    return candidate
+
+
 WORKSPACE_DIR = _detect_workspace_dir()
+BUNDLE_DIR = getattr(__import__("sys"), "_MEIPASS", WORKSPACE_DIR)
 SETTINGS_PATH = os.path.join(WORKSPACE_DIR, "app_settings.json")
 IDENTITY_PATH = os.path.join(WORKSPACE_DIR, "user_identity.json")
 DB_PATH = os.path.join(WORKSPACE_DIR, "kokertech_vault.db")
-PLUGIN_DIR = os.path.join(WORKSPACE_DIR, "plugins")
+PLUGIN_DIR = _resolve_bundled_dir("plugins")
 SUMMARY_FILE = os.environ.get("KOKERTECH_TEST_SUMMARY_FILE") or os.path.join(WORKSPACE_DIR, "context_summary.txt")
 
 
@@ -172,6 +190,7 @@ CONFIG = {
     "agent_contract_max_chars": 2500,
     "prompt_size_budget_chars": 12000,
     "intent_router_enabled": False,
+    "allow_network_tools": True,
     "vault_llm_tag_extraction": False,
     "cognitive_auditor_enabled": False,
     "desire_engine_enabled": False,

@@ -126,12 +126,25 @@ def execute(intent_json):
         pass
 
     # --- Local path fallback ------------------------------------------
+    # Screen code through AST policy guard before local fallback execution
+    try:
+        from services.tool_execution_service import CommandPolicyGuard, RiskLevel
+        risk, reason = CommandPolicyGuard.screen_python_code(code_content)
+        if risk == RiskLevel.DESTRUCTIVE:
+            return f"❌ Script blocked by security policy: {reason}"
+    except ValueError as e:
+        return f"❌ Script blocked by security policy: {e}"
+    except (ImportError, AttributeError):
+        # graceful fallback: allow local execution if CommandPolicyGuard is unavailable
+        pass
+
     scratch_dir = os.path.join(WORKSPACE_DIR, "_scratch")
     os.makedirs(scratch_dir, exist_ok=True)
     script_path = os.path.join(scratch_dir, script_name)
 
     try:
         from scripts.safe_subprocess import run_with_limits, MemoryLimitExceeded
+        from docker_sandbox import _scrubbed_env
         import subprocess
 
         with open(script_path, "w", encoding="utf-8") as f:
@@ -139,10 +152,11 @@ def execute(intent_json):
 
         local_memory_mb = int(CONFIG.get("orchestration_default_memory_mb", 512))
         result = run_with_limits(
-            [sys.executable, script_path],
+            [sys.executable, "-I", script_path],
             cwd=WORKSPACE_DIR,
             timeout=timeout,
             memory_mb=local_memory_mb,
+            env=_scrubbed_env(),
         )
         stdout = result.stdout.strip() if result.stdout else ""
         stderr = result.stderr.strip() if result.stderr else ""

@@ -175,12 +175,25 @@ def get_session_context(limit: int = 10) -> str:
 
 
 def delete_session(session_id: str) -> bool:
-    """Delete a session and all its episodic entries."""
+    """Delete a session and all its episodic entries (including FTS5 index rows)."""
     ensure_tables_exist()
+    mv = _get_mv()
     with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id FROM episodic_journal WHERE session_id = ?",
+            (session_id,),
+        ).fetchall()
         conn.execute("DELETE FROM episodic_journal WHERE session_id = ?", (session_id,))
         conn.execute("DELETE FROM session_metadata WHERE session_id = ?", (session_id,))
         conn.commit()
+        for r in rows:
+            eid = r["id"]
+            if mv and hasattr(mv, "_fts_sync_episodic_delete"):
+                mv._fts_sync_episodic_delete(conn, eid)
+            else:
+                from vault.search import _fts_sync_episodic_delete
+
+                _fts_sync_episodic_delete(conn, eid)
     return True
 
 
@@ -287,23 +300,23 @@ def get_persona_leaderboard(limit: int = 10) -> list:
     ensure_tables_exist()
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT persona_a AS persona FROM persona_votes "
-            "UNION SELECT persona_b AS persona FROM persona_votes"
+            "WITH personas AS ("
+            "  SELECT persona_a AS persona FROM persona_votes "
+            "  UNION "
+            "  SELECT persona_b AS persona FROM persona_votes"
+            ") "
+            "SELECT p.persona AS persona, "
+            "       COUNT(v.id) AS total, "
+            "       SUM(CASE WHEN v.winner = p.persona THEN 1 ELSE 0 END) AS wins "
+            "FROM personas p "
+            "JOIN persona_votes v ON (v.persona_a = p.persona OR v.persona_b = p.persona) "
+            "GROUP BY p.persona"
         ).fetchall()
-    leaderboard = {}
-    for r in rows:
-        persona = r["persona"]
-        with get_conn() as conn:
-            total = conn.execute(
-                "SELECT COUNT(*) AS c FROM persona_votes WHERE persona_a = ? OR persona_b = ?",
-                (persona, persona),
-            ).fetchone()["c"]
-            wins = conn.execute(
-                "SELECT COUNT(*) AS c FROM persona_votes WHERE winner = ?",
-                (persona,),
-            ).fetchone()["c"]
-        leaderboard[persona] = {"persona": persona, "wins": wins, "total": total}
-    return sorted(leaderboard.values(), key=lambda x: x["wins"] / max(x["total"], 1), reverse=True)[:limit]
+    leaderboard = [
+        {"persona": r["persona"], "wins": int(r["wins"] or 0), "total": int(r["total"] or 0)}
+        for r in rows
+    ]
+    return sorted(leaderboard, key=lambda x: x["wins"] / max(x["total"], 1), reverse=True)[:limit]
 
 
 def get_recent_persona_votes(limit: int = 10) -> list:

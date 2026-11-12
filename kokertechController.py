@@ -5,8 +5,9 @@
 #   canonical windowless utils.gpu probe (fixes shell=True cmd.exe-parsing
 #   regression; subprocess import removed).
 from __future__ import annotations
-
 import os
+import sqlite3
+
 import re
 import sys
 import threading
@@ -107,6 +108,8 @@ class KokertechController:
         try:
             self._prompt_pipeline = svc.get("prompt_pipeline")
         except (KeyError, ValueError, AttributeError):
+            self._prompt_pipeline = None
+        if self._prompt_pipeline is None:
             from services.prompt_pipeline import PromptPipeline
             self._prompt_pipeline = PromptPipeline()
         self.prompt_pipeline = self._prompt_pipeline
@@ -478,8 +481,8 @@ class KokertechController:
             self._context_pool.submit(_weighted),
         ]
         for f in futures:
-            name, value = f.result()
-            components[name] = value
+            try: name, value = f.result(timeout=10.0); components[name] = value
+            except TimeoutError: self.logger.warning("Context component lookup timed out after 10s")
         return components
 
     def _format_biases(self, agent_type):
@@ -586,7 +589,13 @@ class KokertechController:
     def _inject_agent_contract(self, system_prompt, max_chars: Optional[int] = None):
         """Append an agent behavior contract to the system prompt (delegates to PersonaFilter [REW-12])."""
         from services.prompt_pipeline import PersonaFilter, PromptContext
-        budget_chars = 4096 if max_chars is None else max_chars + len(system_prompt) + 1500
+        if max_chars is None:
+            try:
+                budget_chars = self._model_input_budget(self.model_name)
+            except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError):
+                budget_chars = 16384
+        else:
+            budget_chars = max_chars + len(system_prompt) + 1500
         cap = max_chars or int(CONFIG.get("agent_contract_max_chars", 2500) or 2500)
         ctx = PromptContext(
             system_prompt=system_prompt,
@@ -657,9 +666,9 @@ class KokertechController:
         if not active_skill:
             return system_prompt
         try:
-            skill_path = os.path.join(
-                self.workspace, ".blackbox", "skills", active_skill, "SKILL.md",
-            )
+            skill_path = os.path.join(self.workspace, ".agents", "skills", active_skill, "SKILL.md")
+            if not os.path.exists(skill_path):
+                skill_path = os.path.join(self.workspace, ".blackbox", "skills", active_skill, "SKILL.md")
             if not os.path.exists(skill_path):
                 self.logger.warning(f"Skill doc not found: {skill_path}")
                 return system_prompt
@@ -707,7 +716,7 @@ class KokertechController:
     def wipe_memory(self):
         with self._lock:
             self.history.clear()
-            self.compressed_context_summary = ""
+            self.compressed_context_summary = ""; getattr(self, "_history_svc", None) and (setattr(self._history_svc, "compressed_context_summary", ""), self._history_svc.history.clear())
         if os.path.exists(self.summary_file):
             try:
                 os.remove(self.summary_file)
@@ -804,7 +813,7 @@ class KokertechController:
             return self._fetch_context_components(
                 text, agent_type, episodic_limit=episodic_limit,
             )
-        except Exception as e:
+        except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError) as e:
             self.logger.warning(f"Parallel context fetch failed: {e}")
             return {
                 "context": "No prior history found.",
@@ -839,11 +848,11 @@ class KokertechController:
         Return shape is the KNOWLEDGE.md §3 Decision 8 error contract:
         {error, final, thinking, command, ts}.
         """
-        if pop_assistant:
-            if self.history and self.history[-1]["role"] == "assistant":
+        with self._lock:
+            if pop_assistant and self.history and self.history[-1]["role"] == "assistant":
                 self.history.pop()
-        if self.history and self.history[-1]["role"] == "user":
-            self.history.pop()
+            if self.history and self.history[-1]["role"] == "user":
+                self.history.pop()
         return {
             "error": err,
             "final": final if final is not None else f"\u274c {err}",
@@ -1021,7 +1030,7 @@ class KokertechController:
                 rag_result = self.rag_engine.answer(
                     query=rag_query,
                     session_id=memory_vault.get_current_session_id(),
-                    progress_callback=self.rag_progress_callback,
+                    progress_callback=self.rag_progress_callback, log_callback=self.rag_progress_callback,
                 )
                 if rag_result.get("error"):
                     log(f"RAG error: {rag_result['error']}")

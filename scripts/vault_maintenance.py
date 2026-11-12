@@ -761,7 +761,7 @@ def main() -> int:
         print(f"No vault found at {db_path} — nothing to do.")
         return 0
 
-    conn = sqlite3.connect(db_path, timeout=30)
+    conn = sqlite3.connect(db_path, timeout=15.0)
     try:
         rc = health_report(conn)
         # ----------------------------------------------------------------
@@ -812,7 +812,7 @@ def main() -> int:
         if args.census:
             # Dedicated READ-ONLY connection: census can never write, even
             # accidentally — matters when scheduled from cron.
-            ro = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            ro = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=15.0)
             try:
                 rc = census(ro)
             finally:

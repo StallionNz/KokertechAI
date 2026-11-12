@@ -16,6 +16,7 @@ Sprint 5 backlog item: MCP Client Integration.
 """
 
 import json
+import re
 import threading
 from typing import Optional, List, Dict, Tuple, Any
 
@@ -29,6 +30,20 @@ logger = get_logger(name="MCPClient")
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 DEFAULT_TIMEOUT = 30
+
+
+def _sanitize_error(message: str) -> str:
+    """Strip internal paths, URLs and host addresses from error strings.
+
+    MCP failures are surfaced to the UI and fed back into the model, so raw
+    request exceptions must not disclose loopback ports, private endpoints or
+    Windows filesystem layout.
+    """
+    clean = str(message)
+    clean = re.sub(r"https?://\S+", "<redacted-url>", clean)
+    clean = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b", "<redacted-host>", clean)
+    clean = re.sub(r"[A-Za-z]:\\[^\s'\"]+", "<redacted_path>", clean)
+    return clean
 DISCOVERY_TIMEOUT = 10
 
 
@@ -42,6 +57,9 @@ class MCPServerConnection:
             raise ValueError(
                 f"Invalid MCP server URL scheme: '{parsed.scheme}'. Only 'http' and 'https' are allowed."
             )
+        host = (parsed.hostname or "").strip().lower()
+        if host in ("169.254.169.254", "metadata.google.internal"):
+            raise ValueError(f"Blocked cloud metadata endpoint in MCP server URL: '{host}'")
         self.name = name
         self.url = url.rstrip("/")
         self.enabled = enabled
@@ -81,9 +99,9 @@ class MCPServerConnection:
         except requests.Timeout:
             raise TimeoutError(f"MCP request timed out: {method}")
         except requests.ConnectionError as e:
-            raise ConnectionError(f"MCP connection failed: {e}")
-        except Exception as e:
-            raise RuntimeError(f"MCP request failed: {e}")
+            raise ConnectionError(f"MCP connection failed: {_sanitize_error(e)}")
+        except (requests.RequestException, OSError, ValueError, RuntimeError, TypeError, KeyError) as e:
+            raise RuntimeError(f"MCP request failed: {_sanitize_error(e)}")
 
         error = data.get("error")
         if error:
@@ -101,7 +119,7 @@ class MCPServerConnection:
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {},
                 "clientInfo": {"name": "KokertechAI", "version": "1.0"},
-            })
+            }, timeout=DISCOVERY_TIMEOUT)
             self.server_info = result.get("serverInfo", {})
             return True
         except Exception as e:
@@ -221,8 +239,10 @@ class MCPClientManager:
         for conn_name, conn in self.servers.items():
             if not conn.enabled:
                 continue
+            safe_conn = re.sub(r"[^A-Za-z0-9_]", "_", conn_name.upper())
             for tool in conn.tools:
-                cmd_name = f"MCP_{conn_name.upper()}_{tool['name'].upper()}"
+                safe_tool = re.sub(r"[^A-Za-z0-9_]", "_", str(tool["name"]).upper())
+                cmd_name = f"MCP_{safe_conn}_{safe_tool}"
                 new_commands[cmd_name] = conn_name
 
                 if cmd_name not in registry.plugins:

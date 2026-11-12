@@ -184,6 +184,33 @@ class TestFastAPIChatEndpoints(unittest.TestCase):
         self.assertIn("sendChat()", resp.text)
         self.assertIn("/api/v2/chat/stream", resp.text)
 
+    def test_chat_requires_auth_when_token_configured(self):
+        """POST /api/v2/chat enforces auth token if web_api_token is set."""
+        from config import CONFIG
+        with patch.dict(CONFIG, {"web_api_token": "secret_vault_token_42"}):
+            # Unauthorized call fails with 401
+            resp_no_auth = self.client.post("/api/v2/chat", json={"text": "Hello"})
+            self.assertEqual(resp_no_auth.status_code, 401)
+
+            # Authorized call with Bearer token passes
+            mock_prov = MagicMock()
+            mock_prov.chat_completion.return_value = {"content": "Authorized response", "model": "test"}
+            with patch("kokerpro_fastapi.get_provider", return_value=mock_prov):
+                resp_auth = self.client.post(
+                    "/api/v2/chat",
+                    json={"text": "Hello"},
+                    headers={"Authorization": "Bearer secret_vault_token_42"},
+                )
+            self.assertEqual(resp_auth.status_code, 200)
+            self.assertIn("Authorized response", resp_auth.json()["reply"])
+
+    def test_chat_stream_requires_auth_when_token_configured(self):
+        """POST /api/v2/chat/stream enforces auth token if web_api_token is set."""
+        from config import CONFIG
+        with patch.dict(CONFIG, {"web_api_token": "secret_vault_token_42"}):
+            resp_no_auth = self.client.post("/api/v2/chat/stream", json={"text": "Hello"})
+            self.assertEqual(resp_no_auth.status_code, 401)
+
 
 class TestFastAPIClassificationAndSettings(unittest.TestCase):
     """Test intent classification and configuration endpoints."""

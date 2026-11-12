@@ -23,9 +23,13 @@ def execute(intent_json):
     if not target: 
         return "❌ Missing 'path' parameter."
     
-    full_path = os.path.abspath(os.path.join(WORKSPACE_DIR, target.lstrip("\\/")))
-    
-    if not is_within_workspace(full_path, WORKSPACE_DIR):
+    clean_target = str(target).strip().lstrip("\\/")
+    if not clean_target or clean_target == ".":
+        return "❌ Security Exception: Cannot target workspace root."
+
+    full_path = os.path.abspath(os.path.join(WORKSPACE_DIR, clean_target))
+    norm_root = os.path.normcase(os.path.realpath(WORKSPACE_DIR))
+    if not is_within_workspace(full_path, WORKSPACE_DIR) or os.path.normcase(os.path.realpath(full_path)) == norm_root:
         return "❌ Security Exception: Path traversal attempt blocked."
         
     if os.path.exists(full_path):
@@ -34,5 +38,5 @@ def execute(intent_json):
     try:
         os.makedirs(full_path, exist_ok=True)
         return f"✅ Created folder: {full_path}"
-    except Exception as e:
+    except (OSError, ValueError, RuntimeError, TypeError) as e:
         return f"❌ Create folder error: {str(e)}"

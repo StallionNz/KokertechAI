@@ -303,6 +303,7 @@ def process_batch(
                     chunks = [result.extracted_text]
 
                 total_chunks = len(chunks)
+                pending_contents: List[str] = []
                 for c_idx, chunk in enumerate(chunks):
                     if stop_event is not None and stop_event.is_set():
                         break
@@ -311,17 +312,22 @@ def process_batch(
                     progress.current_step = f"Indexing chunk {c_idx + 1}/{total_chunks}"
                     _dispatch_progress(progress_callback, progress)
 
-                    content = (
+                    pending_contents.append(
                         f"[{os.path.basename(fp)}] (part {c_idx + 1}/{total_chunks})\n{chunk}"
                         if total_chunks > 1
                         else f"[{os.path.basename(fp)}] {chunk}"
                     )
-                    node_id = memory_vault.store_memory(
-                        content,
-                        node_type="document",
-                        importance=5,
+
+                if pending_contents:
+                    # One embedding batch + one commit for the whole document
+                    # instead of a transaction and cache invalidation per chunk.
+                    result.node_ids.extend(
+                        memory_vault.store_memories_batch(
+                            pending_contents,
+                            node_type="document",
+                            importance=5,
+                        )
                     )
-                    result.node_ids.append(node_id)
             except (OSError, ValueError, TypeError, RuntimeError, KeyError) as exc:
                 result.status = "error"
                 result.error = f"Vault indexing failed: {exc}"

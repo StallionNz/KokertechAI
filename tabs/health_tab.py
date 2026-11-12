@@ -370,6 +370,7 @@ class HealthTabMixin:
 
         # Controller available — run real health check in background thread
         def _check():
+            from utils.qt_dispatch import run_on_main_thread
             try:
                 health = ctrl.provider_health_check(run_benchmark=False)
                 if health.get("ok"):
@@ -382,13 +383,11 @@ class HealthTabMixin:
                 else:
                     label = health.get("error", "Offline")
                     icon, color = "\U0001f534", "#EF4444"
-                from PyQt6.QtCore import QTimer
-                QTimer.singleShot(0, lambda i=icon, l=label, c=color: (
+                run_on_main_thread(lambda i=icon, l=label, c=color: (
                     self._set_health_provider_status(i, l, c)))
             except (RuntimeError, OSError, ValueError, TypeError, KeyError) as e:
                 err_str = str(e)
-                from PyQt6.QtCore import QTimer
-                QTimer.singleShot(0, lambda err=err_str: self._set_health_provider_status(
+                run_on_main_thread(lambda err=err_str: self._set_health_provider_status(
                     "\U0001f534", f"Offline ({err[:20]})" if err else "Offline", "#EF4444"))
 
         import threading
@@ -437,7 +436,8 @@ class HealthTabMixin:
             # CPU (interval=None = non-blocking, returns last reading)
             cpu = psutil.cpu_percent(interval=None)
             self.health_cpu_bar.setValue(int(cpu))
-            self.health_cpu_label.setText(f"{cpu:.0f}%")
+            cpu_tag = " (Elevated)" if cpu > 80 else " (Normal)"
+            self.health_cpu_label.setText(f"{cpu:.0f}%{cpu_tag}")
             if cpu > 80:
                 self.health_cpu_bar.setStyleSheet(
                     "QProgressBar::chunk { background-color: #EF4444; }"
@@ -455,7 +455,6 @@ class HealthTabMixin:
             self.health_ram_bar.setValue(int(ram.percent))
             used_gb = ram.used / (1024 ** 3)
             total_gb = ram.total / (1024 ** 3)
-            self.health_ram_label.setText(f"{used_gb:.1f}/{total_gb:.1f} GB")
             # Push to sparkline
             if hasattr(self, '_ram_sparkline'):
                 self._ram_sparkline.push(ram.percent)
@@ -463,20 +462,26 @@ class HealthTabMixin:
             ram_warn = self.context.get_config("ram_warning_pct", 80)
             ram_crit = self.context.get_config("ram_critical_pct", 95)
             if ram.percent >= ram_crit:
+                ram_tag = " (Critical)"
                 self.health_ram_bar.setStyleSheet(
                     "QProgressBar::chunk { background-color: #EF4444; }"
                 )
             elif ram.percent >= ram_warn:
+                ram_tag = " (Warning)"
                 self.health_ram_bar.setStyleSheet(
                     "QProgressBar::chunk { background-color: #FBBF24; }"
                 )
             else:
+                ram_tag = " (Normal)"
                 self.health_ram_bar.setStyleSheet(
                     "QProgressBar::chunk { background-color: #10B981; }"
                 )
+            self.health_ram_label.setText(f"{used_gb:.1f}/{total_gb:.1f} GB{ram_tag}")
 
             # Disk
-            disk = psutil.disk_usage("C:\\")
+            drive_root = os.path.splitdrive(WORKSPACE_DIR)[0]
+            disk_target = (drive_root + "\\") if drive_root else "C:\\"
+            disk = psutil.disk_usage(disk_target)
             self.health_disk_bar.setValue(int(disk.percent))
             free_gb = disk.free / (1024 ** 3)
             self.health_disk_label.setText(f"{free_gb:.0f} GB free")
@@ -565,8 +570,14 @@ class HealthTabMixin:
 
             # Error rate
             hour_ago = datetime.now(timezone.utc) - timedelta(hours=1)
+            lock = getattr(self, "_health_lock", None)
+            if lock is not None:
+                with lock:
+                    err_ts_snapshot = list(self._health_error_timestamps)
+            else:
+                err_ts_snapshot = list(self._health_error_timestamps)
             recent_errors = sum(
-                1 for t in self._health_error_timestamps if _to_utc(t) > hour_ago
+                1 for t in err_ts_snapshot if _to_utc(t) > hour_ago
             )
             self.health_error_rate_lbl.setText(
                 f"Error rate (last hour): {recent_errors}/hr"
@@ -589,7 +600,12 @@ class HealthTabMixin:
             logger.debug(f"Uptime label update failed: {e}")
 
         try:
-            error_count = len(self._health_error_timestamps)
+            lock = getattr(self, "_health_lock", None)
+            if lock is not None:
+                with lock:
+                    error_count = len(self._health_error_timestamps)
+            else:
+                error_count = len(self._health_error_timestamps)
             self.health_error_count_lbl.setText(f"Errors: {error_count}")
             if error_count > 0:
                 self.health_error_count_lbl.setStyleSheet(
@@ -746,3 +762,17 @@ class HealthTabMixin:
         elif minutes > 0:
             return f"{minutes}m {secs}s"
         return f"{secs}s"
+
+    def teardown_health(self) -> None:
+        """Stop the health polling timer cleanly during application shutdown."""
+        timer = getattr(self, "health_timer", None)
+        if timer is not None:
+            try:
+                timer.stop()
+            except (RuntimeError, AttributeError) as e:
+                logger.debug(f"Health timer stop skipped: {e}")
+
+    def teardown(self) -> None:
+        """Alias for teardown_health."""
+        self.teardown_health()
+

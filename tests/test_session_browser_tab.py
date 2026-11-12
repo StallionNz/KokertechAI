@@ -98,8 +98,14 @@ class TestSessionBrowserTabMixin(unittest.TestCase):
         obj._session_sessions_cache = [s1, s2]
         obj.session_search_input.setText("alpha")
         obj._session_browser_filter()
-        self.assertEqual(obj.session_table.rowCount(), 1)
-        self.assertEqual(obj.session_table.item(0, 0).text(), "abc-def")
+        self.assertEqual(obj.session_table.rowCount(), 2)
+        visible = [
+            r for r in range(obj.session_table.rowCount())
+            if not obj.session_table.isRowHidden(r)
+        ]
+        self.assertEqual(len(visible), 1)
+        self.assertEqual(obj.session_table.item(visible[0], 0).text(), "abc-def")
+        self.assertIn("1 session", obj.session_count_label.text())
 
     def test_filter_empty_shows_all(self):
         from tabs.session_browser_tab import SessionBrowserTabMixin

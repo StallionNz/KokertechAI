@@ -1068,6 +1068,11 @@ def _reset_services_registry():
         _reset_tool_execution_service_for_tests()
     except (ImportError, AttributeError):
         pass
+    try:
+        from services.template_service import _reset_template_engine_for_tests
+        _reset_template_engine_for_tests()
+    except (ImportError, AttributeError):
+        pass
 
 
 # Note: function-scoped qapp fixture
