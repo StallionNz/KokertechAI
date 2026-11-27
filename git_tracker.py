@@ -236,8 +236,8 @@ class GitTracker(QObject):
                             ))
 
                 status.dirty = (len(status.staged) > 0 or len(status.unstaged) > 0 or len(status.untracked) > 0)
-        except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-            pass
+        except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
+            logger.warning(f"git status failed; working-tree state is unknown: {exc}")
 
         return status
 

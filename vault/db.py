@@ -231,8 +231,8 @@ def auto_checkpoint_wal(
             row = conn.execute("PRAGMA database_list").fetchone()
             if row and len(row) > 2 and row[2]:
                 target_path = row[2]
-        except (sqlite3.Error, OSError, ValueError):
-            pass
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            logger.debug(f"Could not resolve DB path from connection; using configured path: {exc}")
     target_path = target_path or get_db_path()
     wal_path = f"{target_path}-wal"
     if not os.path.isfile(wal_path):

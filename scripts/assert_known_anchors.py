@@ -18,12 +18,14 @@
 #   from assert_known_anchors import (assert_no_stale_anchors,
 #                                     assert_no_wide_table_cells,
 #                                     assert_settings_tab_intact)  # pytest entry
-import json, re, sys
+import json, logging, re, sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 KNOWLEDGE_MD = REPO_ROOT / "KNOWLEDGE.md"
 CONTINUITY_PATH = REPO_ROOT / "docs" / "sessions" / "continuace_freebuff.md"
+logger = logging.getLogger(__name__)
+
 
 # Import continuity file consistency check.
 # Use importlib to avoid namespace-package resolution issues when this script is
@@ -311,7 +313,8 @@ def _load_continuity_check():
             mod.assert_appendix_b_consistency,
             mod.find_appendix_b_violations,
         )
-    except Exception as _exc:
+    except Exception as _exc:  # noqa: BLE001 — CI check: failure is reported as a finding, not an exception
+        logger.debug("Continuity check module load failed", exc_info=True)
         _CONTINUITY_CHECK_ERROR = str(_exc)
         return False
 
@@ -388,6 +391,7 @@ def main(argv=None):
     # and other Unicode chars that appear in wide-cell snippets.
     try:
         sys.stdout.reconfigure(encoding="utf-8")
+        # silent-catch audit: intentional — console reconfigure is best-effort and runs before logging setup.
     except (AttributeError, ValueError):
         pass
     if "--json" in argv:

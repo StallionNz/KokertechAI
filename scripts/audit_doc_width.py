@@ -238,6 +238,7 @@ def main(argv=None):
     # Windows console defaults to cp1252; ensure stdout can render Unicode.
     try:
         sys.stdout.reconfigure(encoding="utf-8")
+        # silent-catch audit: intentional — console reconfigure is best-effort and runs before logging setup.
     except (AttributeError, ValueError):
         pass
     if "--json" in argv:

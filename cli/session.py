@@ -1,12 +1,15 @@
 """cli.session — Session save/load/archive/template/backup for KokertechAI CLI."""
 
 import gzip
+import logging
 import json
 import os
 import shutil
 import zipfile
 from datetime import datetime
 from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 SESSIONS_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), ".sessions")
 ARCHIVE_DIR = os.path.join(SESSIONS_DIR, "archive")
@@ -324,8 +327,8 @@ def _backup_file(path: str) -> None:
                 os.remove(os.path.join(BACKUP_DIR, old))
             except OSError:
                 pass
-    except OSError:
-        pass
+    except OSError as exc:
+        logger.warning(f"Session backup failed for {path}: {exc}")
 
 
 # ── Integrity check ──

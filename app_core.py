@@ -264,7 +264,7 @@ class KokertechDashboard(
             try:
                 self._run_onboarding_or_show()
             except RuntimeError:
-                pass  # dashboard already deleted
+                pass  # silent-catch audit: intentional — dashboard already deleted
 
         try:
             from onboarding_wizard import is_first_run

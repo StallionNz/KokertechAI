@@ -28,12 +28,15 @@ Cross-references:
 
 from __future__ import annotations
 
+import logging
 import json
 import os
 import re
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import FrozenSet, Mapping, Optional
+logger = logging.getLogger(__name__)
+
 
 try:
     import tomllib
@@ -348,10 +351,10 @@ def detect(root_path: str) -> ProjectContext:
             )
             if has_vite_dep or has_vite_config:
                 frameworks.add("vite")
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError, TypeError, AttributeError):
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError, TypeError, AttributeError) as exc:
             # Malformed package.json -- skip framework detection gracefully.
             # Language detection still wins from the marker pass above.
-            pass
+            logger.debug(f"Could not parse package.json; skipping JS framework detection: {exc}")
 
     # ── Python framework detection ──
     frameworks.update(_detect_python_frameworks(root_path))

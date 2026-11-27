@@ -254,6 +254,7 @@ class KeepaliveContext:
             if self._log is not None:
                 try:
                     self._log(abort_msg)
+                    # silent-catch audit: intentional — the logging call itself failed; _last_breadcrumb records the abort.
                 except (RuntimeError, AttributeError):
                     pass
 

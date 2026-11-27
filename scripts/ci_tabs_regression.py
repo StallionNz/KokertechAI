@@ -18,6 +18,7 @@ Cron usage::
 from __future__ import annotations
 
 import argparse
+import logging
 import json
 import os
 import subprocess
@@ -27,6 +28,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal  # noqa: F401  (kept for downstream typing re-exports)
+logger = logging.getLogger(__name__)
+
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 # Ensure project root is on sys.path so that `from scripts.safe_subprocess`
@@ -124,7 +127,8 @@ def _run_one(test_file):
         return ("TIMEOUT", time.time() - t0, "", "(timeout)")
     except MemoryLimitExceeded as exc:
         return ("MEMORY", time.time() - t0, "", f"(memory limit: {exc})")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — CI gate: failures are collected into the report
+        logger.warning(f"Tab sweep subprocess failed: {exc!r}", exc_info=True)
         return ("ERROR", time.time() - t0, "", repr(exc))
 
 
@@ -170,6 +174,7 @@ def _write_baseline(path, files):
         if tmp.exists():
             try:
                 tmp.unlink()
+                # silent-catch audit: intentional — best-effort cleanup of a temporary baseline file.
             except OSError:
                 pass
 

@@ -55,7 +55,9 @@ class AutoOutputInterceptor:
         # Forward to original stream (always, even for None/empty).
         try:
             self._original.write(text)
-        except Exception:
+        except Exception:  # noqa: BLE001, S110 — original stream write must never raise
+            # silent-catch audit: intentional — forwarding to the original
+            # stream must not raise from inside a logging write.
             pass
         # Write to log file (skip empty/whitespace-only, prefix each line).
         if text is not None and text.strip() and self._log_fh:
@@ -65,18 +67,22 @@ class AutoOutputInterceptor:
                         if line.strip():
                             self._log_fh.write(f"[AUTO] {line}")
                     self._log_fh.flush()
+                # silent-catch audit: intentional — log-writer failures must not recurse into logging.
             except (OSError, AttributeError):
                 pass
 
     def flush(self):
         try:
             self._original.flush()
-        except Exception:
+        except Exception:  # noqa: BLE001, S110 — original stream flush must never raise
+            # silent-catch audit: intentional — flushing the original stream
+            # must not raise from inside a logging flush.
             pass
         if self._log_fh:
             try:
                 with self._lock:
                     self._log_fh.flush()
+                # silent-catch audit: intentional — log-writer flush failures must not recurse into logging.
             except (OSError, AttributeError):
                 pass
 
@@ -229,7 +235,9 @@ def init_auto_logging(log_file):
                     f"[AUTO] Unhandled exception: {exc_type.__name__}: {exc_value}\n"
                 )
                 stderr_write("".join(traceback.format_tb(exc_tb)))
-        except Exception:
+        except Exception:  # noqa: BLE001, S110 — excepthook logging guard must not mask the crash
+            # silent-catch audit: intentional — the excepthook must reach the
+            # original crash handler even when logging itself fails.
             pass
         # Always call the original excepthook so the default crash handler runs.
         if _original_excepthook:

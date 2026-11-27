@@ -6,6 +6,8 @@ For the complete historical changelog spanning all prior releases, see [docs/CHA
 
 ## [Unreleased]
 
+- **Gate 9 silent-catch paydown (separable slice)**: Added diagnostic breadcrumbs to 11 previously silent handlers (`cli/session.py`, `cli/project_context.py`, `auto_linker.py`, `git_tracker.py`, `workflow_engine.py`, `memory_vault.py`, `vault/db.py`, `vault/sessions.py`, `scripts/ci_tabs_regression.py`, `scripts/assert_known_anchors.py`) and marked 16 deliberate no-log guards in log-write, stream-flush, console-reconfigure and teardown paths with `silent-catch audit: intentional`. `scripts/silent_catch_baseline.json` is re-derived for this tree: 144 → 113 entries, Gate 9 CLEAN with 0 new sites. The remaining 109 keys (12 `Exception` handlers among them) are the sites whose fixes ride in the pending UI/CLI/vault hardening work, which brings the baseline to 97 when it lands.
+
 - **Universal Audit & Pre-Release Hardening**:
   - Hardened CI/CD pipelines (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) with SHA-pinned actions, explicit permissions, dependency installation, pre-release quality gates, and SHA-256 artifact checksums.
   - Resolved PyInstaller frozen `_MEIPASS` resource and plugin resolution (`config.py`, `scripts/build_exe.py`), added WebEngine bundling, and included `LICENSE` in release archives.

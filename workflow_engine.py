@@ -285,7 +285,7 @@ def _parse_steps_list(lines):
                 try:
                     params_raw = json.loads(params_raw)
                 except json.JSONDecodeError:
-                    pass  # keep as string
+                    logger.debug("Step params JSON invalid; keeping raw string", exc_info=True)
 
         step = WorkflowStep(
             name=current.get("name", ""),

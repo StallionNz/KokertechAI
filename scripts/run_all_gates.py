@@ -25,11 +25,13 @@ from pathlib import Path
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        # silent-catch audit: intentional — console reconfigure is best-effort and runs before logging setup.
     except (OSError, ValueError):
         pass
 if sys.stderr and hasattr(sys.stderr, "reconfigure"):
     try:
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        # silent-catch audit: intentional — console reconfigure is best-effort and runs before logging setup.
     except (OSError, ValueError):
         pass
 

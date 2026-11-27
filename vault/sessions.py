@@ -367,8 +367,8 @@ def generate_daily_summary(log_callback=None) -> int:
         meta = {}
         try:
             meta = json.loads(e["metadata"]) if e["metadata"] else {}
-        except (json.JSONDecodeError, TypeError):
-            pass
+        except (json.JSONDecodeError, TypeError) as exc:
+            logger.debug(f"Daily-summary metadata unparseable; treating as empty: {exc}")
         if meta.get("summarized_in_daily") != "true":
             unsummarized.append(e)
 

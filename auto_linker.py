@@ -70,8 +70,8 @@ def ensure_tables_exist():
                 conn.execute("ALTER TABLE memory_links ADD COLUMN timestamp TEXT DEFAULT ''")
                 conn.execute("UPDATE memory_links SET timestamp = datetime('now','localtime') WHERE timestamp IS NULL OR timestamp = ''")
             conn.commit()
-    except (sqlite3.Error, OSError, ValueError, KeyError):
-        pass
+    except (sqlite3.Error, OSError, ValueError, KeyError) as exc:
+        logger.warning(f"Memory-link schema migration failed: {exc}")
 
 
 def get_unlinked_node_ids() -> Tuple[List[int], Dict[int, str], set]:
@@ -108,7 +108,8 @@ def get_unlinked_node_ids() -> Tuple[List[int], Dict[int, str], set]:
                     linked_pairs.add((int(row[0]), int(row[1])))
 
             return all_ids, id_to_content, linked_pairs
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 — vault read fallback returns an empty graph
+        logger.debug(f"Unlinked-node read failed: {exc}")
         return [], {}, set()
 
 
@@ -123,7 +124,8 @@ def suggest_links(
     """
     try:
         ids, content, linked = get_unlinked_node_ids()
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 — link suggestions degrade to empty
+        logger.debug(f"Link suggestion read failed: {exc}")
         return []
 
     # Filter out empty/whitespace-only content nodes
