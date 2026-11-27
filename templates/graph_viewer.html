@@ -2,19 +2,19 @@
     <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
         <div class="bg-zinc-900/80 p-3 rounded-xl border border-zinc-800 text-center shadow-sm">
             <span class="block text-2xl font-bold text-blue-400 font-mono">{{ node_count }}</span>
-            <span class="text-[11px] uppercase tracking-wider text-zinc-500">Core Nodes</span>
+            <span class="text-[11px] uppercase tracking-wider text-zinc-400">Core Nodes</span>
         </div>
         <div class="bg-zinc-900/80 p-3 rounded-xl border border-zinc-800 text-center shadow-sm">
             <span class="block text-2xl font-bold text-purple-400 font-mono">{{ link_count }}</span>
-            <span class="text-[11px] uppercase tracking-wider text-zinc-500">Memory Links</span>
+            <span class="text-[11px] uppercase tracking-wider text-zinc-400">Memory Links</span>
         </div>
         <div class="bg-zinc-900/80 p-3 rounded-xl border border-zinc-800 text-center shadow-sm">
             <span class="block text-2xl font-bold text-emerald-400 font-mono">{{ entity_type_count }}</span>
-            <span class="text-[11px] uppercase tracking-wider text-zinc-500">Entity Types</span>
+            <span class="text-[11px] uppercase tracking-wider text-zinc-400">Entity Types</span>
         </div>
         <div class="bg-zinc-900/80 p-3 rounded-xl border border-zinc-800 text-center shadow-sm">
             <span class="block text-2xl font-bold text-amber-400 font-mono">{{ relationship_type_count }}</span>
-            <span class="text-[11px] uppercase tracking-wider text-zinc-500">Relation Types</span>
+            <span class="text-[11px] uppercase tracking-wider text-zinc-400">Relation Types</span>
         </div>
     </div>
 
@@ -22,32 +22,33 @@
     <div class="bg-zinc-950/90 rounded-2xl border border-zinc-800/80 overflow-hidden relative flex flex-col lg:flex-row shadow-2xl min-h-[460px]">
         <!-- Canvas Viewport -->
         <div class="flex-1 relative overflow-hidden bg-black/40 min-h-[350px]">
-            <canvas id="graph-canvas" class="w-full h-full block cursor-grab active:cursor-grabbing"></canvas>
+            <canvas id="graph-canvas" tabindex="0" role="region" aria-label="Interactive Neural Memory Graph. Use arrow keys to cycle nodes, plus and minus to zoom, zero to reset." class="w-full h-full block cursor-grab active:cursor-grabbing focus:outline-none focus:ring-2 focus:ring-purple-500/60"></canvas>
+            <div class="sr-only" aria-live="polite" x-text="selectedNode ? ('Selected node #' + selectedNode.id + ': ' + selectedNode.content) : ''"></div>
             
             <!-- Floating Type Filter Pills -->
-            <div class="absolute top-3 left-3 flex flex-wrap items-center gap-1.5 bg-zinc-900/95 backdrop-blur-md px-3 py-1.5 rounded-xl border border-zinc-800 text-[11px] font-mono shadow-lg">
-                <span class="text-zinc-500 font-semibold mr-1">Filter:</span>
-                <button type="button" @click="toggleType('concept')" :class="activeTypes && activeTypes.includes('concept') ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40' : 'text-zinc-600 border-zinc-800/80'" class="px-2 py-0.5 rounded border transition-all">Concept</button>
-                <button type="button" @click="toggleType('system')" :class="activeTypes && activeTypes.includes('system') ? 'bg-indigo-500/20 text-indigo-400 border-indigo-500/40' : 'text-zinc-600 border-zinc-800/80'" class="px-2 py-0.5 rounded border transition-all">System</button>
-                <button type="button" @click="toggleType('entity')" :class="activeTypes && activeTypes.includes('entity') ? 'bg-pink-500/20 text-pink-400 border-pink-500/40' : 'text-zinc-600 border-zinc-800/80'" class="px-2 py-0.5 rounded border transition-all">Entity</button>
-                <button type="button" @click="toggleType('episodic')" :class="activeTypes && activeTypes.includes('episodic') ? 'bg-amber-500/20 text-amber-400 border-amber-500/40' : 'text-zinc-600 border-zinc-800/80'" class="px-2 py-0.5 rounded border transition-all">Episodic</button>
+            <div class="absolute top-3 left-3 flex flex-wrap items-center gap-1.5 bg-zinc-900/95 backdrop-blur-md px-3 py-1.5 rounded-xl border border-zinc-800 text-[11px] font-mono shadow-lg" role="group" aria-label="Node type filters">
+                <span class="text-zinc-400 font-semibold mr-1">Filter:</span>
+                <button type="button" @click="toggleType('concept')" :aria-pressed="activeTypes && activeTypes.includes('concept') ? 'true' : 'false'" :class="activeTypes && activeTypes.includes('concept') ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' : 'text-zinc-400 border-zinc-700/80'" class="px-2 py-0.5 min-h-[24px] rounded border transition-all">Concept</button>
+                <button type="button" @click="toggleType('system')" :aria-pressed="activeTypes && activeTypes.includes('system') ? 'true' : 'false'" :class="activeTypes && activeTypes.includes('system') ? 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40' : 'text-zinc-400 border-zinc-700/80'" class="px-2 py-0.5 min-h-[24px] rounded border transition-all">System</button>
+                <button type="button" @click="toggleType('entity')" :aria-pressed="activeTypes && activeTypes.includes('entity') ? 'true' : 'false'" :class="activeTypes && activeTypes.includes('entity') ? 'bg-pink-500/20 text-pink-300 border-pink-500/40' : 'text-zinc-400 border-zinc-700/80'" class="px-2 py-0.5 min-h-[24px] rounded border transition-all">Entity</button>
+                <button type="button" @click="toggleType('episodic')" :aria-pressed="activeTypes && activeTypes.includes('episodic') ? 'true' : 'false'" :class="activeTypes && activeTypes.includes('episodic') ? 'bg-amber-500/20 text-amber-300 border-amber-500/40' : 'text-zinc-400 border-zinc-700/80'" class="px-2 py-0.5 min-h-[24px] rounded border transition-all">Episodic</button>
             </div>
 
             <!-- Floating View Controls -->
             <div class="absolute bottom-3 left-3 flex items-center gap-1 bg-zinc-900/95 backdrop-blur-md px-2 py-1 rounded-xl border border-zinc-800 text-xs font-mono shadow-lg">
-                <button type="button" @click="zoomIn()" class="w-6 h-6 rounded hover:bg-zinc-800 text-zinc-300 font-bold" title="Zoom In">+</button>
-                <button type="button" @click="zoomOut()" class="w-6 h-6 rounded hover:bg-zinc-800 text-zinc-300 font-bold" title="Zoom Out">-</button>
-                <button type="button" @click="resetView()" class="px-2 h-6 rounded hover:bg-zinc-800 text-[11px] text-zinc-400" title="Reset View">Reset</button>
+                <button type="button" @click="zoomIn()" class="w-6 h-6 rounded hover:bg-zinc-800 text-zinc-300 font-bold" title="Zoom In" aria-label="Zoom In">+</button>
+                <button type="button" @click="zoomOut()" class="w-6 h-6 rounded hover:bg-zinc-800 text-zinc-300 font-bold" title="Zoom Out" aria-label="Zoom Out">-</button>
+                <button type="button" @click="resetView()" class="px-2 h-6 rounded hover:bg-zinc-800 text-[11px] text-zinc-400" title="Reset View" aria-label="Reset View">Reset</button>
             </div>
 
             <!-- Loading / Error Overlay -->
-            <div x-show="loading" class="absolute inset-0 bg-zinc-950/80 flex items-center justify-center text-xs font-mono text-zinc-400">
+            <div x-show="loading" role="status" aria-live="polite" class="absolute inset-0 bg-zinc-950/80 flex items-center justify-center text-xs font-mono text-zinc-400">
                 <div class="flex items-center gap-2">
                     <span class="animate-spin text-purple-400">🌀</span>
                     <span>Simulating Neural Memory Topology...</span>
                 </div>
             </div>
-            <div x-show="error" class="absolute inset-0 bg-zinc-950/90 flex items-center justify-center text-xs font-mono text-red-400 p-4 text-center" x-text="error"></div>
+            <div x-show="error" role="alert" aria-live="assertive" class="absolute inset-0 bg-zinc-950/90 flex items-center justify-center text-xs font-mono text-red-400 p-4 text-center" x-text="error"></div>
         </div>
 
         <!-- Node Inspector Sidebar -->
@@ -65,26 +66,26 @@
                                   x-text="selectedNode.node_type"></span>
                         </div>
                         <div>
-                            <h4 class="text-[10px] uppercase font-mono text-zinc-500 font-semibold mb-1">Content</h4>
+                            <h4 class="text-[10px] uppercase font-mono text-zinc-400 font-semibold mb-1">Content</h4>
                             <p class="text-xs text-zinc-200 bg-zinc-950/80 p-2.5 rounded-lg border border-zinc-800/80 font-mono leading-relaxed max-h-32 overflow-y-auto" x-text="selectedNode.content"></p>
                         </div>
                         <div class="grid grid-cols-2 gap-2 text-xs font-mono">
                             <div class="bg-zinc-950/60 p-2 rounded border border-zinc-800/60">
-                                <span class="text-zinc-500 text-[10px] block">Importance</span>
+                                <span class="text-zinc-400 text-[10px] block">Importance</span>
                                 <span class="text-emerald-400 font-bold" x-text="selectedNode.importance + '/10'"></span>
                             </div>
                             <div class="bg-zinc-950/60 p-2 rounded border border-zinc-800/60">
-                                <span class="text-zinc-500 text-[10px] block">Connected Links</span>
+                                <span class="text-zinc-400 text-[10px] block">Connected Links</span>
                                 <span class="text-purple-400 font-bold" x-text="selectedNodeNeighbors ? selectedNodeNeighbors.length : 0"></span>
                             </div>
                         </div>
                         <div x-show="selectedNodeNeighbors && selectedNodeNeighbors.length > 0">
-                            <h4 class="text-[10px] uppercase font-mono text-zinc-500 font-semibold mb-1">Relationships</h4>
+                            <h4 class="text-[10px] uppercase font-mono text-zinc-400 font-semibold mb-1">Relationships</h4>
                             <div class="space-y-1 max-h-28 overflow-y-auto">
                                 <template x-for="link in selectedNodeNeighbors" :key="link.id">
                                     <div class="text-[10px] font-mono p-1 rounded bg-zinc-950/50 border border-zinc-800/40 text-zinc-300 flex items-center justify-between">
                                         <span class="text-purple-400 font-semibold" x-text="link.relation_type"></span>
-                                        <span class="text-zinc-500" x-text="'#' + (link.sourceId === selectedNode.id ? link.targetId : link.sourceId)"></span>
+                                        <span class="text-zinc-400" x-text="'#' + (link.sourceId === selectedNode.id ? link.targetId : link.sourceId)"></span>
                                     </div>
                                 </template>
                             </div>
@@ -92,21 +93,21 @@
                     </div>
                 </template>
                 <template x-if="!selectedNode">
-                    <div class="py-12 text-center text-zinc-500 font-mono text-xs">
-                        <span class="text-2xl block mb-2">🔍</span>
+                    <div class="py-12 text-center text-zinc-400 font-mono text-xs">
+                        <span class="text-2xl block mb-2" aria-hidden="true">🔍</span>
                         <p>Click any node in the canvas to inspect content and relations.</p>
                     </div>
                 </template>
             </div>
 
-            <!-- Actions / CSV Download Links -->
+            <!-- Actions / Authenticated CSV Export Buttons -->
             <div class="pt-3 border-t border-zinc-800/80 flex items-center justify-between text-[11px] font-mono mt-4">
-                <a href="/api/v2/graph/export/nodes.csv" download class="text-blue-400 hover:text-blue-300 transition-colors flex items-center gap-1">
-                    <span>📥</span> <span>Nodes CSV</span>
-                </a>
-                <a href="/api/v2/graph/export/edges.csv" download class="text-purple-400 hover:text-purple-300 transition-colors flex items-center gap-1">
-                    <span>📥</span> <span>Edges CSV</span>
-                </a>
+                <button type="button" @click="downloadCsv('/api/v2/graph/export/nodes.csv', 'knowledge_graph_nodes.csv')" class="text-blue-400 hover:text-blue-300 transition-colors flex items-center gap-1 min-h-[24px] cursor-pointer">
+                    <span aria-hidden="true">📥</span> <span>Nodes CSV</span>
+                </button>
+                <button type="button" @click="downloadCsv('/api/v2/graph/export/edges.csv', 'knowledge_graph_edges.csv')" class="text-purple-400 hover:text-purple-300 transition-colors flex items-center gap-1 min-h-[24px] cursor-pointer">
+                    <span aria-hidden="true">📥</span> <span>Edges CSV</span>
+                </button>
             </div>
         </div>
     </div>
@@ -114,6 +115,11 @@
     <!-- Recent Triples List -->
     <div class="bg-zinc-900/60 p-4 rounded-xl border border-zinc-800/80">
         <h3 class="text-xs font-bold uppercase tracking-wider text-zinc-400 font-mono mb-2">Recent RDF Semantic Triples</h3>
+        {% if triples_error %}
+        <div role="alert" class="text-xs font-mono text-rose-300 bg-rose-950/60 border border-rose-800/80 rounded-lg p-3">
+            Database error loading semantic triples: {{ triples_error }}
+        </div>
+        {% else %}
         <ul class="space-y-1">
             {% if triples %}
             {% for t in triples %}
@@ -123,8 +129,9 @@
             </li>
             {% endfor %}
             {% else %}
-            <li class="text-xs text-zinc-500">No semantic triples found.</li>
+            <li class="text-xs text-zinc-400">No semantic triples found.</li>
             {% endif %}
         </ul>
+        {% endif %}
     </div>
 </div>

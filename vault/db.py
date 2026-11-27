@@ -102,6 +102,7 @@ def _get_conn() -> sqlite3.Connection:
             pass
 
     conn = sqlite3.connect(active_path, timeout=15.0)
+    conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA synchronous = NORMAL")
     conn.execute("PRAGMA wal_autocheckpoint = 1000")
@@ -216,7 +217,7 @@ def checkpoint_wal(
 
 def auto_checkpoint_wal(
     threshold_bytes: Optional[Union[int, sqlite3.Connection]] = None,
-    mode: str = "TRUNCATE",
+    mode: str = "PASSIVE",
     db_path: Optional[str] = None,
     conn: Optional[sqlite3.Connection] = None,
 ) -> bool:
@@ -314,9 +315,7 @@ def ensure_tables_exist(force: bool = False) -> None:
                 weight REAL DEFAULT 1.0,
                 confidence REAL DEFAULT 1.0,
                 created_at TEXT DEFAULT (datetime('now','localtime')),
-                timestamp TEXT DEFAULT (datetime('now','localtime')),
-                FOREIGN KEY (source_id) REFERENCES core_memories(id) ON DELETE CASCADE,
-                FOREIGN KEY (target_id) REFERENCES core_memories(id) ON DELETE CASCADE
+                timestamp TEXT DEFAULT (datetime('now','localtime'))
             );
 
             CREATE TABLE IF NOT EXISTS bias_ledger (
@@ -402,9 +401,7 @@ def ensure_tables_exist(force: bool = False) -> None:
                 source_memory_id INTEGER,
                 source_type TEXT DEFAULT 'auto',
                 metadata TEXT DEFAULT '{}',
-                created_at TEXT DEFAULT (datetime('now','localtime')),
-                FOREIGN KEY (source_entity_id) REFERENCES kg_entities(id) ON DELETE CASCADE,
-                FOREIGN KEY (target_entity_id) REFERENCES kg_entities(id) ON DELETE CASCADE
+                created_at TEXT DEFAULT (datetime('now','localtime'))
             );
 
             CREATE TABLE IF NOT EXISTS search_log (
@@ -433,12 +430,23 @@ def ensure_tables_exist(force: bool = False) -> None:
             CREATE INDEX IF NOT EXISTS idx_persona_votes_winner ON persona_votes(winner);
             CREATE INDEX IF NOT EXISTS idx_search_log_timestamp ON search_log(timestamp DESC);
         """)
+        backup_path: Optional[str] = None
         try:
             cursor = conn.execute("PRAGMA table_info(memory_links)")
             existing_cols = {
                 row["name"] if isinstance(row, dict) else row[1]
                 for row in cursor.fetchall()
             }
+            needed_cols = {
+                "relation_type",
+                "weight",
+                "confidence",
+                "timestamp",
+                "relationship_type",
+                "created_at",
+            }
+            if needed_cols - existing_cols:
+                backup_path = backup_before_migration()
             if "relation_type" not in existing_cols:
                 conn.execute(
                     "ALTER TABLE memory_links ADD COLUMN relation_type TEXT DEFAULT ''"
@@ -509,9 +517,23 @@ def ensure_tables_exist(force: bool = False) -> None:
             cur_ver = int(cur_ver_row[0]) if cur_ver_row else 0
             if cur_ver < 2:
                 conn.execute("PRAGMA user_version = 2")
+            conn.commit()
         except (sqlite3.Error, OSError, ValueError, KeyError) as e:
-            logger.debug(f"memory_links schema migration check: {e}")
-        conn.commit()
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            logger.warning(f"memory_links schema migration failed: {e}")
+            with _pool_lock:
+                _all_active_conns.discard(conn)
+            try:
+                conn.close()
+            except (sqlite3.Error, OSError):
+                pass
+            conn = None
+            if backup_path:
+                rollback_schema(backup_path)
+            raise
     finally:
         _return_conn(conn)
     set_db_initialized(True)

@@ -46,7 +46,8 @@ def test_model(provider_name: str, model_name: str, timeout: int = 30):
                     "response_time_ms": response_time_ms}
         return {"ok": True, "response": resp.get("content", ""), "error": None,
                 "response_time_ms": response_time_ms}
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — provider query failure returned as error dict
+        logger.warning(f"Model test failed for {model_name}: {e}", exc_info=True)
         return {"ok": False, "response": "", "error": str(e),
                 "response_time_ms": 0}
 
@@ -80,7 +81,8 @@ def benchmark_model(provider_name: str, model_name: str, timeout: int = 60):
         return {"ok": True, "token_count": token_count,
                 "tokens_per_second": tokens_per_second,
                 "response_time_ms": response_time_ms, "error": None}
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — benchmark failure returned as error dict
+        logger.warning(f"Model benchmark failed for {model_name}: {e}", exc_info=True)
         return {"ok": False, "token_count": 0, "tokens_per_second": 0,
                 "response_time_ms": 0, "error": str(e)}
 
@@ -137,9 +139,13 @@ def get_benchmark_history():
         events = get_session_events()
         results = []
         for event in events:
+            if not isinstance(event, dict):
+                continue
             data = event.get("data")
-            if data and "model" in data and "tokens_per_second" in data:
+            if isinstance(data, dict) and "model" in data and "tokens_per_second" in data:
                 results.append(data)
+                if len(results) >= 50:
+                    break
         return results
     except ImportError:
         return []

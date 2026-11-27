@@ -1,9 +1,9 @@
 """Tests for notifications.py - system tray and desktop toast notifications."""
 
 import unittest
-from unittest.mock import patch, MagicMock, call
+from unittest.mock import patch, MagicMock
 
-from notifications import KokerNotificationManager, get_notification_manager, notify, notify_task_complete, notify_error
+from notifications import KokerNotificationManager, notify, notify_task_complete, notify_error
 
 
 QT_PATCH_PATHS = [

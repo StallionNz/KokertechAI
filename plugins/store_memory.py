@@ -1,5 +1,9 @@
 import json
 
+from logging_config import get_logger
+
+logger = get_logger(name="StoreMemory")
+
 PLUGIN_METADATA = {
     "name": "Store Memory",
     "description": "Manually stores a fact or memory into the long-term vector vault",
@@ -36,5 +40,6 @@ def execute(intent_json):
         memory_id = memory_vault.store_memory(content, node_type='fact', importance=int(importance))
         
         return f"✅ Memory successfully committed to Long-Term Vault (Node ID: {memory_id})."
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — vault store boundary returned to caller
+        logger.warning(f"Memory store failed: {e}", exc_info=True)
         return f"❌ Vault storage error: {str(e)}"

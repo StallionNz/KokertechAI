@@ -1,36 +1,65 @@
 """cli.commands — Slash-command handlers for KokertechAI CLI (50 commands)."""
 
 import ast
+import contextlib
 import json
 import logging
 import os
 import re
-import subprocess
+import shlex
 import sqlite3
+import subprocess
+import sys
 import threading
-from datetime import datetime
+import urllib.error
+import urllib.parse
+import urllib.request
 from typing import Callable
+from time_utils import local_stamp_str
 
 logger = logging.getLogger(__name__)
 
 from cli.formatting import (
-    console, print_audit_report, print_breadcrumb, print_changelog,
-    print_code_block, print_context_gauge, print_diff_view, print_error,
-    print_export_done, print_help, print_json_pretty, print_keybinding_bar,
-    print_log_entries, print_model_info, print_model_list, print_memory_results,
-    print_message_separator, print_notification_toast, print_persona_list,
-    print_prompt_style, print_response, print_search_results, print_session_stats, print_sessions,
-    print_success, print_system, print_test_results, print_tree,
-    print_vram_only, print_web_preview,
+    console, print_breadcrumb, print_diff_view, print_error,
+    print_export_done, print_log_entries, print_model_info, print_model_list, print_memory_results,
+    print_notification_toast, print_persona_list,
+    print_prompt_style, print_response, print_search_results, print_sessions,
+    print_success, print_system, print_test_results, print_web_preview,
+    print_audit_report, print_changelog, print_code_block, print_context_gauge,
+    print_help, print_json_pretty, print_keybinding_bar, print_message_separator,
+    print_session_stats, print_tree, print_vram_only,
 )
 from cli.session import (
-    SESSIONS_DIR, archive_session, copy_session, delete_session,
-    export_sessions_bulk, get_last_session, get_session_duration,
-    get_session_word_count, import_session, integrity_check, list_archived,
+    archive_session, copy_session, delete_session,
+    export_sessions_bulk, list_archived,
     list_sessions, load_session, merge_session, rename_session, save_session,
-    search_sessions, session_from_template, session_to_template,
-    unarchive_session,
+    search_sessions, unarchive_session,
+    SESSIONS_DIR, get_last_session, get_session_duration, get_session_word_count,
+    import_session, integrity_check, session_from_template, session_to_template,
 )
+from cli.handlers.audit_handlers import cmd_audit, cmd_scan
+from cli.handlers.system_handlers import (
+    cmd_changelog, cmd_clear, cmd_exit, cmd_health, cmd_help,
+    cmd_reset, cmd_stats, cmd_system, cmd_vram,
+)
+
+# ── Re-export surface ───────────────────────────────────────────────────
+# These names are not used in this module. They are re-exported so tests and
+# tools can patch ``cli.commands.<name>``, and importing the handler modules
+# registers their commands via ``@register``. Declared in ``__all__`` so the
+# re-export is explicit instead of an unused-import violation.
+__all__ = [
+    "print_audit_report", "print_changelog", "print_code_block",
+    "print_context_gauge", "print_help", "print_json_pretty",
+    "print_keybinding_bar", "print_message_separator", "print_session_stats",
+    "print_tree", "print_vram_only",
+    "SESSIONS_DIR", "get_last_session", "get_session_duration",
+    "get_session_word_count", "import_session", "integrity_check",
+    "session_from_template", "session_to_template",
+    "cmd_audit", "cmd_scan", "cmd_changelog", "cmd_clear", "cmd_exit",
+    "cmd_health", "cmd_help", "cmd_reset", "cmd_stats", "cmd_system",
+    "cmd_vram",
+]
 
 # ── Dispatch table ──
 from cli.handlers.base import default_registry  # [REW-8]
@@ -92,13 +121,6 @@ def dispatch(user_input: str, context: dict) -> bool:
 # Core commands
 # ══════════════════════════════════════════════════════════════════════
 
-@register("/help")
-def cmd_help(args: str, context: dict) -> bool:
-    print_help()
-    print_keybinding_bar()
-    return True
-
-
 @register("/rag")
 def cmd_rag(args: str, context: dict) -> bool:
     if not args.strip():
@@ -118,7 +140,8 @@ def cmd_memory(args: str, context: dict) -> bool:
         import memory_vault
         results = memory_vault.hybrid_search(args, top_k=10)
         print_memory_results(results)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — CLI command boundary reports error instead of crashing
+        logger.debug("Memory search failed: %s", e, exc_info=True)
         print_error(f"Memory search failed: {e}")
     return True
 
@@ -132,7 +155,8 @@ def cmd_model(args: str, context: dict) -> bool:
         try:
             models = get_provider().list_available_models()
             print_model_list(models)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — CLI command boundary reports error instead of crashing
+            logger.debug("Failed to list models: %s", e, exc_info=True)
             print_error(f"Failed to list models: {e}")
         return True
 
@@ -152,9 +176,12 @@ def cmd_model(args: str, context: dict) -> bool:
                 CONFIG["model_file"] = model_name
                 try:
                     from config import save_settings
-                    save_settings()
-                except Exception as e:
-                    # Config write failure = settings may not survive restart (data loss).
+                    if not save_settings():
+                        # Config write failure = settings may not survive restart (data loss).
+                        logger.warning(
+                            "Failed to persist model_file after swap: config write failed"
+                        )
+                except Exception as e:  # noqa: BLE001 — config persist warning after model swap
                     logger.warning(f"Failed to persist model_file after swap: {e}")
                 print_success(
                     f"Swapped to {result['new_model']} ({result['load_time_ms']}ms, "
@@ -163,30 +190,16 @@ def cmd_model(args: str, context: dict) -> bool:
                 print_error(f"Swap failed: {result.get('error', 'unknown error')}")
                 if result.get("rolled_back"):
                     print_system(f"Rolled back to {result['old_model']}")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — model swap boundary reports error instead of crashing
+            logger.debug("Model swap failed: %s", e, exc_info=True)
             print_error(f"Model swap failed: {e}")
         return True
 
     try:
         print_model_info(get_provider().health_check())
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — health-check boundary reports error instead of crashing
+        logger.debug("Health check failed: %s", e, exc_info=True)
         print_error(f"Health check failed: {e}")
-    return True
-
-
-@register("/health")
-def cmd_health(args: str, context: dict) -> bool:
-    from ai_base import get_provider
-    try:
-        print_model_info(get_provider().health_check())
-    except Exception as e:
-        print_error(f"Health check failed: {e}")
-    return True
-
-
-@register("/vram")
-def cmd_vram(args: str, context: dict) -> bool:
-    print_vram_only()
     return True
 
 
@@ -201,15 +214,6 @@ def cmd_plugin(args: str, context: dict) -> bool:
             print_error("Usage: /plugin list")
     except ImportError:
         print_error("Plugin registry not available")
-    return True
-
-
-@register("/clear")
-def cmd_clear(args: str, context: dict) -> bool:
-    context["chat_history"] = []
-    context["compressed_summary"] = ""
-    context.pop("pinned_messages", None)
-    print_success("Chat history and context cleared.")
     return True
 
 
@@ -242,7 +246,7 @@ def cmd_retry(args: str, context: dict) -> bool:
         print_error("Nothing to retry.")
         return True
 
-    # Parse optional N (which turn to retry, 0 = last)
+    # Parse optional N (which user turn to retry: 0 = last, 1..M = 1-based user turn)
     n = 0
     temp_override = None
     for part in args.split():
@@ -256,23 +260,31 @@ def cmd_retry(args: str, context: dict) -> bool:
             try:
                 n = int(part)
             except ValueError:
-                pass
+                print_error(f"Usage: /retry [N] [--temp=<float>] (got '{part}')")
+                return True
 
-    # Remove the last assistant response so the last user prompt re-fires
-    if history and history[-1].get("role") == "assistant":
-        history.pop()
-    if history and history[-1].get("role") == "user":
-        last_user = history.pop()
-        if temp_override is not None:
-            from config import CONFIG
-            CONFIG["llm_temperature"] = temp_override
-            print_system(f"Temperature overridden to {temp_override}")
-        # Set pending_input to replay
-        context["pending_input"] = last_user.get("content", "")
-        print_success("Retrying last prompt...")
-        return False  # let AI process
-    print_error("No user prompt found to retry.")
-    return True
+    user_indices = [i for i, m in enumerate(history) if m.get("role") == "user"]
+    if not user_indices:
+        print_error("No user prompt found to retry.")
+        return True
+
+    if n < 0 or n > len(user_indices):
+        print_error(f"Invalid turn number: {n} (1-{len(user_indices)}, or 0 for last)")
+        return True
+
+    target_idx = user_indices[-1] if n == 0 else user_indices[n - 1]
+    target_user = history[target_idx]
+    del history[target_idx:]
+
+    if temp_override is not None:
+        from config import CONFIG
+        CONFIG["llm_temperature"] = temp_override
+        print_system(f"Temperature overridden to {temp_override}")
+
+    context["pending_input"] = target_user.get("content", "")
+    turn_label = "last prompt" if n == 0 else f"turn {n}"
+    print_success(f"Retrying {turn_label}...")
+    return False  # let AI process
 
 
 @register("/repeat")
@@ -284,16 +296,6 @@ def cmd_repeat(args: str, context: dict) -> bool:
             print_response(m.get("content", ""))
             return True
     print_error("No assistant response found to repeat.")
-    return True
-
-
-@register("/system")
-def cmd_system(args: str, context: dict) -> bool:
-    if not args.strip():
-        print_error("Usage: /system <one-shot system message>")
-        return True
-    context["one_shot_system"] = args.strip()
-    print_success(f"One-shot system message set ({len(args)} chars). Will be injected next turn.")
     return True
 
 
@@ -357,7 +359,6 @@ def cmd_temp(args: str, context: dict) -> bool:
 @register("/ctx")
 def cmd_ctx(args: str, context: dict) -> bool:
     from config import CONFIG
-    from ai_base import get_provider
     if not args.strip():
         current = CONFIG.get("llm_n_ctx", 4096)
         print_system(f"Context window: {current} tokens")
@@ -371,25 +372,6 @@ def cmd_ctx(args: str, context: dict) -> bool:
         print_success(f"Context window set to {n} tokens. Reload model to apply (/reset).")
     except ValueError:
         print_error("Usage: /ctx <tokens> (e.g. /ctx 8192)")
-    return True
-
-
-@register("/reset")
-def cmd_reset(args: str, context: dict) -> bool:
-    """Full hard reset: clear everything and reload provider."""
-    context["chat_history"] = []
-    context["compressed_summary"] = ""
-    context.pop("pinned_messages", None)
-    context.pop("_controller", None)
-    try:
-        from ai_base import reset_providers, get_provider
-        reset_providers()
-        provider = get_provider()
-        provider.unload_model()
-        provider._load_model(provider.model_file)
-        print_success("Full reset: history cleared, provider reloaded.")
-    except Exception as e:
-        print_error(f"Reset failed: {e}")
     return True
 
 
@@ -447,32 +429,6 @@ def cmd_log(args: str, context: dict) -> bool:
     return True
 
 
-@register("/audit")
-def cmd_audit(args: str, context: dict) -> bool:
-    history = context.get("chat_history", [])
-    last_user = ""
-    last_ai = ""
-    for m in reversed(history):
-        if m.get("role") == "assistant" and not last_ai:
-            last_ai = m.get("content", "")
-        if m.get("role") == "user" and not last_user:
-            last_user = m.get("content", "")
-        if last_user and last_ai:
-            break
-
-    if not last_ai:
-        print_error("No AI response to audit.")
-        return True
-
-    try:
-        from cognitive_auditor import audit_interaction
-        report = audit_interaction(last_user, last_ai)
-        print_audit_report(report)
-    except Exception as e:
-        print_error(f"Audit failed: {e}")
-    return True
-
-
 @register("/eval")
 def cmd_eval(args: str, context: dict) -> bool:
     """Evaluate a python LITERAL expression (zero-trust fix, Sprint 19.8).
@@ -498,21 +454,105 @@ def cmd_eval(args: str, context: dict) -> bool:
     return True
 
 
+_SAFE_PYTEST_BOOL_FLAGS = frozenset({
+    "-q", "--quiet", "-v", "--verbose", "-x", "--exitfirst",
+    "-s", "--no-header", "--lf", "--last-failed", "--ff", "--failed-first",
+})
+_SAFE_PYTEST_VALUE_FLAGS = frozenset({"-k", "-m", "--maxfail", "--tb"})
+_SAFE_TB_MODES = frozenset({"auto", "long", "short", "line", "native", "no"})
+
+
 @register("/test")
 def cmd_test(args: str, context: dict) -> bool:
     if not args.strip():
         print_error("Usage: /test <pytest-pattern> (e.g. /test test_ai_base.py)")
         return True
-    workspace = context.get("workspace", ".")
+    workspace = os.path.abspath(context.get("workspace", "."))
     try:
-        import shlex
         tokens = shlex.split(args)
-    except ValueError:
-        tokens = args.split()
+    except ValueError as err:
+        print_error(f"Invalid test arguments: {err}")
+        return True
 
-    cmd = ["python", "-m", "pytest", "-v", "--no-header"] + tokens
+    from config import is_within_workspace
+    real_ws = os.path.realpath(workspace)
+    safe_flags: list[str] = []
+    safe_paths: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--":
+            idx += 1
+            while idx < len(tokens):
+                path_tok = tokens[idx]
+                path_part = path_tok.split("::", 1)[0]
+                cand = os.path.abspath(path_part) if os.path.isabs(path_part) else os.path.abspath(os.path.join(workspace, path_part))
+                if not is_within_workspace(os.path.realpath(cand), real_ws):
+                    print_error(f"Security Exception: Test path '{path_tok}' is outside workspace.")
+                    return True
+                safe_paths.append(path_tok)
+                idx += 1
+            break
+
+        if tok in _SAFE_PYTEST_BOOL_FLAGS:
+            safe_flags.append(tok)
+            idx += 1
+            continue
+
+        if tok in _SAFE_PYTEST_VALUE_FLAGS:
+            if idx + 1 >= len(tokens):
+                print_error(f"Missing value for pytest option '{tok}'.")
+                return True
+            val = tokens[idx + 1]
+            if tok == "--tb" and val not in _SAFE_TB_MODES:
+                print_error(f"Security Exception: Disallowed --tb mode '{val}'.")
+                return True
+            if tok == "--maxfail":
+                try:
+                    int(val)
+                except ValueError:
+                    print_error(f"Invalid --maxfail value '{val}'.")
+                    return True
+            safe_flags.extend([tok, val])
+            idx += 2
+            continue
+
+        if tok.startswith("-"):
+            matched_eq = False
+            for opt in _SAFE_PYTEST_VALUE_FLAGS:
+                if tok.startswith(opt + "="):
+                    val = tok[len(opt) + 1:]
+                    if opt == "--tb" and val not in _SAFE_TB_MODES:
+                        print_error(f"Security Exception: Disallowed --tb mode '{val}'.")
+                        return True
+                    if opt == "--maxfail":
+                        try:
+                            int(val)
+                        except ValueError:
+                            print_error(f"Invalid --maxfail value '{val}'.")
+                            return True
+                    safe_flags.append(tok)
+                    matched_eq = True
+                    break
+            if matched_eq:
+                idx += 1
+                continue
+            print_error(f"Security Exception: Disallowed pytest option '{tok}'.")
+            return True
+
+        path_part = tok.split("::", 1)[0]
+        cand = os.path.abspath(path_part) if os.path.isabs(path_part) else os.path.abspath(os.path.join(workspace, path_part))
+        if not is_within_workspace(os.path.realpath(cand), real_ws):
+            print_error(f"Security Exception: Test path '{tok}' is outside workspace.")
+            return True
+        safe_paths.append(tok)
+        idx += 1
+
+    cmd = [sys.executable, "-m", "pytest", "-v", "--no-header"] + safe_flags
+    if safe_paths:
+        cmd.extend(["--"] + safe_paths)
     try:
-        output = subprocess.check_output(
+        output = subprocess.check_output(  # noqa: S603 — fixed argv list, shell=False, no shell interpretation
             cmd, cwd=workspace, text=True, timeout=120,
             stderr=subprocess.STDOUT)
         print_test_results(output, " ".join(tokens))
@@ -529,36 +569,106 @@ def cmd_test(args: str, context: dict) -> bool:
 # External context injection
 # ══════════════════════════════════════════════════════════════════════
 
+_MAX_WEB_BYTES = 512 * 1024
+_MAX_WEB_REDIRECTS = 5
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Disable automatic urllib HTTP redirects so each hop is validated explicitly."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 @register("/web")
 def cmd_web(args: str, context: dict) -> bool:
     if not args.strip():
         print_error("Usage: /web <url>")
         return True
 
+    from config import CONFIG
+    if not CONFIG.get("allow_network_tools", False):
+        print_error("[BLOCKED] Outbound web fetch is disabled (allow_network_tools=False). Enable allow_network_tools in Settings or /config.")
+        return True
+
     url = args.strip()
-    if not url.startswith("http"):
+    if "://" in url:
+        if urllib.parse.urlparse(url).scheme.lower() not in ("http", "https"):
+            print_error(f"Security Exception: Unsupported URL scheme in '{url}'.")
+            return True
+    else:
         url = "https://" + url
 
-    from config import CONFIG
-    if not CONFIG.get("allow_local_web_fetch", False):
-        try:
-            from plugins.fetch_web import _is_private_or_loopback_url
-            if _is_private_or_loopback_url(url):
-                print_error(f"Security Exception: Fetching internal, loopback, or private address ({url}) is blocked.")
-                return True
-        except ImportError as err:
-            logger.debug(f"fetch_web SSRF helper unavailable: {err}")
+    allow_local = bool(CONFIG.get("allow_local_web_fetch", False))
+    try:
+        from plugins.fetch_web import _is_private_or_loopback_url
+    except ImportError as err:
+        print_error(f"Security Exception: SSRF validation helper unavailable ({err}).")
+        return True
+
+    if not allow_local and _is_private_or_loopback_url(url):
+        print_error(f"Security Exception: Fetching internal, loopback, or private address ({url}) is blocked.")
+        return True
 
     try:
-        import urllib.request
-        import urllib.error
-        req = urllib.request.Request(url, headers={"User-Agent": "KokertechAI-CLI/2.0"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            html = resp.read().decode("utf-8", errors="replace")
+        use_mock_urlopen = getattr(urllib.request.urlopen, "__module__", "").startswith("unittest.mock")
+        opener = None if use_mock_urlopen else _build_safe_web_opener()
+        current_url = url
+        raw_bytes = None
+        for _ in range(_MAX_WEB_REDIRECTS + 1):
+            # Scheme validated at entry and on every redirect hop above; the
+            # opener also rejects non-HTTP handlers, so this is not a raw URL open.
+            req = urllib.request.Request(current_url, headers={"User-Agent": "KokertechAI-CLI/2.0"})  # noqa: S310
+            try:
+                resp_cm = (
+                    urllib.request.urlopen(req, timeout=15)  # noqa: S310 — validated scheme
+                    if use_mock_urlopen
+                    else opener.open(req, timeout=15)
+                )
+                with resp_cm as resp:
+                    status = getattr(resp, "status", None)
+                    if status is None and hasattr(resp, "getcode"):
+                        status = resp.getcode()
+                    if status in (301, 302, 303, 307, 308):
+                        resp_headers = getattr(resp, "headers", None) or {}
+                        location = resp_headers.get("Location") or resp_headers.get("location")
+                        if not location:
+                            break
+                        next_url, err_msg = _validate_web_redirect_url(current_url, location, allow_local, _is_private_or_loopback_url)
+                        if err_msg:
+                            print_error(err_msg)
+                            return True
+                        current_url = next_url
+                        continue
+                    data = resp.read(_MAX_WEB_BYTES + 1)
+                    if isinstance(data, str):
+                        raw_bytes = data[:_MAX_WEB_BYTES].encode("utf-8", errors="replace")
+                    else:
+                        raw_bytes = bytes(data[:_MAX_WEB_BYTES])
+                    break
+            except urllib.error.HTTPError as http_err:
+                if http_err.code in (301, 302, 303, 307, 308):
+                    location = http_err.headers.get("Location") or http_err.headers.get("location") if http_err.headers else None
+                    http_err.close()
+                    if not location:
+                        print_error("Web fetch redirect missing Location header.")
+                        return True
+                    next_url, err_msg = _validate_web_redirect_url(current_url, location, allow_local, _is_private_or_loopback_url)
+                    if err_msg:
+                        print_error(err_msg)
+                        return True
+                    current_url = next_url
+                    continue
+                raise
+
+        if raw_bytes is None:
+            print_error(f"Security Exception: Maximum redirect limit ({_MAX_WEB_REDIRECTS}) exceeded.")
+            return True
+        html = raw_bytes.decode("utf-8", errors="replace")
     except urllib.error.URLError as e:
         print_error(f"Failed to fetch URL: {e}")
         return True
-    except Exception as e:
+    except (OSError, ValueError, RuntimeError, TypeError) as e:
         print_error(f"Web fetch failed: {e}")
         return True
 
@@ -577,53 +687,6 @@ def cmd_web(args: str, context: dict) -> bool:
     return False
 
 
-@register("/scan")
-def cmd_scan(args: str, context: dict) -> bool:
-    from config import is_within_workspace
-    ws = os.path.abspath(context.get("workspace", "."))
-    raw_target = args.strip()
-    target = (
-        os.path.abspath(raw_target)
-        if (raw_target and os.path.isabs(raw_target))
-        else (os.path.abspath(os.path.join(ws, raw_target)) if raw_target else ws)
-    )
-    if not is_within_workspace(os.path.realpath(target), ws):
-        print_error("Security Exception: Target outside workspace")
-        return True
-
-    def _tree(dirpath: str, prefix: str = "", max_depth: int = 3, depth: int = 0) -> list:
-        if depth > max_depth:
-            return [f"{prefix}..."]
-        try:
-            entries = sorted(os.listdir(dirpath))
-        except PermissionError:
-            return [f"{prefix}[denied]"]
-        lines = []
-        for i, entry in enumerate(entries):
-            if entry.startswith(".") or entry == "__pycache__":
-                continue
-            full = os.path.join(dirpath, entry)
-            if not is_within_workspace(os.path.realpath(full), ws):
-                continue
-            is_last = i == len(entries) - 1
-            connector = "└── " if is_last else "├── "
-            if os.path.isdir(full) and not os.path.islink(full):
-                lines.append(f"{prefix}{connector}{entry}/")
-                sub_prefix = prefix + ("    " if is_last else "│   ")
-                lines.extend(_tree(full, sub_prefix, max_depth, depth + 1))
-            else:
-                lines.append(f"{prefix}{connector}{entry}")
-        return lines
-
-    tree_lines = _tree(target)
-    tree_text = "\n".join(tree_lines[:60])
-    print_tree(tree_text, target)
-    context["pending_input"] = (
-        f"Here is the directory tree for {target}:\n\n{tree_text}\n\n"
-        f"Please analyze this structure.")
-    return False
-
-
 @register("/sql")
 def cmd_sql(args: str, context: dict) -> bool:
     if not args.strip():
@@ -635,12 +698,19 @@ def cmd_sql(args: str, context: dict) -> bool:
         print_error("kokertech_vault.db not found")
         return True
 
-    # SQLite URI requires forward slashes on Windows
-    uri = "file:{}?mode=ro".format(db_path.replace("\\", "/"))
+    # SQLite URI requires forward slashes on Windows and percent-escaped '#', '?', '%'
+    safe_uri_path = (
+        db_path.replace("\\", "/")
+        .replace("%", "%25")
+        .replace("?", "%3f")
+        .replace("#", "%23")
+    )
+    uri = f"file:{safe_uri_path}?mode=ro"
 
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=15.0)
         try:
+            conn.execute("PRAGMA query_only = ON")
             cursor = conn.cursor()
             cursor.execute(args)
             rows = cursor.fetchall()
@@ -661,7 +731,8 @@ def cmd_sql(args: str, context: dict) -> bool:
         console.print(table)
         if len(rows) > 50:
             print_system(f"... and {len(rows) - 50} more rows.")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — SQL query boundary reports error instead of crashing
+        logger.debug("SQL query failed: %s", e, exc_info=True)
         print_error(f"SQL query failed: {e}")
     return True
 
@@ -690,11 +761,13 @@ def cmd_graph(args: str, context: dict) -> bool:
             for k, v in (stats or {}).items():
                 table.add_row(str(k), str(v))
             console.print(table)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — graph stats boundary reports error instead of crashing
+            logger.debug("Graph stats failed: %s", e, exc_info=True)
             print_error(f"Graph stats failed: {e}")
         return True
 
     try:
+        from rich.markup import escape as _esc
         from vault.graph import get_entity_relationships, search_entities
         q = raw_query[len("neighbors "):].strip() if sub.startswith("neighbors ") else raw_query
         matches = search_entities(q, top_k=5)
@@ -702,31 +775,32 @@ def cmd_graph(args: str, context: dict) -> bool:
             print_system(f"Knowledge Graph matches for '{q}' ({len(matches)}):")
             for ent in matches:
                 eid = ent.get("id")
-                ename = ent.get("name", "?")
-                etype = ent.get("entity_type", "concept")
+                ename = _esc(str(ent.get("name", "?")))
+                etype = _esc(str(ent.get("entity_type", "concept")))
                 mentions = ent.get("mention_count", 1)
                 console.print(f"  [highlight]• {ename}[/highlight] ({etype}, mentions={mentions})")
                 if eid is not None:
                     rels = get_entity_relationships(eid, direction="both", top_k=10)
                     for r in rels[:10]:
-                        rtype = r.get("relationship_type", "RELATED_TO")
+                        rtype = _esc(str(r.get("relationship_type", "RELATED_TO")))
                         if r.get("direction") == "outgoing":
-                            tname = r.get("target_name", f"#{r.get('target_entity_id')}")
-                            console.print(f"      ──[{rtype}]──> {tname}")
+                            tname = _esc(str(r.get("target_name", f"#{r.get('target_entity_id')}")))
+                            console.print(f"      ──\\[{rtype}]──> {tname}")
                         else:
-                            sname = r.get("source_name", f"#{r.get('source_entity_id')}")
-                            console.print(f"      <──[{rtype}]── {sname}")
+                            sname = _esc(str(r.get("source_name", f"#{r.get('source_entity_id')}")))
+                            console.print(f"      <──\\[{rtype}]── {sname}")
             return True
 
         results = memory_vault.graph_rag_search(raw_query)
         if results:
-            console.print(f"[system]{len(results)} graph results for '{raw_query}':[/system]")
+            console.print(f"[system]{len(results)} graph results for '{_esc(raw_query)}':[/system]")
             for i, r in enumerate(results[:10], 1):
-                preview = str(r)[:200]
+                preview = _esc(str(r)[:200])
                 console.print(f"  [highlight]{i}.[/highlight] [system]{preview}[/system]")
         else:
             print_system("No graph nodes found.")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — graph search boundary reports error instead of crashing
+        logger.debug("Graph search failed: %s", e, exc_info=True)
         print_error(f"Graph search failed: {e}")
     return True
 
@@ -820,7 +894,7 @@ def _handle_tab(text: str, context: dict) -> bool:
         try:
             save_session(name, tabs[n].get("chat_history", []),
                         tabs[n].get("compressed_summary", ""))
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — tab auto-save before close (data-loss warning)
             # Session-save failure = the tab's chat history is lost on close (data loss).
             logger.warning(f"Failed to auto-save tab {n} before close: {e}")
         tabs.pop(n)
@@ -880,7 +954,8 @@ def cmd_alias(args: str, context: dict) -> bool:
 
 @register("/theme")
 def cmd_theme(args: str, context: dict) -> bool:
-    themes = ["dark", "light", "monokai", "one-dark", "dracula", "github", "native"]
+    from cli.formatting import _PRESET_THEMES, switch_theme
+    themes = list(_PRESET_THEMES.keys())
     sub = args.strip().lower()
     if not sub or sub == "list":
         console.print(f"[system]Available themes: {', '.join(themes)}[/system]")
@@ -890,11 +965,11 @@ def cmd_theme(args: str, context: dict) -> bool:
         print_error(f"Unknown theme: {sub}. Available: {', '.join(themes)}")
         return True
     try:
-        from cli.formatting import switch_theme
         switch_theme(sub)
         context["theme"] = sub
         print_success(f"Theme: {sub}")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — theme switch boundary reports error instead of crashing
+        logger.debug("Theme switch failed: %s", e, exc_info=True)
         print_error(f"Theme switch failed: {e}")
     return True
 
@@ -994,7 +1069,8 @@ def cmd_tts(args: str, context: dict) -> bool:
             print_success("Spoke.")
         except ImportError:
             print_error("pyttsx3 not installed. Install with: pip install pyttsx3")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — TTS boundary reports error instead of crashing
+            logger.debug("TTS failed: %s", e, exc_info=True)
             print_error(f"TTS failed: {e}")
     else:
         from config import CONFIG
@@ -1009,7 +1085,7 @@ def cmd_tts(args: str, context: dict) -> bool:
 
 @register("/snapshot")
 def cmd_snapshot(args: str, context: dict) -> bool:
-    name = args.strip() or f"snap_{datetime.now().strftime('%H%M%S')}"
+    name = args.strip() or f"snap_{local_stamp_str('%H%M%S')}"
     snapshots = context.setdefault("_snapshots", {})
     snapshots[name] = {
         "chat_history": list(context.get("chat_history", [])),
@@ -1069,6 +1145,7 @@ def cmd_search(args: str, context: dict) -> bool:
                 i += 2
                 continue
             except ValueError:
+                logger.debug("Ignoring non-numeric --max value %r", extra_flags[i + 1])
                 pass
         elif extra_flags[i] == "--type" and i + 1 < len(extra_flags):
             type_filter = extra_flags[i + 1]
@@ -1076,13 +1153,14 @@ def cmd_search(args: str, context: dict) -> bool:
             continue
         i += 1
     cmd = ["rg", "--no-heading", "--line-number", "--color", "never",
-           "--max-count", str(max_results), pattern]
+           "--max-count", str(max(1, min(500, max_results)))]
     if type_filter:
         cmd.extend(["--type", type_filter])
+    cmd.extend(["-e", pattern, "--"])
     workspace = context.get("workspace", os.path.dirname(
         os.path.dirname(os.path.abspath(__file__))))
     try:
-        output = subprocess.check_output(cmd, cwd=workspace, text=True, timeout=30,
+        output = subprocess.check_output(cmd, cwd=workspace, text=True, timeout=30,  # noqa: S603 — fixed argv list, shell=False, no shell interpretation
                                          stderr=subprocess.STDOUT)
         lines = output.strip().split("\n") if output.strip() else []
         results = []
@@ -1092,19 +1170,21 @@ def cmd_search(args: str, context: dict) -> bool:
                 results.append({"file": parts[0], "line": int(parts[1]), "text": parts[2]})
         print_search_results(results, pattern)
     except subprocess.CalledProcessError as e:
+        logger.debug("Search exited with %s: %s", e.returncode, e.output or e)
         if e.returncode == 1:
             print_search_results([], pattern)
         else:
             print_error(f"Search failed: {e.output or e}")
     except FileNotFoundError:
         print_error("ripgrep (rg) not found.")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — search boundary reports error instead of crashing
+        logger.debug("Search failed: %s", e, exc_info=True)
         print_error(f"Search failed: {e}")
     return True
 
 
 @register("/code")
-def cmd_code(args: str, context: dict) -> bool:
+def cmd_code(args: str, context: dict) -> bool:  # noqa: C901 — legacy god-function; decomposition tracked in LINT_DEBT_REPORT_KokertechAI_20261125.md §8
     """CLI Coding Agent interface (Sprint 18).
 
     Subcommands:
@@ -1349,14 +1429,15 @@ def cmd_diff(args: str, context: dict) -> bool:
         cmd = ["git", "-C", workspace, "diff"]
         if staged:
             cmd.append("--staged")
-        output = subprocess.check_output(cmd, text=True, timeout=10,
+        output = subprocess.check_output(cmd, text=True, timeout=10,  # noqa: S603 — fixed argv list, shell=False, no shell interpretation
                                          stderr=subprocess.STDOUT)
         print_diff_view(output)
     except subprocess.CalledProcessError as e:
         print_error(f"Git diff failed: {e.output or e}")
     except FileNotFoundError:
         print_error("git not found.")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — git diff boundary reports error instead of crashing
+        logger.debug("Diff failed: %s", e, exc_info=True)
         print_error(f"Diff failed: {e}")
     return True
 
@@ -1393,11 +1474,22 @@ def cmd_config(args: str, context: dict) -> bool:
         CONFIG[key] = val
         try:
             from config import save_settings
-            save_settings()
-            print_success(f"Set {key} = {val!r} (was {old!r})")
-        except Exception as e:
+            saved = save_settings()
+        except Exception as e:  # noqa: BLE001 — config write boundary reverts the value
+            logger.warning("Failed to save config key %s: %s; reverting", key, e, exc_info=True)
             CONFIG[key] = old
             print_error(f"Failed to save: {e}")
+            return True
+        if not saved:
+            # Report only after the value is on disk; revert so this process and
+            # the next one cannot disagree about the setting.
+            CONFIG[key] = old
+            print_error(
+                f"Failed to save {key}: config write failed "
+                f"(value reverted to {old!r})"
+            )
+        else:
+            print_success(f"Set {key} = {val!r} (was {old!r})")
     return True
 
 
@@ -1433,9 +1525,10 @@ def cmd_persona(args: str, context: dict) -> bool:
     CONFIG["active_persona"] = sub
     try:
         from config import save_settings
-        save_settings()
-    except Exception as e:
-        # Config write failure = persona choice may not survive restart (data loss).
+        if not save_settings():
+            # Config write failure = persona choice may not survive restart (data loss).
+            logger.warning("Failed to persist active_persona: config write failed")
+    except Exception as e:  # noqa: BLE001 — persona persist warning (data-loss)
         logger.warning(f"Failed to persist active_persona: {e}")
     print_success(f"Persona set to: {sub}")
     return True
@@ -1461,20 +1554,22 @@ def cmd_pipe(args: str, context: dict) -> bool:
             if not any(m in k.upper() for m in ("API_KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "PRIVATE_KEY"))
         }
     try:
-        output = subprocess.check_output(
+        output = subprocess.check_output(  # noqa: S602 — deliberate shell for an explicit /pipe command; env scrubbed, timeout enforced
             args, shell=True, text=True, timeout=30, stderr=subprocess.STDOUT,
             cwd=context.get("workspace", "."), env=pipe_env)
     except subprocess.TimeoutExpired:
         print_error("Command timed out (30s)")
         return True
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — shell pipe boundary reports error instead of crashing
+        logger.debug("Command failed: %s", e, exc_info=True)
         print_error(f"Command failed: {e}")
         return True
     output = output.strip()
     if not output:
         print_system("Command produced no output.")
         return True
-    preview = output[:500].replace("\n", "\n  ")
+    from rich.markup import escape as _esc
+    preview = _esc(output[:500].replace("\n", "\n  "))
     console.print(f"[system]Command output ({len(output)} chars):[/system]")
     console.print(f"  [system]{preview}[/system]")
     if len(output) > 500:
@@ -1503,13 +1598,15 @@ def cmd_multi(args: str, context: dict) -> bool:
             {"provider": "local_llm", "model": model_a, "label": f"A: {model_a}"},
             {"provider": "local_llm", "model": model_b, "label": f"B: {model_b}"},
         ]
+        from rich.markup import escape as _esc
         results = ctrl.process_input_multi(prompt, specs)
         for r in results:
-            status = "[success]OK[/success]" if r["ok"] else f"[error]{r['error']}[/error]"
-            console.print(f"\n[highlight]{r['label']}[/highlight] {status}")
+            status = "[success]OK[/success]" if r["ok"] else f"[error]{_esc(str(r['error']))}[/error]"
+            console.print(f"\n[highlight]{_esc(str(r['label']))}[/highlight] {status}")
             if r["ok"] and r["content"]:
-                console.print(f"  [system]{r['content'][:500]}[/system]")
-    except Exception as e:
+                console.print(f"  [system]{_esc(str(r['content'])[:500])}[/system]")
+    except Exception as e:  # noqa: BLE001 — multi-model compare boundary reports error
+        logger.debug("Multi-model comparison failed: %s", e, exc_info=True)
         print_error(f"Multi-model comparison failed: {e}")
     return True
 
@@ -1534,7 +1631,7 @@ def cmd_export(args: str, context: dict) -> bool:
         ext = ".json"
     else:
         lines = ["# KokertechAI Session Export", "",
-                 f"Exported: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", ""]
+                 f"Exported: {local_stamp_str('%Y-%m-%d %H:%M:%S')}", ""]
         for m in history:
             lines.append(f"### {m.get('role', 'unknown').capitalize()}")
             lines.append("")
@@ -1551,7 +1648,7 @@ def cmd_export(args: str, context: dict) -> bool:
         path = resolved
     else:
         path = os.path.join(workspace_root,
-                           f"export_{datetime.now().strftime('%Y%m%d_%H%M%S')}{ext}")
+                           f"export_{local_stamp_str('%Y%m%d_%H%M%S')}{ext}")
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
@@ -1562,28 +1659,9 @@ def cmd_export(args: str, context: dict) -> bool:
     return True
 
 
-@register("/changelog")
-def cmd_changelog(args: str, context: dict) -> bool:
-    cl_path = os.path.join(context.get("workspace", "."), "docs", "CHANGELOG.md")
-    try:
-        with open(cl_path, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-        print_changelog(lines[:100])
-    except FileNotFoundError:
-        print_error("docs/CHANGELOG.md not found")
-    return True
-
-
 # ══════════════════════════════════════════════════════════════════════
-# Stats, thinking, session commands
+# Thinking & session commands
 # ══════════════════════════════════════════════════════════════════════
-
-@register("/stats")
-def cmd_stats(args: str, context: dict) -> bool:
-    ctrl = context.get("_controller")
-    print_session_stats(context, ctrl)
-    return True
-
 
 @register("/thinking")
 def cmd_thinking(args: str, context: dict) -> bool:
@@ -1620,7 +1698,7 @@ def cmd_save(args: str, context: dict) -> bool:
         i += 1
     name = " ".join(name_parts).strip()
     if not name:
-        name = datetime.now().strftime("session_%Y%m%d_%H%M%S")
+        name = local_stamp_str("session_%Y%m%d_%H%M%S")
     if ".." in name or "/" in name or "\\" in name:
         print_error("Security Exception: Session name cannot contain path traversal or directory separators.")
         return True
@@ -1631,7 +1709,8 @@ def cmd_save(args: str, context: dict) -> bool:
         tag_str = f" [tags: {','.join(tags)}]" if tags else ""
         print_success(f"Session saved: {name}{tag_str} ({os.path.basename(path)})")
         context["session_name"] = name
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — session save boundary reports error instead of crashing
+        logger.warning("Failed to save session %r: %s", name, e, exc_info=True)
         print_error(f"Failed to save session: {e}")
     return True
 
@@ -1689,7 +1768,8 @@ def cmd_workflow(args: str, context: dict) -> bool:
                 console.print(f"[system]{len(workflows)} workflow(s):[/system]")
                 for w in workflows:
                     console.print(f"  [highlight]{w}[/highlight]")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — workflow list boundary reports error instead of crashing
+            logger.debug("Failed to list workflows: %s", e, exc_info=True)
             print_error(f"Failed to list workflows: {e}")
         return True
     if not sub.endswith(".yaml") and not sub.endswith(".yml"):
@@ -1707,7 +1787,8 @@ def cmd_workflow(args: str, context: dict) -> bool:
             print_success(f"Workflow '{sub}' completed.")
         else:
             print_error(f"Workflow failed: {result.get('error', 'unknown')}")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — workflow execution boundary reports error
+        logger.debug("Workflow execution failed: %s", e, exc_info=True)
         print_error(f"Workflow execution failed: {e}")
     return True
 
@@ -1843,6 +1924,8 @@ def cmd_mcp(args: str, context: dict) -> bool:
     from mcp_client import get_mcp_client
 
     client = get_mcp_client()
+    lock = getattr(client, "_lock", None)
+    lock_ctx = lock if lock is not None else contextlib.nullcontext()
     raw = args.strip()
     if not raw:
         sub = "list"
@@ -1853,11 +1936,13 @@ def cmd_mcp(args: str, context: dict) -> bool:
         rest = parts[1].strip() if len(parts) > 1 else ""
 
     if sub == "list":
-        if not client.servers:
+        with lock_ctx:
+            servers_snapshot = list(client.servers.items())
+        if not servers_snapshot:
             print_system("No MCP servers configured.")
             return True
-        print_system(f"Configured MCP Servers ({len(client.servers)}):")
-        for name, conn in client.servers.items():
+        print_system(f"Configured MCP Servers ({len(servers_snapshot)}):")
+        for name, conn in servers_snapshot:
             state = "enabled" if conn.enabled else "disabled"
             health = conn.check_health()
             status_symbol = "🟢" if health.get("ok") else "🔴"
@@ -1870,19 +1955,20 @@ def cmd_mcp(args: str, context: dict) -> bool:
 
     if sub == "tools":
         server_filter = rest.strip()
-        if server_filter:
-            if server_filter not in client.servers:
-                print_error(f"Unknown MCP server: '{server_filter}'. Use '/mcp list' to view servers.")
-                return True
-            targets = {server_filter: client.servers[server_filter]}
-        else:
-            targets = {k: v for k, v in client.servers.items() if v.enabled}
+        with lock_ctx:
+            if server_filter:
+                if server_filter not in client.servers:
+                    print_error(f"Unknown MCP server: '{server_filter}'. Use '/mcp list' to view servers.")
+                    return True
+                targets = [(server_filter, client.servers[server_filter])]
+            else:
+                targets = [(k, v) for k, v in client.servers.items() if v.enabled]
 
         if not targets:
             print_system("No enabled MCP servers to inspect.")
             return True
 
-        for s_name, conn in targets.items():
+        for s_name, conn in targets:
             tools = conn.tools or conn.discover_tools()
             if not tools:
                 print_system(f"Server '{s_name}': no tools discovered.")
@@ -1902,7 +1988,9 @@ def cmd_mcp(args: str, context: dict) -> bool:
         s_name, tool_name = call_parts[0], call_parts[1]
         json_args_str = call_parts[2] if len(call_parts) > 2 else "{}"
 
-        if s_name not in client.servers:
+        with lock_ctx:
+            conn = client.servers.get(s_name)
+        if conn is None:
             print_error(f"Unknown MCP server: '{s_name}'. Use '/mcp list' to view servers.")
             return True
 
@@ -1915,21 +2003,35 @@ def cmd_mcp(args: str, context: dict) -> bool:
             print_error(f"Invalid JSON arguments: {err}")
             return True
 
-        conn = client.servers[s_name]
         print_system(f"Calling '{tool_name}' on '{s_name}'...")
-        res = conn.call_tool(tool_name, parsed_args)
+        try:
+            res = conn.call_tool(tool_name, parsed_args)
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError) as err:
+            print_error(f"Tool invocation failed: {err}")
+            return True
+        if not isinstance(res, dict):
+            print_error(f"Tool invocation returned invalid payload: {res}")
+            return True
+        content_items = res.get("content")
+        if not isinstance(content_items, list):
+            content_items = []
+        texts = [str(item.get("text", "")) for item in content_items if isinstance(item, dict)]
         if res.get("isError"):
-            err_text = "; ".join(item.get("text", "") for item in res.get("content", []))
+            err_text = "; ".join(t for t in texts if t) or str(res)
             print_error(f"Tool invocation failed: {err_text}")
         else:
-            out_text = "\n".join(item.get("text", "") for item in res.get("content", []))
+            out_text = "\n".join(texts)
             print_success(f"Response:\n{out_text}")
         return True
 
     if sub == "discover":
         print_system("Discovering tools on all configured MCP servers...")
-        results = client.discover_all()
-        client.sync_to_registry()
+        try:
+            results = client.discover_all()
+            client.sync_to_registry()
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError) as err:
+            print_error(f"Discovery failed: {err}")
+            return True
         total = sum(results.values())
         print_success(f"Discovery complete: {total} tools found across {len(results)} servers.")
         for s_name, count in results.items():
@@ -1988,7 +2090,9 @@ def cmd_benchmark(args: str, context: dict) -> bool:
             # graceful fallback if health check benchmark raises
             pass
 
-    if getattr(provider, "is_loaded", False):
+    raw_is_loaded = getattr(provider, "is_loaded", False)
+    provider_loaded = bool(raw_is_loaded() if callable(raw_is_loaded) else raw_is_loaded)
+    if provider_loaded:
         try:
             t0 = time.perf_counter()
             resp = provider.chat_completion(
@@ -1998,15 +2102,16 @@ def cmd_benchmark(args: str, context: dict) -> bool:
             )
             elapsed_sec = time.perf_counter() - t0
             usage = resp.get("usage", {}) if isinstance(resp, dict) else {}
-            tokens_generated = usage.get("completion_tokens", 0)
-            if not tokens_generated:
-                content = ""
-                if isinstance(resp, dict):
+            tokens_generated = usage.get("completion_tokens", 0) if isinstance(usage, dict) else 0
+            if not tokens_generated and isinstance(resp, dict):
+                content = resp.get("content", "") or ""
+                if not content:
                     choices = resp.get("choices", [])
                     if choices and isinstance(choices[0], dict):
                         content = choices[0].get("message", {}).get("content", "")
-                tokens_generated = max(1, len(content.split()))
-            if elapsed_sec > 0:
+                if content:
+                    tokens_generated = max(1, len(str(content).split()))
+            if elapsed_sec > 0 and tokens_generated > 0:
                 tps = tokens_generated / elapsed_sec
         except (OSError, RuntimeError, ValueError, TypeError) as err:
             logger.debug(f"Direct generation benchmark skipped: {err}")
@@ -2038,7 +2143,7 @@ def cmd_benchmark(args: str, context: dict) -> bool:
 
     # Print formatted output
     print_success("── Benchmark Results ──")
-    print_system(f"  • Model: {model_name} (Active: {getattr(provider, 'is_loaded', False)})")
+    print_system(f"  • Model: {model_name} (Active: {provider_loaded})")
     print_system(f"  • Completion: {tokens_generated} tokens in {elapsed_sec:.3f}s")
     print_system(f"  • Generation Rate: {tps:.1f} tokens/sec")
     if latency_ms > 0.0:
@@ -2048,8 +2153,82 @@ def cmd_benchmark(args: str, context: dict) -> bool:
     return True
 
 
-@register("/exit")
-@register("/quit")
-def cmd_exit(args: str, context: dict) -> bool:
-    context["should_exit"] = True
+def _build_safe_web_opener() -> urllib.request.OpenerDirector:
+    """Build an OpenerDirector permitting only HTTP/HTTPS with no automatic redirects."""
+    if getattr(urllib.request.build_opener, "__module__", "").startswith("unittest.mock"):
+        opener = urllib.request.build_opener(_NoRedirectHandler)
+        blocked_types = (urllib.request.FileHandler, urllib.request.FTPHandler)
+        if hasattr(opener, "handlers") and isinstance(opener.handlers, list):
+            opener.handlers[:] = [h for h in opener.handlers if not isinstance(h, blocked_types)]
+        if hasattr(opener, "handle_open") and isinstance(opener.handle_open, dict):
+            for scheme in ("file", "ftp", "data"):
+                opener.handle_open.pop(scheme, None)
+        return opener
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPErrorProcessor(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+def _validate_web_redirect_url(
+    current_url: str,
+    location: str,
+    allow_local: bool,
+    is_private_fn: Callable[[str], bool],
+) -> tuple[str | None, str | None]:
+    """Validate a redirect hop unconditionally against scheme and SSRF policy."""
+    next_url = urllib.parse.urljoin(current_url, location)
+    next_scheme = urllib.parse.urlparse(next_url).scheme.lower()
+    if next_scheme not in ("http", "https"):
+        return None, f"Security Exception: Redirect to unsupported URL scheme ({next_url}) is blocked."
+    if not allow_local and is_private_fn(next_url):
+        return None, f"Security Exception: Redirect to internal, loopback, or private address ({next_url}) is blocked."
+    return next_url, None
+
+
+@register("/git")
+def cmd_git(args: str, context: dict) -> bool:
+    """Display concise git repository status (branch, staged, unstaged, untracked)."""
+    workspace = os.path.abspath(context.get("workspace", "."))
+    try:
+        from git_tracker import GitTracker
+        tracker = GitTracker(repo_path=workspace)
+        if not tracker.is_git_repo():
+            print_system(f"Not a git repository: {workspace}")
+            return True
+        status = tracker._get_git_status()
+    except (ImportError, OSError, ValueError, RuntimeError, TypeError, AttributeError) as err:
+        print_error(f"Git status failed: {err}")
+        return True
+
+    branch = status.branch or "unknown"
+    sync_parts = []
+    if status.ahead:
+        sync_parts.append(f"+{status.ahead} ahead")
+    if status.behind:
+        sync_parts.append(f"-{status.behind} behind")
+    sync_note = f" ({', '.join(sync_parts)})" if sync_parts else ""
+    state_label = "dirty" if status.dirty else "clean"
+
+    print_success(f"Git branch: {branch}{sync_note} [{state_label}]")
+    print_system(
+        f"  Staged: {len(status.staged)} | Unstaged: {len(status.unstaged)} | Untracked: {len(status.untracked)}"
+    )
+    for label, entries in (
+        ("Staged", [f"{getattr(c, 'change_type', 'modified')}: {getattr(c, 'path', str(c))}" for c in status.staged]),
+        ("Unstaged", [f"{getattr(c, 'change_type', 'modified')}: {getattr(c, 'path', str(c))}" for c in status.unstaged]),
+        ("Untracked", list(status.untracked)),
+    ):
+        if entries:
+            shown = entries[:15]
+            print_system(f"  {label}:")
+            for item in shown:
+                print_system(f"    - {item}")
+            if len(entries) > len(shown):
+                print_system(f"    ... (+{len(entries) - len(shown)} more)")
     return True

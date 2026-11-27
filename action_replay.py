@@ -21,10 +21,9 @@ import hashlib
 import json
 import os
 import threading
-import time
-from datetime import datetime, timedelta
 
 from logging_config import get_logger
+from time_utils import local_stamp
 
 
 logger = get_logger(name="ActionReplay")
@@ -163,7 +162,7 @@ def _find_replay(hash_key: str, filepath: str):
     for line in lines:
         try:
             entry = json.loads(line)
-            if entry.get("hash") == hash_key:
+            if isinstance(entry, dict) and entry.get("hash") == hash_key:
                 return entry.get("response")
         except (json.JSONDecodeError, ValueError):
             continue
@@ -174,7 +173,7 @@ def _append_record(hash_key: str, response: dict, filepath: str) -> None:
     """Append a single hash->response entry to the JSONL file."""
     _ensure_dir(filepath)
     entry = json.dumps(
-        {"hash": hash_key, "response": response, "ts": datetime.now().isoformat()},
+        {"hash": hash_key, "response": response, "ts": local_stamp().isoformat()},
         ensure_ascii=False,
     )
     try:

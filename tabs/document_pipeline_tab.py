@@ -3,7 +3,7 @@ Sprint 4 Stream F: enhanced with type badges, settings, folder scan, and export.
 """
 import os
 import threading
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QProgressBar,
     QListWidget, QListWidgetItem, QFileDialog, QGroupBox,
@@ -43,6 +43,63 @@ def _get_file_size_str(filepath: str) -> str:
         return "?"
 
 
+# Dropping a drive root, a venv, or a node_modules tree used to walk the whole
+# directory and enqueue every file found, freezing the GUI while a list item was
+# built for each path. Cap the batch and prune package/hidden directories.
+_DROP_MAX_FILES = 500
+_DROP_SKIP_DIRS = {
+    ".git", ".hg", ".svn", ".venv", "venv", "env", "node_modules",
+    "__pycache__", "$RECYCLE.BIN", "System Volume Information",
+}
+
+
+def _collect_dropped_paths(sources, cap: int | None = None) -> list:
+    """Collect files from dropped URLs or folder paths, capped and de-duplicated.
+
+    Direct file drops are taken as-is. Folder drops are walked with hidden and
+    package directories pruned, files the pipeline would skip excluded, and the
+    walk stopped as soon as ``cap`` candidates have been found.
+    """
+    limit = _DROP_MAX_FILES if cap is None else cap
+    paths = []
+    seen = set()
+    for src in sources:
+        p = src if isinstance(src, str) else src.toLocalFile()
+        if not p:
+            continue
+        if os.path.isfile(p):
+            candidates = [p]
+        elif os.path.isdir(p):
+            candidates = []
+            for root, dirs, files in os.walk(p):
+                dirs[:] = [
+                    d for d in dirs
+                    if d not in _DROP_SKIP_DIRS and not d.startswith(".")
+                ]
+                for f in files:
+                    fp = os.path.join(root, f)
+                    try:
+                        if _classify_file_preview(fp) == "skip":
+                            continue
+                    except (OSError, ValueError):
+                        continue
+                    candidates.append(fp)
+                    if len(candidates) >= limit:
+                        break
+                if len(candidates) >= limit:
+                    break
+        else:
+            continue
+        for fp in candidates:
+            if len(paths) >= limit:
+                return paths
+            if fp in seen:
+                continue
+            seen.add(fp)
+            paths.append(fp)
+    return paths
+
+
 class DocPipelineDropZone(QLabel):
     """A label that accepts drag-and-drop of files or folders."""
     def __init__(self, callback, parent=None):
@@ -61,6 +118,8 @@ class DocPipelineDropZone(QLabel):
             }
         """)
         self.setAcceptDrops(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName("Drop or browse documents")
 
     def dragEnterEvent(self, event: QDragEnterEvent):
         if event.mimeData().hasUrls():
@@ -89,15 +148,7 @@ class DocPipelineDropZone(QLabel):
 
     def dropEvent(self, event: QDropEvent):
         self.dragLeaveEvent(event)
-        paths = []
-        for url in event.mimeData().urls():
-            p = url.toLocalFile()
-            if os.path.isfile(p):
-                paths.append(p)
-            elif os.path.isdir(p):
-                for root, _, files in os.walk(p):
-                    for f in files:
-                        paths.append(os.path.join(root, f))
+        paths = _collect_dropped_paths(event.mimeData().urls())
         if paths:
             self.callback(paths)
 
@@ -109,6 +160,13 @@ class DocPipelineDropZone(QLabel):
         )
         if paths:
             self.callback(paths)
+
+    def keyPressEvent(self, event):
+        if event is not None and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self.mousePressEvent(event)
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 
@@ -122,6 +180,8 @@ class PipelineFileListWidget(QListWidget):
         self.setDragDropMode(QListWidget.DragDropMode.DragDrop)
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
         self.setAcceptDrops(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName("Drop or browse documents")
 
     def dragEnterEvent(self, event: QDragEnterEvent):
         if event.mimeData().hasUrls():
@@ -138,15 +198,7 @@ class PipelineFileListWidget(QListWidget):
     def dropEvent(self, event: QDropEvent):
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
-            paths = []
-            for url in event.mimeData().urls():
-                p = url.toLocalFile()
-                if os.path.isfile(p):
-                    paths.append(p)
-                elif os.path.isdir(p):
-                    for root, _, files in os.walk(p):
-                        for f in files:
-                            paths.append(os.path.join(root, f))
+            paths = _collect_dropped_paths(event.mimeData().urls())
             if paths and self.on_files_dropped:
                 self.on_files_dropped(paths)
         else:
@@ -374,10 +426,13 @@ class DocumentPipelineTabMixin:
 
     def _setup_pipeline_shortcuts(self):
         """Register keyboard shortcuts for the pipeline tab."""
-        del_shortcut = QShortcut(QKeySequence.StandardKey.Delete, self)
+        target_parent = getattr(self, "pipeline_file_list", None) or self
+        del_shortcut = QShortcut(QKeySequence.StandardKey.Delete, target_parent)
+        del_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         del_shortcut.activated.connect(self._pipeline_remove_selected)
 
-        select_all = QShortcut(QKeySequence.StandardKey.SelectAll, self)
+        select_all = QShortcut(QKeySequence.StandardKey.SelectAll, target_parent)
+        select_all.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         select_all.activated.connect(
             lambda: self.pipeline_file_list.selectAll()
         )
@@ -452,17 +507,7 @@ class DocumentPipelineTabMixin:
         )
         if not folder:
             return
-        paths = []
-        for root, dirs, files in os.walk(folder):
-            # Filter out directories that might cause permission errors
-            dirs[:] = [d for d in dirs if not d.startswith(('$', 'System Volume Information'))]
-            for f in files:
-                fp = os.path.join(root, f)
-                try:
-                    if _classify_file_preview(fp) != 'skip' and os.path.isfile(fp):
-                        paths.append(fp)
-                except PermissionError:
-                    continue
+        paths = _collect_dropped_paths([folder])
         if paths:
             self._pipeline_add_files(paths)
 
@@ -534,10 +579,12 @@ class DocumentPipelineTabMixin:
                 break
             status_icon = {"success": "✅", "skipped": "⏭", "error": "❌"}.get(r.status, "?")
             label = item.text()
-            # Replace leading icon with status icon
-            if label.startswith(("📕", "🖼️", "📄", "⏭️")):
-                label = status_icon + label[1:]
-                item.setText(label)
+            # Replace leading icon (including multi-codepoint emoji with U+FE0F) with status icon
+            for pfx in ("📕", "🖼️", "📄", "⏭️", "⏭", "✅", "❌"):
+                if label.startswith(pfx):
+                    label = status_icon + label[len(pfx):]
+                    item.setText(label)
+                    break
 
     # -------------------------------------------------------------
     # PROCESSING
@@ -563,11 +610,13 @@ class DocumentPipelineTabMixin:
 
         import doc_pipeline
 
+        from utils.qt_dispatch import run_on_main_thread
+
         def on_progress(progress):
-            QTimer.singleShot(0, lambda: self._pipeline_update_progress(progress))
+            run_on_main_thread(lambda p=progress: self._pipeline_update_progress(p))
 
         def on_done(progress):
-            QTimer.singleShot(0, lambda: self._pipeline_done(progress))
+            run_on_main_thread(lambda p=progress: self._pipeline_done(p))
 
         self._pipeline_thread = doc_pipeline.process_batch_async(
             fps,

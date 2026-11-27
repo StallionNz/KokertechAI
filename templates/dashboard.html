@@ -31,18 +31,49 @@
             return div.innerHTML;
         }
 
+        const MAX_CHAT_HISTORY = 100;
+        const MAX_RENDERED_TURNS = 100;
+
         function dashboardApp() {
             return {
                 tab: 'chat',
+                tabs: ['chat', 'graph', 'plugins', 'logs'],
                 promptText: '',
                 streaming: false,
                 chatHistory: [],
                 apiToken: localStorage.getItem('kokertech_api_token') || '',
+                onTabKeydown(evt) {
+                    const idx = this.tabs.indexOf(this.tab);
+                    if (idx < 0) return;
+                    let nextIdx = null;
+                    if (evt.key === 'ArrowRight') {
+                        nextIdx = (idx + 1) % this.tabs.length;
+                    } else if (evt.key === 'ArrowLeft') {
+                        nextIdx = (idx - 1 + this.tabs.length) % this.tabs.length;
+                    } else if (evt.key === 'Home') {
+                        nextIdx = 0;
+                    } else if (evt.key === 'End') {
+                        nextIdx = this.tabs.length - 1;
+                    }
+                    if (nextIdx !== null) {
+                        evt.preventDefault();
+                        const nextTab = this.tabs[nextIdx];
+                        this.tab = nextTab;
+                        const btn = document.getElementById('tab-' + nextTab);
+                        if (btn) {
+                            btn.focus();
+                            if (nextTab !== 'chat') btn.click();
+                        }
+                    }
+                },
                 async sendChat() {
                     const text = this.promptText.trim();
                     if (!text || this.streaming) return;
                     this.promptText = '';
                     const chatBox = document.getElementById('chat-messages');
+                    const modelName = (document.body && document.body.dataset && document.body.dataset.modelName)
+                        ? document.body.dataset.modelName
+                        : '';
 
                     // 1. User message bubble
                     const userDiv = document.createElement('div');
@@ -60,7 +91,7 @@
                             <div class="flex items-center justify-between mb-2 text-xs text-zinc-400 font-mono">
                                 <div class="flex items-center gap-2">
                                     <span class="h-2 w-2 rounded-full bg-emerald-400 animate-pulse"></span>
-                                    <span class="badge-label">{{ model_name }} (Streaming)</span>
+                                    <span class="badge-label"></span>
                                 </div>
                                 <button type="button" class="copy-btn hidden px-2 py-0.5 rounded text-[11px] bg-zinc-700/60 hover:bg-zinc-600 text-zinc-300 transition-colors" title="Copy response">Copy</button>
                             </div>
@@ -74,9 +105,15 @@
                             <div class="stream-body whitespace-pre-wrap leading-relaxed text-[15px]"></div>
                         </div>`;
                     chatBox.appendChild(botDiv);
+                    while (chatBox.children.length > MAX_RENDERED_TURNS + 1) {
+                        chatBox.removeChild(chatBox.children[1]);
+                    }
                     const bodyEl = botDiv.querySelector('.stream-body');
                     const pulseEl = botDiv.querySelector('.animate-pulse');
                     const badgeEl = botDiv.querySelector('.badge-label');
+                    if (badgeEl) {
+                        badgeEl.textContent = modelName ? (modelName + ' (Streaming)') : 'Streaming';
+                    }
                     const copyBtn = botDiv.querySelector('.copy-btn');
                     const thinkCard = botDiv.querySelector('.think-card');
                     const thinkBody = botDiv.querySelector('.think-body');
@@ -85,10 +122,38 @@
 
                     let inThink = false;
                     let finalReply = '';
+                    let pendingThink = '';
+                    let pendingBody = '';
+                    let flushRaf = null;
+
+                    const flushStreamDom = () => {
+                        flushRaf = null;
+                        if (pendingThink) {
+                            thinkBody.textContent += pendingThink;
+                            pendingThink = '';
+                        }
+                        if (pendingBody) {
+                            bodyEl.textContent += pendingBody;
+                            pendingBody = '';
+                        }
+                        chatBox.scrollTop = chatBox.scrollHeight;
+                    };
+
+                    const scheduleFlush = () => {
+                        if (flushRaf !== null) return;
+                        if (typeof requestAnimationFrame === 'function') {
+                            flushRaf = requestAnimationFrame(flushStreamDom);
+                        } else {
+                            flushStreamDom();
+                        }
+                    };
 
                     try {
-                        const prevHistory = this.chatHistory.slice();
+                        const prevHistory = this.chatHistory.slice(-MAX_CHAT_HISTORY);
                         this.chatHistory.push({ role: 'user', content: text });
+                        if (this.chatHistory.length > MAX_CHAT_HISTORY) {
+                            this.chatHistory = this.chatHistory.slice(-MAX_CHAT_HISTORY);
+                        }
 
                         const reqHeaders = { 'Content-Type': 'application/json' };
                         const savedToken = (this.apiToken || localStorage.getItem('kokertech_api_token') || '').trim();
@@ -110,7 +175,7 @@
                             const { done, value } = await reader.read();
                             if (done) break;
                             buf += decoder.decode(value, { stream: true });
-                            const lines = buf.split('\\n');
+                            const lines = buf.split('\n');
                             buf = lines.pop();
 
                             for (const line of lines) {
@@ -121,49 +186,83 @@
                                     try {
                                         const parsed = JSON.parse(clean.slice(6));
                                         if (parsed.token) {
-                                            const tok = parsed.token;
-                                            if (tok.includes('<think>') || tok.includes('<thinking>')) {
-                                                inThink = true;
-                                                thinkCard.classList.remove('hidden');
-                                                const rem = tok.replace(/<think(ing)?>/g, '');
-                                                if (rem) thinkBody.textContent += rem;
-                                            } else if (tok.includes('</think>') || tok.includes('</thinking>')) {
-                                                inThink = false;
-                                                thinkCard.removeAttribute('open');
-                                                if (thinkBadge) thinkBadge.textContent = 'completed';
-                                                const rem = tok.replace(/<\\/think(ing)?>/g, '');
-                                                if (rem) {
-                                                    bodyEl.textContent += rem;
-                                                    finalReply += rem;
+                                            let remTok = parsed.token;
+                                            while (remTok.length > 0) {
+                                                if (!inThink) {
+                                                    const openMatch = remTok.match(/<think(?:ing)?>/);
+                                                    if (openMatch) {
+                                                        const idx = openMatch.index;
+                                                        if (idx > 0) {
+                                                            const before = remTok.slice(0, idx);
+                                                            pendingBody += before;
+                                                            finalReply += before;
+                                                        }
+                                                        inThink = true;
+                                                        thinkCard.classList.remove('hidden');
+                                                        remTok = remTok.slice(idx + openMatch[0].length);
+                                                    } else {
+                                                        pendingBody += remTok;
+                                                        finalReply += remTok;
+                                                        remTok = '';
+                                                    }
+                                                } else {
+                                                    const closeMatch = remTok.match(/<\/think(?:ing)?>/);
+                                                    if (closeMatch) {
+                                                        const idx = closeMatch.index;
+                                                        if (idx > 0) {
+                                                            pendingThink += remTok.slice(0, idx);
+                                                        }
+                                                        inThink = false;
+                                                        thinkCard.removeAttribute('open');
+                                                        if (thinkBadge) thinkBadge.textContent = 'completed';
+                                                        remTok = remTok.slice(idx + closeMatch[0].length);
+                                                    } else {
+                                                        pendingThink += remTok;
+                                                        remTok = '';
+                                                    }
                                                 }
-                                            } else if (inThink) {
-                                                thinkBody.textContent += tok;
-                                            } else {
-                                                bodyEl.textContent += tok;
-                                                finalReply += tok;
                                             }
-                                            chatBox.scrollTop = chatBox.scrollHeight;
+                                            scheduleFlush();
                                         } else if (parsed.error) {
-                                            bodyEl.textContent += ' [Error: ' + parsed.error + ']';
+                                            pendingBody += ' [Error: ' + parsed.error + ']';
+                                            scheduleFlush();
                                         }
-                                    } catch (e) {}
+                                    } catch (e) {
+                                        console.warn('Malformed SSE frame:', e, clean);
+                                    }
                                 }
                             }
                         }
+                        if (flushRaf !== null && typeof cancelAnimationFrame === 'function') {
+                            cancelAnimationFrame(flushRaf);
+                        }
+                        flushStreamDom();
                         if (finalReply || bodyEl.textContent) {
                             this.chatHistory.push({ role: 'assistant', content: finalReply || bodyEl.textContent });
+                            if (this.chatHistory.length > MAX_CHAT_HISTORY) {
+                                this.chatHistory = this.chatHistory.slice(-MAX_CHAT_HISTORY);
+                            }
                         }
                     } catch (err) {
+                        if (flushRaf !== null && typeof cancelAnimationFrame === 'function') {
+                            cancelAnimationFrame(flushRaf);
+                        }
+                        flushStreamDom();
                         bodyEl.textContent += ' [Stream connection error: ' + err.message + ']';
                     } finally {
                         this.streaming = false;
                         if (pulseEl) pulseEl.classList.remove('animate-pulse');
-                        if (badgeEl) badgeEl.textContent = {{ model_name_js }};
+                        if (badgeEl) badgeEl.textContent = modelName;
                         if (copyBtn) {
                             copyBtn.classList.remove('hidden');
-                            copyBtn.onclick = () => {
-                                navigator.clipboard.writeText(finalReply || bodyEl.textContent);
-                                copyBtn.textContent = 'Copied!';
+                            copyBtn.onclick = async () => {
+                                try {
+                                    await navigator.clipboard.writeText(finalReply || bodyEl.textContent);
+                                    copyBtn.textContent = 'Copied!';
+                                } catch (copyErr) {
+                                    console.warn('Clipboard write failed:', copyErr);
+                                    copyBtn.textContent = 'Copy failed';
+                                }
                                 setTimeout(() => { copyBtn.textContent = 'Copy'; }, 2000);
                             };
                         }
@@ -185,7 +284,7 @@
         .animate-fade-in { animation: fadeIn 0.25s ease-out forwards; }
     </style>
 </head>
-<body x-data="dashboardApp()" class="bg-darkBg text-zinc-100 min-h-screen flex flex-col font-sans selection:bg-blue-500/30 selection:text-blue-200">
+<body x-data="dashboardApp()" data-model-name="{{ model_name }}" class="bg-darkBg text-zinc-100 min-h-screen flex flex-col font-sans selection:bg-blue-500/30 selection:text-blue-200">
     <!-- Top Navigation Bar -->
     <header class="h-16 border-b border-zinc-800/80 bg-zinc-950/70 backdrop-blur-md px-6 flex items-center justify-between sticky top-0 z-50">
         <div class="flex items-center gap-3">
@@ -218,30 +317,30 @@
                 <h2 class="text-xs font-bold uppercase tracking-wider text-zinc-400 mb-3">Active Configuration</h2>
                 <div class="space-y-3 text-xs font-mono">
                     <div class="flex justify-between border-b border-zinc-800/50 pb-2">
-                        <span class="text-zinc-500">Persona</span>
+                        <span class="text-zinc-400">Persona</span>
                         <span class="font-semibold text-blue-400">{{ active_persona }}</span>
                     </div>
                     <div class="flex justify-between border-b border-zinc-800/50 pb-2">
-                        <span class="text-zinc-500">Provider</span>
+                        <span class="text-zinc-400">Provider</span>
                         <span class="font-semibold text-zinc-300">{{ active_provider }}</span>
                     </div>
                     <div class="flex justify-between border-b border-zinc-800/50 pb-2">
-                        <span class="text-zinc-500">Model</span>
+                        <span class="text-zinc-400">Model</span>
                         <span class="font-semibold text-zinc-300 truncate max-w-[140px]">{{ model_name }}</span>
                     </div>
                     <div class="flex justify-between border-b border-zinc-800/50 pb-2">
-                        <span class="text-zinc-500">Web Port</span>
-                        <span class="font-semibold text-zinc-400">5050 (FastAPI)</span>
+                        <span class="text-zinc-400">Web Port</span>
+                        <span class="font-semibold text-zinc-300">5050 (FastAPI)</span>
                     </div>
                     <div class="pt-1">
-                        <label for="api-token-input" class="block text-zinc-500 mb-1 text-[11px]">API Token (Optional)</label>
+                        <label for="api-token-input" class="block text-zinc-400 mb-1 text-[11px]">API Token (Optional)</label>
                         <input id="api-token-input"
                                type="password"
                                x-model="apiToken"
                                @input="localStorage.setItem('kokertech_api_token', apiToken)"
                                placeholder="Bearer / X-API-Key..."
                                autocomplete="off"
-                               class="w-full bg-zinc-950/80 border border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-blue-500">
+                               class="w-full bg-zinc-950/80 border border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs text-zinc-200 placeholder:text-zinc-400 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/60">
                     </div>
                 </div>
             </div>
@@ -249,7 +348,7 @@
             <div class="bg-cardBg border border-zinc-800/80 rounded-2xl p-4 shadow-sm flex-1">
                 <h2 class="text-xs font-bold uppercase tracking-wider text-zinc-400 mb-3">Service Registry</h2>
                 <div hx-get="/api/v2/services" hx-trigger="load" hx-swap="innerHTML" class="text-xs font-mono space-y-1.5 text-zinc-400">
-                    <span class="text-zinc-600">Querying DI container...</span>
+                    <span class="text-zinc-400">Querying DI container...</span>
                 </div>
             </div>
         </aside>
@@ -257,13 +356,27 @@
         <!-- Central Multi-View Workspace -->
         <main class="flex-1 bg-cardBg border border-zinc-800/80 rounded-2xl flex flex-col overflow-hidden shadow-xl">
             <!-- Workspace Navigation Tabs -->
-            <div class="flex items-center gap-2 border-b border-zinc-800/80 px-4 py-2.5 bg-zinc-950/40 text-xs font-mono">
-                <button @click="tab = 'chat'"
+            <div role="tablist" aria-label="Dashboard sections" @keydown="onTabKeydown($event)" class="flex items-center gap-2 border-b border-zinc-800/80 px-4 py-2.5 bg-zinc-950/40 text-xs font-mono">
+                <button id="tab-chat"
+                        type="button"
+                        role="tab"
+                        aria-controls="chat-panel"
+                        tabindex="0"
+                        :tabindex="tab === 'chat' ? 0 : -1"
+                        :aria-selected="tab === 'chat' ? 'true' : 'false'"
+                        @click="tab = 'chat'"
                         :class="tab === 'chat' ? 'bg-blue-600/20 text-blue-400 border-blue-500/30' : 'text-zinc-400 hover:text-zinc-200 border-transparent'"
                         class="px-3 py-1.5 rounded-lg border font-semibold transition-all flex items-center gap-1.5">
                     <span>💬</span> <span>Chat Link</span>
                 </button>
-                <button @click="tab = 'graph'"
+                <button id="tab-graph"
+                        type="button"
+                        role="tab"
+                        aria-controls="graph-panel"
+                        tabindex="-1"
+                        :tabindex="tab === 'graph' ? 0 : -1"
+                        :aria-selected="tab === 'graph' ? 'true' : 'false'"
+                        @click="tab = 'graph'"
                         hx-get="/htmx/graph"
                         hx-trigger="click"
                         hx-target="#graph-panel"
@@ -271,7 +384,14 @@
                         class="px-3 py-1.5 rounded-lg border font-semibold transition-all flex items-center gap-1.5">
                     <span>🧠</span> <span>Neural Graph</span>
                 </button>
-                <button @click="tab = 'plugins'"
+                <button id="tab-plugins"
+                        type="button"
+                        role="tab"
+                        aria-controls="plugins-panel"
+                        tabindex="-1"
+                        :tabindex="tab === 'plugins' ? 0 : -1"
+                        :aria-selected="tab === 'plugins' ? 'true' : 'false'"
+                        @click="tab = 'plugins'"
                         hx-get="/htmx/plugins"
                         hx-trigger="click"
                         hx-target="#plugins-panel"
@@ -279,7 +399,14 @@
                         class="px-3 py-1.5 rounded-lg border font-semibold transition-all flex items-center gap-1.5">
                     <span>🧩</span> <span>Plugins</span>
                 </button>
-                <button @click="tab = 'logs'"
+                <button id="tab-logs"
+                        type="button"
+                        role="tab"
+                        aria-controls="logs-panel"
+                        tabindex="-1"
+                        :tabindex="tab === 'logs' ? 0 : -1"
+                        :aria-selected="tab === 'logs' ? 'true' : 'false'"
+                        @click="tab = 'logs'"
                         hx-get="/htmx/logs"
                         hx-trigger="click"
                         hx-target="#logs-panel"
@@ -290,9 +417,9 @@
             </div>
 
             <!-- Tab 1: Chat View -->
-            <div x-show="tab === 'chat'" class="flex-1 flex flex-col overflow-hidden">
+            <div id="chat-panel" role="tabpanel" aria-labelledby="tab-chat" x-show="tab === 'chat'" class="flex-1 flex flex-col overflow-hidden">
                 <!-- Chat Transcript -->
-                <div id="chat-messages" class="flex-1 p-6 overflow-y-auto space-y-4">
+                <div id="chat-messages" aria-live="polite" aria-relevant="additions" class="flex-1 p-6 overflow-y-auto space-y-4">
                     <div class="flex justify-start">
                         <div class="max-w-[85%] bg-zinc-800/60 text-zinc-300 px-5 py-4 rounded-2xl rounded-tl-sm border border-zinc-700/40 text-sm">
                             <p class="font-semibold text-blue-400 mb-1">KokertechAI Architecture V2 Connected.</p>
@@ -309,37 +436,40 @@
                           hx-target="#chat-messages"
                           hx-swap="beforeend"
                           class="flex gap-3">
-                        <input type="text"
+                        <label for="chat-prompt-input" class="sr-only">Chat prompt</label>
+                        <input id="chat-prompt-input"
+                               type="text"
                                name="prompt"
                                x-model="promptText"
+                               aria-label="Send command or query to KokertechAI"
                                placeholder="Send command or query to KokertechAI..."
                                required
                                autocomplete="off"
                                :disabled="streaming"
-                               class="flex-1 bg-zinc-950/80 border border-zinc-700/60 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition-all text-zinc-100 placeholder:text-zinc-500 disabled:opacity-50">
+                               class="flex-1 bg-zinc-950/80 border border-zinc-700/60 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition-all text-zinc-100 placeholder:text-zinc-400 disabled:opacity-50">
                         <button type="submit"
                                 :disabled="streaming"
                                 class="bg-blue-600 hover:bg-blue-500 active:scale-95 text-white px-5 py-3 rounded-xl text-sm font-semibold transition-all shadow-lg shadow-blue-600/20 flex items-center gap-2 disabled:opacity-50">
                             <span x-text="streaming ? 'Streaming...' : 'Send'">Send</span>
-                            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14 5l7 7m0 0l-7 7m7-7H3"/></svg>
+                            <svg aria-hidden="true" class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14 5l7 7m0 0l-7 7m7-7H3"/></svg>
                         </button>
                     </form>
                 </div>
             </div>
 
             <!-- Tab 2: Neural Graph View -->
-            <div x-show="tab === 'graph'" id="graph-panel" class="flex-1 overflow-y-auto p-4">
-                <div class="p-8 text-center text-zinc-500 text-xs font-mono">Click to load Neural Memory Graph...</div>
+            <div x-show="tab === 'graph'" id="graph-panel" role="tabpanel" aria-labelledby="tab-graph" class="flex-1 overflow-y-auto p-4">
+                <div class="p-8 text-center text-zinc-400 text-xs font-mono">Click to load Neural Memory Graph...</div>
             </div>
 
             <!-- Tab 3: Plugins View -->
-            <div x-show="tab === 'plugins'" id="plugins-panel" class="flex-1 overflow-y-auto p-4">
-                <div class="p-8 text-center text-zinc-500 text-xs font-mono">Click to load Plugin Registry...</div>
+            <div x-show="tab === 'plugins'" id="plugins-panel" role="tabpanel" aria-labelledby="tab-plugins" class="flex-1 overflow-y-auto p-4">
+                <div class="p-8 text-center text-zinc-400 text-xs font-mono">Click to load Plugin Registry...</div>
             </div>
 
             <!-- Tab 4: Logs View -->
-            <div x-show="tab === 'logs'" id="logs-panel" class="flex-1 overflow-y-auto p-4">
-                <div class="p-8 text-center text-zinc-500 text-xs font-mono">Click to load System Logs...</div>
+            <div x-show="tab === 'logs'" id="logs-panel" role="tabpanel" aria-labelledby="tab-logs" class="flex-1 overflow-y-auto p-4">
+                <div class="p-8 text-center text-zinc-400 text-xs font-mono">Click to load System Logs...</div>
             </div>
         </main>
     </div>

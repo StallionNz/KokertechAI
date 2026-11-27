@@ -25,14 +25,10 @@ service imports ``memory_vault`` at call time so conftest's
 
 from __future__ import annotations
 
-import json
 import os
 import sqlite3
-import subprocess
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Optional
 
 from logging_config import get_logger
 
@@ -272,7 +268,7 @@ class ContextService:
         """
         pil_path = os.path.join(self.workspace, "user_identity.json")
         data = cached_json_reader(pil_path)
-        if not data:
+        if not isinstance(data, dict) or not data:
             return "No specific personal identity layer configured yet."
         return (
             f"Preferred Name: {data.get('name', 'User')}\n"

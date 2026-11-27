@@ -1,12 +1,14 @@
 """Tests for app_plugins.py - AppPluginMixin plugin management UI."""
 
-import unittest
+import types
 from unittest.mock import MagicMock, patch, call
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QListWidgetItem, QListWidget, QLabel
+from PyQt6.QtWidgets import QListWidgetItem
 
 import pytest
+
+from app_plugins import AppPluginMixin
 
 
 class TestAppPluginMixinLogic:
@@ -209,24 +211,59 @@ class TestAppPluginMixinLogic:
                 self.window._refresh_plugin_list()
         assert self.window.plugin_list.count() == 0
 
-    def test_vault_cleaner_run(self):
-        import vault_cleaner as real_vc
-        with patch.object(real_vc, "run") as mock_run:
-            with patch.dict("sys.modules", {"vault_cleaner": real_vc}):
-                with patch.object(self.window, "render_knowledge_graph"):
-                    self.window.run_vault_cleaner()
-        mock_run.assert_called_once()
+class TestVaultCleanerBoundary:
+    """Contract tests for ``run_vault_cleaner``, isolated from shared state.
 
-    def test_vault_cleaner_catches_exception(self):
-        import vault_cleaner as real_vc
-        with patch.object(real_vc, "run", side_effect=RuntimeError("DB locked")):
-            with patch.dict("sys.modules", {"vault_cleaner": real_vc}):
-                with patch.object(self.window, "log_to_audit") as mock_log:
-                    self.window.run_vault_cleaner()
-        # The except block should call log_to_audit with "Vault Cleaner error: ..."
-        found = [str(c) for c in mock_log.call_args_list]
-        assert len(found) >= 2, f"Expected at least 2 log calls, got {len(found)}: {found}"
-        assert any("error" in str(c).lower() for c in mock_log.call_args_list), found
+    ``run_vault_cleaner`` resolves ``vault_cleaner`` with a function-local
+    ``import``, i.e. through ``sys.modules``. These tests inject a stub module
+    and a standalone target instead of importing the real module and reusing
+    the module-scoped dashboard:
+
+    * Under xdist, a stale ``sys.modules`` restore can leave the REAL module
+      bound at call time. The patched ``run`` then never fires and the real
+      wipe executes (the old test failed on the missing "error" log, and could
+      wipe the shared vault while sibling workers were using it).
+    * The shared dashboard couples the result to Qt object lifetime and to
+      other files' patches, which is unnecessary for a pure method contract.
+
+    The assertions below pin the whole contract: the cleaner runs exactly
+    once, success logs completion and renders the graph, and a raised error is
+    reported without rendering.
+    """
+
+    @staticmethod
+    def _target():
+        target = MagicMock()
+        target.log_to_audit = MagicMock()
+        target.render_knowledge_graph = MagicMock()
+        return target
+
+    @staticmethod
+    def _stub_module(run):
+        module = types.ModuleType("vault_cleaner")
+        module.run = run
+        return module
+
+    def test_run_invokes_cleaner_and_renders_graph(self):
+        run = MagicMock()
+        target = self._target()
+        with patch.dict("sys.modules", {"vault_cleaner": self._stub_module(run)}):
+            AppPluginMixin.run_vault_cleaner(target)
+        run.assert_called_once_with()
+        target.render_knowledge_graph.assert_called_once_with()
+        assert "Vault Cleaner completed." in target.log_to_audit.call_args.args[0]
+
+    def test_exception_is_caught_and_reported(self):
+        run = MagicMock(side_effect=RuntimeError("DB locked"))
+        target = self._target()
+        with patch.dict("sys.modules", {"vault_cleaner": self._stub_module(run)}):
+            AppPluginMixin.run_vault_cleaner(target)
+        run.assert_called_once_with()
+        target.render_knowledge_graph.assert_not_called()
+        messages = [c.args[0] for c in target.log_to_audit.call_args_list]
+        assert len(messages) == 2, messages
+        assert "Running Vault Cleaner..." in messages[0]
+        assert messages[1] == "Vault Cleaner error: DB locked"
 
 
 if __name__ == "__main__":

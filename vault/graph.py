@@ -26,7 +26,6 @@ from config import CONFIG
 from logging_config import get_logger
 from ai_base import get_provider
 from vault.db import auto_checkpoint_wal, ensure_tables_exist, get_conn
-from vault.search import _bigram_similarity
 
 logger = get_logger(name="MemoryVault")
 
@@ -409,101 +408,124 @@ def get_memory_links(node_id: int = None, direction: str = "both",
         return [dict(r) for r in rows]
 
 
-def traverse_subgraph(start_node_id: int, max_hops: int = 2,
-                      min_weight: float = 0.1, direction: str = "both") -> dict:
-    """Multi-hop graph traversal from a starting core_memory node."""
+def traverse_subgraph_multi(
+    start_node_ids: list[int],
+    max_hops: int = 2,
+    min_weight: float = 0.1,
+    direction: str = "both",
+) -> dict:
+    """Multi-source level-batched BFS traversal over core_memories and memory_links."""
     ensure_tables_exist()
-    if start_node_id is None:
-        return {"start_node_id": None, "nodes": [], "links": [], "traversal_weights": {}, "paths": {}}
+    unique_seeds = []
+    seen_seeds = set()
+    for sid in start_node_ids or []:
+        if isinstance(sid, int) and sid not in seen_seeds:
+            seen_seeds.add(sid)
+            unique_seeds.append(sid)
+
+    if not unique_seeds:
+        return {"start_node_ids": [], "nodes": [], "links": [], "traversal_weights": {}, "paths": {}, "seed_map": {}}
 
     with get_conn() as conn:
-        start_row = conn.execute(
-            "SELECT id, content, node_type, importance_score, timestamp FROM core_memories WHERE id = ?",
-            (start_node_id,)
-        ).fetchone()
+        ph = ",".join("?" for _ in unique_seeds)
+        seed_rows = conn.execute(
+            f"SELECT id, content, node_type, importance_score, timestamp FROM core_memories WHERE id IN ({ph})",  # noqa: S608
+            tuple(unique_seeds),
+        ).fetchall()
+        seed_by_id = {r["id"]: r for r in seed_rows}
+        if not seed_by_id:
+            return {"start_node_ids": unique_seeds, "nodes": [], "links": [], "traversal_weights": {}, "paths": {}, "seed_map": {}}
 
-        if not start_row:
-            return {"start_node_id": start_node_id, "nodes": [], "links": [], "traversal_weights": {}, "paths": {}}
+        visited_weights: dict[int, float] = {}
+        visited_nodes: dict[int, dict] = {}
+        collected_links: dict[int, dict] = {}
+        paths: dict[int, list[int]] = {}
+        seed_map: dict[int, int] = {}
+        frontier: list[tuple[int, float, list[int], int]] = []
 
-        start_node = {
-            "id": start_row["id"],
-            "content": start_row["content"],
-            "node_type": start_row["node_type"],
-            "importance_score": start_row["importance_score"],
-            "timestamp": start_row["timestamp"],
-            "hop": 0,
-            "path_weight": 1.0,
-        }
-
-        if max_hops <= 0:
-            return {
-                "start_node_id": start_node_id,
-                "nodes": [start_node],
-                "links": [],
-                "traversal_weights": {start_node_id: 1.0},
-                "paths": {start_node_id: [start_node_id]},
-            }
-
-        queue = deque([(start_node_id, 0, 1.0, [start_node_id])])
-        visited_weights = {start_node_id: 1.0}
-        visited_nodes = {start_node_id: start_node}
-        collected_links = {}
-        paths = {start_node_id: [start_node_id]}
-
-        while queue:
-            curr_id, curr_hop, curr_weight, curr_path = queue.popleft()
-            if curr_hop >= max_hops:
+        for sid in unique_seeds:
+            sr = seed_by_id.get(sid)
+            if not sr:
                 continue
+            visited_weights[sid] = 1.0
+            visited_nodes[sid] = {
+                "id": sr["id"],
+                "content": sr["content"],
+                "node_type": sr["node_type"],
+                "importance_score": sr["importance_score"],
+                "timestamp": sr["timestamp"],
+                "hop": 0,
+                "path_weight": 1.0,
+            }
+            paths[sid] = [sid]
+            seed_map[sid] = sid
+            frontier.append((sid, 1.0, [sid], sid))
 
+        for hop in range(max(0, int(max_hops))):
+            if not frontier:
+                break
+            frontier_ids = list({item[0] for item in frontier})
+            fph = ",".join("?" for _ in frontier_ids)
             if direction == "outgoing":
-                sql = "SELECT * FROM memory_links WHERE source_id = ?"
-                params = (curr_id,)
+                sql = f"SELECT rowid AS _rowid, * FROM memory_links WHERE source_id IN ({fph})"  # noqa: S608
+                params = tuple(frontier_ids)
             elif direction == "incoming":
-                sql = "SELECT * FROM memory_links WHERE target_id = ?"
-                params = (curr_id,)
+                sql = f"SELECT rowid AS _rowid, * FROM memory_links WHERE target_id IN ({fph})"  # noqa: S608
+                params = tuple(frontier_ids)
             else:
-                sql = "SELECT * FROM memory_links WHERE source_id = ? OR target_id = ?"
-                params = (curr_id, curr_id)
+                sql = f"SELECT rowid AS _rowid, * FROM memory_links WHERE source_id IN ({fph}) OR target_id IN ({fph})"  # noqa: S608
+                params = tuple(frontier_ids) + tuple(frontier_ids)
 
-            links = conn.execute(sql, params).fetchall()
-
-            valid_neighbors = []
-            missing_ids = []
-            for link_row in links:
-                link = dict(link_row)
+            raw_links = [dict(lr) for lr in conn.execute(sql, params).fetchall()]
+            links_by_node: dict[int, list[dict]] = defaultdict(list)
+            for link in raw_links:
+                rowid_val = link.pop("_rowid", None)
+                if link.get("id") is None:
+                    link["id"] = rowid_val
                 w = float(link.get("weight") if link.get("weight") is not None else 1.0)
                 if w < min_weight:
                     continue
-
-                src = link["source_id"]
-                tgt = link["target_id"]
-                neighbor_id = tgt if src == curr_id else src
-                if neighbor_id == curr_id or neighbor_id in curr_path:
-                    continue
-
-                next_weight = round(curr_weight * w, 4)
-                if next_weight < min_weight:
-                    continue
-
                 link["relation_type"] = link.get("relation_type") or link.get("relationship_type") or "RELATES_TO"
                 link["relationship_type"] = link["relation_type"]
                 link["weight"] = w
                 link["confidence"] = float(link.get("confidence") if link.get("confidence") is not None else w)
-                collected_links[link["id"]] = link
-                valid_neighbors.append((neighbor_id, next_weight))
-                if neighbor_id not in visited_nodes and neighbor_id not in missing_ids:
-                    missing_ids.append(neighbor_id)
+                src = link["source_id"]
+                tgt = link["target_id"]
+                if direction in ("outgoing", "both"):
+                    links_by_node[src].append(link)
+                if direction in ("incoming", "both") and tgt != src:
+                    links_by_node[tgt].append(link)
+
+            pending_candidates: list[tuple[int, float, list[int], int]] = []
+            missing_ids: list[int] = []
+            missing_seen: set[int] = set()
+            for curr_id, curr_weight, curr_path, root_seed in frontier:
+                for link in links_by_node.get(curr_id, ()):
+                    src = link["source_id"]
+                    tgt = link["target_id"]
+                    neighbor_id = tgt if src == curr_id else src
+                    if neighbor_id == curr_id or neighbor_id in curr_path:
+                        continue
+                    next_weight = round(curr_weight * link["weight"], 4)
+                    if next_weight < min_weight:
+                        continue
+                    collected_links[link["id"]] = link
+                    pending_candidates.append((neighbor_id, next_weight, curr_path + [neighbor_id], root_seed))
+                    if neighbor_id not in visited_nodes and neighbor_id not in missing_seen:
+                        missing_seen.add(neighbor_id)
+                        missing_ids.append(neighbor_id)
 
             fetched_rows = {}
             if missing_ids:
-                placeholders = ",".join("?" for _ in missing_ids)
+                mph = ",".join("?" for _ in missing_ids)
                 nrows = conn.execute(
-                    f"SELECT id, content, node_type, importance_score, timestamp FROM core_memories WHERE id IN ({placeholders})",  # noqa: S608
+                    f"SELECT id, content, node_type, importance_score, timestamp FROM core_memories WHERE id IN ({mph})",  # noqa: S608
                     tuple(missing_ids),
                 ).fetchall()
                 fetched_rows = {nrow["id"]: nrow for nrow in nrows}
 
-            for neighbor_id, next_weight in valid_neighbors:
+            next_frontier_map: dict[int, tuple[int, float, list[int], int]] = {}
+            for neighbor_id, next_weight, new_path, root_seed in pending_candidates:
                 if neighbor_id not in visited_weights or next_weight > visited_weights[neighbor_id]:
                     if neighbor_id not in visited_nodes:
                         nrow = fetched_rows.get(neighbor_id)
@@ -515,26 +537,48 @@ def traverse_subgraph(start_node_id: int, max_hops: int = 2,
                             "node_type": nrow["node_type"],
                             "importance_score": nrow["importance_score"],
                             "timestamp": nrow["timestamp"],
-                            "hop": curr_hop + 1,
+                            "hop": hop + 1,
                             "path_weight": next_weight,
                         }
                     else:
                         visited_nodes[neighbor_id]["path_weight"] = next_weight
-                        visited_nodes[neighbor_id]["hop"] = min(visited_nodes[neighbor_id]["hop"], curr_hop + 1)
-
+                        visited_nodes[neighbor_id]["hop"] = min(visited_nodes[neighbor_id]["hop"], hop + 1)
                     visited_weights[neighbor_id] = next_weight
-                    paths[neighbor_id] = curr_path + [neighbor_id]
-
-                    if curr_hop + 1 < max_hops:
-                        queue.append((neighbor_id, curr_hop + 1, next_weight, curr_path + [neighbor_id]))
+                    paths[neighbor_id] = new_path
+                    seed_map[neighbor_id] = root_seed
+                    if hop + 1 < max_hops:
+                        next_frontier_map[neighbor_id] = (neighbor_id, next_weight, new_path, root_seed)
+            frontier = list(next_frontier_map.values())
 
         return {
-            "start_node_id": start_node_id,
+            "start_node_ids": unique_seeds,
             "nodes": list(visited_nodes.values()),
             "links": list(collected_links.values()),
             "traversal_weights": visited_weights,
             "paths": paths,
+            "seed_map": seed_map,
         }
+
+
+def traverse_subgraph(start_node_id: int, max_hops: int = 2,
+                      min_weight: float = 0.1, direction: str = "both") -> dict:
+    """Multi-hop graph traversal from a starting core_memory node."""
+    if start_node_id is None:
+        ensure_tables_exist()
+        return {"start_node_id": None, "nodes": [], "links": [], "traversal_weights": {}, "paths": {}}
+    res = traverse_subgraph_multi(
+        [start_node_id],
+        max_hops=max_hops,
+        min_weight=min_weight,
+        direction=direction,
+    )
+    return {
+        "start_node_id": start_node_id,
+        "nodes": res["nodes"],
+        "links": res["links"],
+        "traversal_weights": res["traversal_weights"],
+        "paths": res["paths"],
+    }
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -635,10 +679,10 @@ def store_semantic_triple(subject: Union[str, int], predicate: str,
                           create_nodes: bool = True) -> dict:
     """Store a structured RDF semantic triple in the vault."""
     ensure_tables_exist()
-    if subject is None or not str(subject).strip():
-        raise ValueError("Subject must not be empty or None")
-    if object_ is None or not str(object_).strip():
-        raise ValueError("Object must not be empty or None")
+    if subject is None or isinstance(subject, bool) or not str(subject).strip():
+        raise ValueError("Subject must not be empty, boolean, or None")
+    if object_ is None or isinstance(object_, bool) or not str(object_).strip():
+        raise ValueError("Object must not be empty, boolean, or None")
 
     ts = timestamp or datetime.now(timezone.utc).isoformat()
     w = float(weight if weight is not None else 1.0)
@@ -647,6 +691,8 @@ def store_semantic_triple(subject: Union[str, int], predicate: str,
     if pred not in CANONICAL_RELATION_TYPES:
         pred = "RELATES_TO"
 
+    source_id = None
+    target_id = None
     with get_conn() as conn:
         # Resolve subject
         if isinstance(subject, int):
@@ -666,9 +712,7 @@ def store_semantic_triple(subject: Union[str, int], predicate: str,
             ).fetchone()
             if row:
                 source_id = row["id"]
-            elif create_nodes:
-                source_id = _call_store_memory(subj_text, node_type="concept")
-            else:
+            elif not create_nodes:
                 raise ValueError(f"Subject '{subj_text}' does not exist and create_nodes is False")
 
         # Resolve object
@@ -689,10 +733,13 @@ def store_semantic_triple(subject: Union[str, int], predicate: str,
             ).fetchone()
             if row:
                 target_id = row["id"]
-            elif create_nodes:
-                target_id = _call_store_memory(obj_text, node_type="concept")
-            else:
+            elif not create_nodes:
                 raise ValueError(f"Object '{obj_text}' does not exist and create_nodes is False")
+
+    if source_id is None:
+        source_id = _call_store_memory(subj_text, node_type="concept")
+    if target_id is None:
+        target_id = _call_store_memory(obj_text, node_type="concept")
 
     # Create link
     link_id = link_memories(
@@ -1053,6 +1100,30 @@ def search_entities(query: str, entity_type: str = None, top_k: int = 10) -> lis
     return [dict(r) for r in rows]
 
 
+def _apply_relationship_decay(results: list, decay_days: int) -> None:
+    """Apply exponential temporal decay to relationship confidences in-place."""
+    if decay_days <= 0 or not results:
+        return
+    now_utc = datetime.now(timezone.utc)
+    for d in results:
+        created_val = d.get("created_at")
+        if not created_val:
+            continue
+        try:
+            c_str = str(created_val).strip()
+            if "T" in c_str:
+                c_dt = datetime.fromisoformat(c_str.replace("Z", "+00:00"))
+            else:
+                c_dt = datetime.strptime(c_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+            delta_days = max(0.0, (now_utc - c_dt).total_seconds() / 86400.0)
+            decay_mult = math.exp(-delta_days / float(decay_days))
+            base_c = float(d.get("confidence", 1.0) if d.get("confidence") is not None else 1.0)
+            d["base_confidence"] = base_c
+            d["confidence"] = round(base_c * decay_mult, 4)
+        except (ValueError, TypeError, OverflowError) as exc:
+            logger.debug(f"Relationship decay skipped for unparseable timestamp: {exc}")
+
+
 def get_entity_relationships(entity_id: int, direction: str = "both",
                               rel_type: str = None, top_k: int = 50,
                               apply_decay: Optional[bool] = None) -> list:
@@ -1106,24 +1177,7 @@ def get_entity_relationships(entity_id: int, direction: str = "both",
         apply_decay = decay_days > 0
 
     if apply_decay and decay_days > 0 and results:
-        now_utc = datetime.now(timezone.utc)
-        for d in results:
-            created_val = d.get("created_at")
-            if not created_val:
-                continue
-            try:
-                c_str = str(created_val).strip()
-                if "T" in c_str:
-                    c_dt = datetime.fromisoformat(c_str.replace("Z", "+00:00"))
-                else:
-                    c_dt = datetime.strptime(c_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-                delta_days = max(0.0, (now_utc - c_dt).total_seconds() / 86400.0)
-                decay_mult = math.exp(-delta_days / float(decay_days))
-                base_c = float(d.get("confidence", 1.0) if d.get("confidence") is not None else 1.0)
-                d["base_confidence"] = base_c
-                d["confidence"] = round(base_c * decay_mult, 4)
-            except (ValueError, TypeError, OverflowError):
-                pass
+        _apply_relationship_decay(results, decay_days)
         results.sort(key=lambda x: x.get("confidence", 0.0), reverse=True)
 
     return results
@@ -1150,45 +1204,103 @@ def find_related_nodes(entity_id: int, top_k: int = 10, rel_type: str = None) ->
 
 
 def graph_traverse(start_entity_id: int, depth: int = 2,
-                   rel_type: str = None, min_confidence: float = 0.0) -> dict:
-    """BFS traversal from a starting entity with confidence propagation [EXT-10]."""
-    ensure_tables_exist()
+                   rel_type: str = None, min_confidence: float = 0.0,
+                   _get_conn_fn=None, _ensure_fn=None) -> dict:
+    """Level-batched BFS traversal from a starting entity with confidence propagation [EXT-10]."""
+    (_ensure_fn or ensure_tables_exist)()
+    conn_cm = _get_conn_fn or get_conn
     propagate_conf = bool(CONFIG.get("graphrag_confidence_propagation", False))
-    seen_entities = set()
-    seen_rels = set()
-    entities = []
-    relationships = []
-    queue = deque([(start_entity_id, 0, 1.0)])
-    while queue:
-        eid, d, curr_conf = queue.popleft()
-        if eid in seen_entities or d > depth:
-            continue
-        seen_entities.add(eid)
-        ent = get_entity(entity_id=eid)
-        if ent:
-            ent = dict(ent)
-            if propagate_conf:
-                ent["path_confidence"] = round(curr_conf, 4)
-            entities.append(ent)
-        rels = get_entity_relationships(eid, rel_type=rel_type)
-        for r in rels:
-            rid = r["id"]
-            rel_conf = float(r.get("confidence", 1.0) if r.get("confidence") is not None else 1.0)
-            step_conf = round(curr_conf * rel_conf, 4) if propagate_conf else rel_conf
-            if step_conf < min_confidence:
-                continue
-            if rid not in seen_rels:
-                seen_rels.add(rid)
-                r_copy = dict(r)
-                if propagate_conf:
-                    r_copy["path_confidence"] = step_conf
-                relationships.append(r_copy)
-            if d < depth:
-                next_conf = step_conf if propagate_conf else 1.0
-                if r.get("direction") == "outgoing" and r["target_entity_id"] not in seen_entities:
-                    queue.append((r["target_entity_id"], d + 1, next_conf))
-                elif r.get("direction") == "incoming" and r["source_entity_id"] not in seen_entities:
-                    queue.append((r["source_entity_id"], d + 1, next_conf))
+    decay_days = int(CONFIG.get("graphrag_relationship_decay_days", 90))
+    seen_entities: set[int] = set()
+    seen_rels: set[int] = set()
+    entities: list[dict] = []
+    relationships: list[dict] = []
+
+    frontier: dict[int, float] = {start_entity_id: 1.0}
+    with conn_cm() as conn:
+        for d in range(max(0, int(depth)) + 1):
+            frontier_ids = [eid for eid in frontier if eid not in seen_entities]
+            if not frontier_ids:
+                break
+            seen_entities.update(frontier_ids)
+
+            ph = ",".join("?" for _ in frontier_ids)
+            ent_rows = conn.execute(
+                f"SELECT * FROM kg_entities WHERE id IN ({ph})",  # noqa: S608
+                tuple(frontier_ids),
+            ).fetchall()
+            ent_by_id = {row["id"]: dict(row) for row in ent_rows}
+            for eid in frontier_ids:
+                ent = ent_by_id.get(eid)
+                if ent is not None:
+                    if propagate_conf:
+                        ent["path_confidence"] = round(frontier[eid], 4)
+                    entities.append(ent)
+
+            if d >= depth or not ent_by_id:
+                break
+
+            base_sql = (
+                "SELECT r.*, e_tgt.name AS target_name, e_tgt.entity_type AS target_type, "  # noqa: S608 — placeholders are '?' tokens; ids passed as parameters
+                "e_src.name AS source_name, e_src.entity_type AS source_type "
+                "FROM kg_relationships r "
+                "LEFT JOIN kg_entities e_tgt ON r.target_entity_id = e_tgt.id "
+                "LEFT JOIN kg_entities e_src ON r.source_entity_id = e_src.id "
+                f"WHERE (r.source_entity_id IN ({ph}) OR r.target_entity_id IN ({ph}))"
+            )
+            params: list = list(frontier_ids) + list(frontier_ids)
+            if rel_type:
+                base_sql += " AND r.relationship_type = ?"
+                params.append(rel_type)
+            base_sql += " ORDER BY r.confidence DESC"
+
+            raw_rels = [dict(r) for r in conn.execute(base_sql, tuple(params)).fetchall()]
+            if decay_days > 0 and raw_rels:
+                _apply_relationship_decay(raw_rels, decay_days)
+                raw_rels.sort(key=lambda x: x.get("confidence", 0.0), reverse=True)
+
+            frontier_set = set(frontier_ids)
+            next_frontier: dict[int, float] = {}
+            for r in raw_rels:
+                rid = r["id"]
+                src_id = r["source_entity_id"]
+                tgt_id = r["target_entity_id"]
+                rel_conf = float(r.get("confidence", 1.0) if r.get("confidence") is not None else 1.0)
+
+                if src_id in frontier_set:
+                    curr_conf = frontier[src_id]
+                    step_conf = round(curr_conf * rel_conf, 4) if propagate_conf else rel_conf
+                    if step_conf >= min_confidence:
+                        if rid not in seen_rels:
+                            seen_rels.add(rid)
+                            r_out = dict(r)
+                            r_out["direction"] = "outgoing"
+                            if propagate_conf:
+                                r_out["path_confidence"] = step_conf
+                            relationships.append(r_out)
+                        if tgt_id not in seen_entities:
+                            next_conf = step_conf if propagate_conf else 1.0
+                            if tgt_id not in next_frontier or next_conf > next_frontier[tgt_id]:
+                                next_frontier[tgt_id] = next_conf
+
+                if tgt_id in frontier_set and src_id != tgt_id:
+                    curr_conf = frontier[tgt_id]
+                    step_conf = round(curr_conf * rel_conf, 4) if propagate_conf else rel_conf
+                    if step_conf >= min_confidence:
+                        if rid not in seen_rels:
+                            seen_rels.add(rid)
+                            r_in = dict(r)
+                            r_in["direction"] = "incoming"
+                            if propagate_conf:
+                                r_in["path_confidence"] = step_conf
+                            relationships.append(r_in)
+                        if src_id not in seen_entities:
+                            next_conf = step_conf if propagate_conf else 1.0
+                            if src_id not in next_frontier or next_conf > next_frontier[src_id]:
+                                next_frontier[src_id] = next_conf
+
+            frontier = next_frontier
+
     return {"entities": entities, "relationships": relationships}
 
 
@@ -1280,45 +1392,100 @@ def compute_entity_embedding(name: str, description: str = "") -> list:
 embed_entity = compute_entity_embedding
 
 
-def fuzzy_merge_entities(threshold: Optional[float] = None) -> int:
-    """Merge entities with similar names using fuzzy string matching."""
+def fuzzy_merge_entities(threshold: Optional[float] = None,
+                         _get_conn_fn=None, _ensure_fn=None) -> int:
+    """Merge entities with similar names using bigram-indexed candidate blocking outside the write lock."""
     if threshold is None:
         threshold = float(CONFIG.get("graphrag_fuzzy_merge_threshold", 0.92))
-    ensure_tables_exist()
-    with get_conn() as conn:
-        entities = conn.execute(
-            "SELECT id, name, mention_count FROM kg_entities ORDER BY mention_count DESC"
-        ).fetchall()
-        merges = 0
-        deleted_ids: set[int] = set()
-        for i, e1 in enumerate(entities):
-            if e1["id"] in deleted_ids:
+    (_ensure_fn or ensure_tables_exist)()
+    conn_cm = _get_conn_fn or get_conn
+    with conn_cm() as conn:
+        entities = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, name, mention_count FROM kg_entities ORDER BY mention_count DESC"
+            ).fetchall()
+        ]
+
+    n = len(entities)
+    if n < 2:
+        return 0
+
+    # Precompute lowercase bigram sets and an inverted index in read-only memory
+    bigram_sets: list[frozenset[str]] = []
+    inverted_index: dict[str, list[int]] = defaultdict(list)
+    for idx, ent in enumerate(entities):
+        s = (ent.get("name") or "").lower()
+        bgs = frozenset(s[k : k + 2] for k in range(len(s) - 1)) if len(s) >= 2 else frozenset()
+        bigram_sets.append(bgs)
+        for bg in bgs:
+            inverted_index[bg].append(idx)
+
+    deleted_ids: set[int] = set()
+    merges_to_apply: list[tuple[int, int]] = []
+    eff_threshold = max(0.0, min(1.0, float(threshold)))
+
+    for i, e1 in enumerate(entities):
+        eid1 = e1["id"]
+        if eid1 in deleted_ids:
+            continue
+        b1 = bigram_sets[i]
+        m1 = len(b1)
+        if m1 == 0:
+            continue
+
+        # Pigeonhole prefix filter: any set B2 with Jaccard(B1, B2) >= t must share at least
+        # one of the (m1 - ceil(t * m1) + 1) rarest bigrams of B1.
+        min_overlap = math.ceil(eff_threshold * m1) if eff_threshold > 0 else 1
+        prefix_len = max(1, m1 - min_overlap + 1)
+        probe_bgs = sorted(b1, key=lambda bg: len(inverted_index[bg]))[:prefix_len]
+
+        candidates: set[int] = set()
+        for bg in probe_bgs:
+            for j in inverted_index[bg]:
+                if j > i:
+                    candidates.add(j)
+
+        for j in sorted(candidates):
+            e2 = entities[j]
+            eid2 = e2["id"]
+            if eid2 in deleted_ids:
                 continue
-            for e2 in entities[i + 1:]:
-                if e2["id"] in deleted_ids:
-                    continue
-                sim = _bigram_similarity(e1["name"], e2["name"])
-                if sim >= threshold:
-                    if e2["mention_count"] > e1["mention_count"]:
-                        primary, secondary = e2, e1
-                    else:
-                        primary, secondary = e1, e2
-                    conn.execute(
-                        "UPDATE kg_relationships SET source_entity_id = ? WHERE source_entity_id = ?",
-                        (primary["id"], secondary["id"])
-                    )
-                    conn.execute(
-                        "UPDATE kg_relationships SET target_entity_id = ? WHERE target_entity_id = ?",
-                        (primary["id"], secondary["id"])
-                    )
-                    conn.execute("DELETE FROM kg_entities WHERE id = ?", (secondary["id"],))
-                    deleted_ids.add(secondary["id"])
-                    merges += 1
-                    if secondary["id"] == e1["id"]:
-                        break
-        if merges > 0:
-            conn.commit()
-    return merges
+            b2 = bigram_sets[j]
+            m2 = len(b2)
+            if m2 == 0:
+                continue
+            if eff_threshold > 0 and (m2 < eff_threshold * m1 or m1 < eff_threshold * m2):
+                continue
+            inter = len(b1 & b2)
+            union = m1 + m2 - inter
+            sim = (inter / union) if union > 0 else 0.0
+            if sim >= eff_threshold:
+                if e2["mention_count"] > e1["mention_count"]:
+                    primary, secondary = e2, e1
+                else:
+                    primary, secondary = e1, e2
+                merges_to_apply.append((primary["id"], secondary["id"]))
+                deleted_ids.add(secondary["id"])
+                if secondary["id"] == eid1:
+                    break
+
+    if not merges_to_apply:
+        return 0
+
+    with conn_cm() as conn:
+        for primary_id, secondary_id in merges_to_apply:
+            conn.execute(
+                "UPDATE kg_relationships SET source_entity_id = ? WHERE source_entity_id = ?",
+                (primary_id, secondary_id),
+            )
+            conn.execute(
+                "UPDATE kg_relationships SET target_entity_id = ? WHERE target_entity_id = ?",
+                (primary_id, secondary_id),
+            )
+            conn.execute("DELETE FROM kg_entities WHERE id = ?", (secondary_id,))
+        conn.commit()
+    return len(merges_to_apply)
 
 
 def path_confidence(path: list) -> float:

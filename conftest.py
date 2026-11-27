@@ -8,6 +8,14 @@ import warnings
 import pytest
 from unittest.mock import patch
 
+# Reserve Windows inline TEB TLS slots (<64) for pyarrow/arrow.dll before
+# heavy native frameworks (PyQt6, torch, llama_cpp) load during test collection.
+try:
+    from utils.tls_guard import reserve_pyarrow_tls_slots
+    reserve_pyarrow_tls_slots()
+except ImportError:
+    pass
+
 # Suppress ResourceWarning from Python internals during pytest teardown.
 # Python's capture mechanism replaces sys.stdout/stderr with temporary wrappers.
 # During teardown, these wrappers are restored, but the old temporary objects
@@ -126,8 +134,18 @@ def _probe_native_stack():
     global NATIVE_STACK_AVAILABLE, NATIVE_STACK_IMPORT_ERROR
     try:
         import pyarrow  # noqa: F401
-        import pandas  # noqa: F401
         import sklearn  # noqa: F401
+        try:
+            import pandas  # noqa: F401
+        except ImportError:
+            # pandas is optional for tests that only need pyarrow/sklearn;
+            # keep native_stack active unless a native DLL error occurred.
+            pass
+    except ModuleNotFoundError as e:
+        if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+            raise
+        NATIVE_STACK_AVAILABLE = False
+        NATIVE_STACK_IMPORT_ERROR = repr(e)
     except Exception as e:
         NATIVE_STACK_AVAILABLE = False
         NATIVE_STACK_IMPORT_ERROR = repr(e)
@@ -300,7 +318,7 @@ def pytest_configure(config):
                 pass  # Leave state as "suspended" — snap() accepts this
         _pytest.capture.FDCaptureBase.resume = _safe_fdcapture_resume
 
-    except Exception:
+    except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
         pass
 
     # -- Patch 4: TerminalWriter.flush() -> _file.flush() on closed FD
@@ -313,7 +331,7 @@ def pytest_configure(config):
             except (ValueError, OSError):
                 return None
         _pytest._io.TerminalWriter.flush = _safe_tw_flush
-    except Exception:
+    except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
         pass
 
     # Create the test log file header
@@ -321,7 +339,7 @@ def pytest_configure(config):
         with open(test_log, "w", encoding="utf-8") as f:
             f.write("# Test log — redirected from execution_log.txt\n")
             f.write(f"# PID: {os.getpid()}\n\n")
-    except Exception:
+    except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
         pass
 
     # ---------------------------------------------------------------------
@@ -339,7 +357,7 @@ def pytest_configure(config):
         # Replace self.stream with a write-only in-memory sink.
         try:
             _orig_fh_init(self, *args, **kwargs)
-        except Exception:
+        except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
             pass
         # Always replace stream with a discard buffer to avoid real I/O.
         # Close the original stream first to prevent ResourceWarning from
@@ -347,12 +365,12 @@ def pytest_configure(config):
         old_stream = getattr(self, 'stream', None)
         try:
             self.stream = open(os.devnull, "w", encoding="utf-8")
-        except Exception:
+        except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
             pass
         if old_stream is not None:
             try:
                 old_stream.close()
-            except Exception:
+            except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
                 pass
         # Close the devnull stream on FileHandler close to avoid
         # ResourceWarning: unclosed file <_io.TextIOWrapper name='nul'>
@@ -360,13 +378,13 @@ def pytest_configure(config):
         def _close_with_devnull_cleanup(*a, **kw):
             try:
                 _orig_close(*a, **kw)
-            except Exception:
+            except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
                 pass
             try:
                 if hasattr(self, 'stream') and self.stream is not None:
                     self.stream.close()
                     self.stream = None
-            except Exception:
+            except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
                 pass
         self.close = _close_with_devnull_cleanup
     logging.FileHandler.__init__ = _noop_fh_init
@@ -407,7 +425,7 @@ def pytest_unconfigure(config):
                 f"(audit count reset to baseline)\n"
             )
             sys.stderr.flush()
-    except Exception:
+    except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
         pass
 
 
@@ -432,7 +450,7 @@ def _reset_rag_inrun_cache_per_test():
     try:
         from agentic_rag import _clear_rag_inrun_cache
         _clear_rag_inrun_cache()
-    except Exception:
+    except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
         pass
     yield
 
@@ -745,7 +763,7 @@ def pytest_runtest_teardown(item, nextitem):
                 _reset_all_shared_state(
                     aggressive_qt_cleanup=(item.config.option.capture == "no")
                 )
-            except Exception:
+            except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
                 pass
 
 
@@ -765,7 +783,7 @@ def _reset_all_shared_state(aggressive_qt_cleanup: bool = True):
         # session-exit pathways are covered.
         try:
             gc.collect()
-        except Exception:
+        except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
             pass
     _reset_config_state()
     _reset_plugin_registry()
@@ -774,6 +792,11 @@ def _reset_all_shared_state(aggressive_qt_cleanup: bool = True):
     _reset_rag_inrun_cache()
     _reset_mcp_state()
     _reset_services_registry()
+    if "keyboard" in sys.modules:
+        try:
+            sys.modules["keyboard"].unhook_all()
+        except (RuntimeError, OSError, AttributeError, ValueError, KeyError):
+            pass
     gc.collect()
 
 
@@ -791,7 +814,7 @@ def _aggressive_cleanup_qt():
     """
     try:
         from PyQt6.QtWidgets import QApplication
-        from PyQt6.QtCore import QEventLoop
+        from PyQt6.QtCore import QEvent, QEventLoop, QTimer
 
         app = QApplication.instance()
         if app is None:
@@ -803,26 +826,28 @@ def _aggressive_cleanup_qt():
         # to schedule deferred C++ destruction without running event handlers.
         for w in list(app.topLevelWidgets()):
             try:
+                w._shutting_down = True
+                for child_timer in w.findChildren(QTimer):
+                    try:
+                        child_timer.stop()
+                    except (RuntimeError, AttributeError):
+                        pass
                 w.deleteLater()
-            except Exception:
+            except (RuntimeError, AttributeError):
                 pass
 
         # Phase 2: Process events to flush all pending
         # deferred deletion events (deleteLater() schedules DeferredDelete).
-        # Reduced from 20 to 5 cycles — empirical testing shows 5 cycles
-        # is sufficient to drain all DeferredDelete events on both 2s
-        # and 2s+ timer scenarios. The previous 20-cycle loop was a
-        # defensive value that added ~15ms of unnecessary overhead per
-        # cross-file teardown (116 test files × 15ms ≈ 1.7s saved).
         for _ in range(5):
             app.processEvents(QEventLoop.ProcessEventsFlag.AllEvents)
 
-        # Phase 3: Flush any remaining posted events
+        # Phase 3: Flush remaining DeferredDelete events specifically (never
+        # call sendPostedEvents() with event_type=0 outside the event loop).
         try:
-            app.sendPostedEvents()
-        except Exception:
+            QApplication.sendPostedEvents(None, int(QEvent.Type.DeferredDelete))
+        except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
             pass
-    except Exception:
+    except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
         pass
 
 
@@ -831,7 +856,7 @@ def _reset_plugin_registry():
     try:
         import plugin_registry
         plugin_registry.registry = plugin_registry.PluginRegistry()
-    except Exception:
+    except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
         pass
 
 
@@ -862,7 +887,7 @@ def _reset_memory_vault():
         memory_vault._model_state["load_attempted"] = False
         memory_vault._session_state["session_id"] = None
         memory_vault._current_session_id = None
-    except Exception:
+    except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
         pass
 
 
@@ -871,7 +896,7 @@ def _reset_ai_cache():
     try:
         import ai_base
         ai_base._PROVIDER_CACHE = {}
-    except Exception:
+    except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
         pass
 
 
@@ -887,7 +912,7 @@ def _reset_rag_inrun_cache():
     try:
         from agentic_rag import _clear_rag_inrun_cache
         _clear_rag_inrun_cache()
-    except Exception:
+    except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
         pass
 
 
@@ -916,7 +941,7 @@ def _reset_config_state():
             config._KEYRING_AVAILABLE = True
         except ImportError:
             config._KEYRING_AVAILABLE = False
-    except Exception:
+    except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
         pass
 
 
@@ -928,7 +953,7 @@ def _reset_mcp_state():
         mcp_server._http_server = None
         mcp_server._http_server_thread = None
         mcp_server._http_server_running = False
-    except Exception:
+    except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
         pass
 
 # ---------------------------------------------------------------------------
@@ -1030,7 +1055,7 @@ def _reset_services_registry():
     try:
         from services import get_services
         get_services().reset()
-    except Exception:
+    except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
         pass
     # Repair the canonical wiring: a destructive reset(clear_factories=True)
     # from any test file (e.g. test_services.TestGlobalSingleton) wipes the
@@ -1041,27 +1066,27 @@ def _reset_services_registry():
     try:
         from services.registry import register_canonical_services
         register_canonical_services()
-    except Exception:
+    except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
         pass
     try:
         from services.code_intelligence_factory import _reset_factory_for_tests
         _reset_factory_for_tests()
-    except Exception:
+    except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
         pass
     try:
         from services.skill_service import _reset_skill_service_for_tests
         _reset_skill_service_for_tests()
-    except Exception:
+    except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
         pass
     try:
         from services.settings_cache_service import _reset_settings_cache_service_for_tests
         _reset_settings_cache_service_for_tests()
-    except Exception:
+    except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
         pass
     try:
         from services.provider_stream_service import _reset_provider_stream_service_for_tests
         _reset_provider_stream_service_for_tests()
-    except Exception:
+    except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
         pass
     try:
         from services.tool_execution_service import _reset_tool_execution_service_for_tests
@@ -1071,6 +1096,18 @@ def _reset_services_registry():
     try:
         from services.template_service import _reset_template_engine_for_tests
         _reset_template_engine_for_tests()
+    except (ImportError, AttributeError):
+        pass
+    try:
+        import acoustic_pipeline
+        if hasattr(acoustic_pipeline, "_reset_acoustic_pipeline_for_tests"):
+            acoustic_pipeline._reset_acoustic_pipeline_for_tests()
+    except (ImportError, AttributeError):
+        pass
+    try:
+        import notifications
+        if hasattr(notifications, "_reset_notification_manager_for_tests"):
+            notifications._reset_notification_manager_for_tests()
     except (ImportError, AttributeError):
         pass
 
@@ -1146,7 +1183,7 @@ def shared_dashboard(qapp):
     from unittest.mock import patch, MagicMock
 
     # Baseline patches (applied before Dashboard creation, persist for the file)
-    _p = patch("config.SETTINGS_PATH", tempfile.mktemp(suffix=".json"))
+    _p = patch("config.SETTINGS_PATH", os.path.join(tempfile.mkdtemp(), "settings.json"))
     _p.start()
 
     _p = patch.multiple(
@@ -1212,6 +1249,8 @@ def shared_dashboard(qapp):
     # which does NOT use shared_dashboard.
     _p = patch("tabs.neural_graph_tab.NeuralGraphTabMixin.render_knowledge_graph", MagicMock())
     _p.start()
+    _p = patch("tabs.workspace_tab.WorkspaceTabMixin.index_workspace_directory", MagicMock())
+    _p.start()
 
     # NOTE: plugin_registry.registry is NOT patched here — tests that
     # dispatch plugin commands (e.g. SYSTEM_STATUS, LIST_FILES) need the
@@ -1265,7 +1304,7 @@ def shared_dashboard(qapp):
         self._shutting_down = True
         try:
             self._save_window_geometry()
-        except Exception:
+        except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
             pass
         event.accept()
 
@@ -1294,7 +1333,7 @@ def shared_dashboard(qapp):
         if app:
             for _ in range(5):
                 app.processEvents()
-    except Exception:
+    except Exception:  # noqa: S110 — fixture setup/teardown is best-effort; it must not mask the test result
         pass
     # NOTE: Patches are not explicitly stopped here — ``_reset_all_shared_state``
     # calls ``patch.stopall()`` between test files, which handles cleanup.

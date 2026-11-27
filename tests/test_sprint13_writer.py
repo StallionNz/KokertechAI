@@ -6,7 +6,6 @@ Fills coverage gaps not covered by test_sprint13.py or test_sprint13_hybrid_sear
 Run: python -m pytest tests/test_sprint13_writer.py -v
 """
 import os
-import sys
 import tempfile
 import unittest
 
@@ -619,7 +618,7 @@ class TestSprint13Wiring(Sprint13TestCase):
         self.assertEqual(result['entities_imported'], 2)
         self.assertEqual(result['relationships_imported'], 1)
         src = memory_vault.get_entity(name='SrcEntity')
-        tgt = memory_vault.get_entity(name='TgtEntity')
+        memory_vault.get_entity(name='TgtEntity')
         rels = memory_vault.get_entity_relationships(src['id'], direction='outgoing')
         self.assertEqual(len(rels), 1)
         self.assertEqual(rels[0]['target_name'], 'TgtEntity')

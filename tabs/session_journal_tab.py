@@ -140,20 +140,24 @@ class SessionJournalTabMixin:
             "Timestamp", "Offset", "Category", "Message", "Data"
         ])
         self._sj_table.horizontalHeader().setSectionResizeMode(
-            0, QHeaderView.ResizeMode.ResizeToContents
+            0, QHeaderView.ResizeMode.Interactive
         )
+        self._sj_table.setColumnWidth(0, 145)
         self._sj_table.horizontalHeader().setSectionResizeMode(
-            1, QHeaderView.ResizeMode.ResizeToContents
+            1, QHeaderView.ResizeMode.Interactive
         )
+        self._sj_table.setColumnWidth(1, 65)
         self._sj_table.horizontalHeader().setSectionResizeMode(
-            2, QHeaderView.ResizeMode.ResizeToContents
+            2, QHeaderView.ResizeMode.Interactive
         )
+        self._sj_table.setColumnWidth(2, 90)
         self._sj_table.horizontalHeader().setSectionResizeMode(
             3, QHeaderView.ResizeMode.Stretch
         )
         self._sj_table.horizontalHeader().setSectionResizeMode(
-            4, QHeaderView.ResizeMode.ResizeToContents
+            4, QHeaderView.ResizeMode.Interactive
         )
+        self._sj_table.setColumnWidth(4, 180)
         self._sj_table.setSelectionBehavior(
             QTableWidget.SelectionBehavior.SelectRows
         )
@@ -296,7 +300,9 @@ class SessionJournalTabMixin:
             elif time_filter == "Last 6 hours":
                 cutoff = now.timestamp() - 21600
             elif time_filter == "Today":
-                cutoff = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+                # Local midnight: journal timestamps are naive local times.
+                cutoff = datetime.now().astimezone().replace(
+                    hour=0, minute=0, second=0, microsecond=0).timestamp()
             elif time_filter == "Custom range":
                 if self._sj_custom_start is not None and self._sj_custom_end is not None:
                     filtered = []
@@ -350,7 +356,7 @@ class SessionJournalTabMixin:
             search_lower = raw_search.lower()
             filtered_events = []
             for e in events:
-                msg = e.get("message", "")
+                msg = str(e.get("message") or "")
                 data_str = json.dumps(e.get("data", {}), default=str)
                 if pattern is not None:
                     if pattern.search(msg) or pattern.search(data_str):
@@ -379,6 +385,21 @@ class SessionJournalTabMixin:
     def _sj_populate_table(self, events, extra_badge=""):
         """Populate the table and stats bar with *events* (already
         filtered and sorted).  Called by both _sj_refresh and _sj_import."""
+        render_sig = (
+            len(events),
+            events[0].get("timestamp") if events else None,
+            events[-1].get("timestamp") if events else None,
+            events[0].get("message") if events else None,
+            extra_badge,
+            getattr(self, "_sj_sort_newest", True),
+        )
+        if (
+            render_sig == getattr(self, "_sj_last_render_sig", None)
+            and self._sj_table.rowCount() == len(events)
+        ):
+            self._sj_filtered_events = events
+            return
+        self._sj_last_render_sig = render_sig
         self._sj_filtered_events = events
         self._sj_table.setUpdatesEnabled(False)
         try:
@@ -408,7 +429,7 @@ class SessionJournalTabMixin:
                     cat_item.setForeground(cat_color)
                 self._sj_table.setItem(i, 2, cat_item)
 
-                msg = e.get("message", "")
+                msg = str(e.get("message") or "")
                 self._sj_table.setItem(i, 3, QTableWidgetItem(msg[:150]))
 
                 data = e.get("data", {})
@@ -474,10 +495,10 @@ class SessionJournalTabMixin:
                         event = {
                             "timestamp": row["timestamp"],
                             "session_offset_s": int(
-                                row.get("session_offset_s", 0)),
+                                row.get("session_offset_s") or 0),
                             "category": row["category"],
                             "message": row["message"],
-                            "data": json.loads(row.get("data", "{}")),
+                            "data": json.loads(row.get("data") or "{}"),
                         }
                         events.append(event)
             else:

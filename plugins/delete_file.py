@@ -2,7 +2,12 @@ import os
 import shutil
 import time
 
-from config import WORKSPACE_DIR, is_within_workspace
+from config import (
+    WORKSPACE_DIR,
+    is_protected_workspace_path,
+    is_secret_workspace_path,
+    is_within_workspace,
+)
 
 PLUGIN_METADATA = {
     "name": "Delete File",
@@ -37,21 +42,34 @@ def execute(intent_json):
     norm_root = os.path.normcase(os.path.realpath(WORKSPACE_DIR))
     if not is_within_workspace(full_path, WORKSPACE_DIR) or os.path.normcase(os.path.realpath(full_path)) == norm_root: 
         return "❌ Security Exception: Target path is outside the strictly enforced workspace or is the workspace root."
+
+    real_path = os.path.realpath(full_path)
+    if is_protected_workspace_path(full_path, WORKSPACE_DIR) or is_protected_workspace_path(real_path, WORKSPACE_DIR):
+        return f"❌ Security Exception: Deleting protected configuration or executable path '{clean_path}' is forbidden."
+
+    if is_secret_workspace_path(full_path, WORKSPACE_DIR) or is_secret_workspace_path(real_path, WORKSPACE_DIR):
+        return f"❌ Security Exception: Deleting secret, database, or backup path '{clean_path}' is forbidden."
         
     if not os.path.exists(full_path):
         return f"❌ File not found: {full_path}"
 
-    soft = intent_json.get("soft_delete", True)
-    if isinstance(soft, str):
-        soft = soft.strip().lower() in ("true", "1", "yes")
-    permanent = intent_json.get("permanent", False)
-    if isinstance(permanent, str):
-        permanent = permanent.strip().lower() in ("true", "1", "yes")
-        
+    def _as_bool(val, default=False):
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return bool(val)
+        if isinstance(val, str):
+            return val.strip().lower() in ("true", "1", "yes")
+        return default
+
+    soft = _as_bool(intent_json.get("soft_delete", True), default=True)
+    permanent = _as_bool(intent_json.get("permanent", False), default=False)
+
     use_soft_delete = bool(soft) and not bool(permanent)
-    require_confirm = bool(intent_json.get("require_confirmation", False)) or (intent_json.get("confirm") is False)
-    confirmed = bool(intent_json.get("confirmed", False) or intent_json.get("confirmed_by_user", False))
-    if not use_soft_delete and require_confirm and not confirmed:
+    confirmed = _as_bool(intent_json.get("confirmed", False), default=False) or _as_bool(
+        intent_json.get("confirmed_by_user", False), default=False
+    )
+    if not use_soft_delete and not confirmed:
         return f"⚠️ Dangerous Action: Permanent deletion of '{full_path}' requires explicit user confirmation."
 
     try:

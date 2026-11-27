@@ -10,7 +10,6 @@ conftest._reset_all_shared_state() pattern is sufficient for isolation.
 from __future__ import annotations
 
 import os
-import re
 import shutil
 import tempfile
 import unittest
@@ -21,10 +20,14 @@ from unittest.mock import MagicMock, patch
 from services.code_intelligence import CodeIntelligence
 
 
-def _make_ci(tmpdir=None, linter_cmd="ruff"):
+def _make_ci(tmpdir=None, linter_cmd="ruff", write_allowlist=None):
     if tmpdir is None:
         tmpdir = tempfile.mkdtemp(prefix="ci_test_")
-    return CodeIntelligence(workspace=str(tmpdir), linter_cmd=linter_cmd)
+    return CodeIntelligence(
+        workspace=str(tmpdir),
+        linter_cmd=linter_cmd,
+        write_allowlist=write_allowlist,
+    )
 
 
 class TestFileOps(unittest.TestCase):
@@ -32,7 +35,12 @@ class TestFileOps(unittest.TestCase):
         self.tmpdir = Path(tempfile.mkdtemp(prefix="ci_test_"))
         self.ci = _make_ci(self.tmpdir)
         self.sample = self.tmpdir / "sample.py"
-        self.sample.write_text("a\nb\nc\nd\ne\n", encoding="utf-8")
+        # Author the fixture THROUGH the service. A pre-existing .py is a
+        # protected path, so writing it directly here would make every edit
+        # test below exercise the write-policy refusal instead of the edit
+        # semantics. Writing it via the CI also records it as agent output --
+        # the workflow these tests exist to cover.
+        self.ci.write_file("sample.py", "a\nb\nc\nd\ne\n")
 
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
@@ -48,6 +56,24 @@ class TestFileOps(unittest.TestCase):
     def test_read_file_past_eof_returns_empty(self):
         text = self.ci.read_file("sample.py", start_line=100)
         self.assertEqual(text, "")
+
+    def test_read_file_full_read_enforces_byte_cap(self):
+        """REGRESSION GUARD (Batch 2B): Full read without start_line/end_line raises ValueError above _MAX_READ_FILE_BYTES."""
+        import services.code_intelligence as ci_mod
+        big = self.tmpdir / "big.txt"
+        big.write_text("line1\nline2\nline3\nline4\n", encoding="utf-8")
+        with patch.object(ci_mod, "_MAX_READ_FILE_BYTES", 10):
+            with self.assertRaisesRegex(ValueError, "start_line/end_line"):
+                self.ci.read_file("big.txt")
+
+    def test_read_file_line_slice_streams_past_byte_cap(self):
+        """REGRESSION GUARD (Batch 2B): Bounded line slice streams via islice even when file exceeds _MAX_READ_FILE_BYTES."""
+        import services.code_intelligence as ci_mod
+        big = self.tmpdir / "big_stream.txt"
+        big.write_text("line1\nline2\nline3\nline4\n", encoding="utf-8")
+        with patch.object(ci_mod, "_MAX_READ_FILE_BYTES", 10):
+            sliced = self.ci.read_file("big_stream.txt", start_line=2, end_line=3)
+        self.assertEqual(sliced, "line2\nline3\n")
 
     def test_read_file_missing_raises(self):
         with self.assertRaises(FileNotFoundError):
@@ -78,13 +104,13 @@ class TestFileOps(unittest.TestCase):
             self.ci.edit_file("sample.py", "ZZZZ", "Z")
 
     def test_edit_file_multi_match_default_raises(self):
-        (self.tmpdir / "multi.py").write_text("foo\nfoo\nbar\n", encoding="utf-8")
+        self.ci.write_file("multi.py", "foo\nfoo\nbar\n")
         with self.assertRaises(ValueError):
             self.ci.edit_file("multi.py", "foo", "FOO")
 
     def test_edit_file_multi_match_allowed(self):
         multi = self.tmpdir / "multi.py"
-        multi.write_text("foo\nfoo\nbar\n", encoding="utf-8")
+        self.ci.write_file("multi.py", "foo\nfoo\nbar\n")
         ok = self.ci.edit_file("multi.py", "foo", "FOO", allow_multiple=True)
         self.assertTrue(ok)
         self.assertEqual(multi.read_text(encoding="utf-8"), "FOO\nFOO\nbar\n")
@@ -133,6 +159,223 @@ class TestFileOps(unittest.TestCase):
                 self.ci.read_file(str(sentinel))
         finally:
             shutil.rmtree(out_dir, ignore_errors=True)
+
+
+class TestWritePolicy(unittest.TestCase):
+    """Model-initiated writes are gated by config.is_protected_workspace_path.
+
+    ANTI-FRAGILITY: after the 2026-11-19 protected-path fix, plugins, the hook
+    bus, rename and delete all consulted the rule -- but this service did not.
+    The coding agent's own write path could therefore rewrite any module that
+    already existed, including the ones enforcing the rule, and its payload
+    would run on the next start. These tests lock the gate and its single
+    explicit exception: the agent's own output.
+    """
+
+    def setUp(self):
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="ci_policy_"))
+        self.ci = _make_ci(self.tmpdir)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_existing_module_is_not_writable(self):
+        """Overwriting an existing module is code planting."""
+        target = self.tmpdir / "app_core.py"
+        target.write_text("ORIGINAL = 1\n", encoding="utf-8")
+        with self.assertRaises(PermissionError):
+            self.ci.write_file("app_core.py", "PWNED = 1\n")
+        self.assertEqual(target.read_text(encoding="utf-8"), "ORIGINAL = 1\n")
+
+    def test_new_module_inside_an_authored_package_is_not_writable(self):
+        """A new .py beside package code joins an importable package."""
+        pkg = self.tmpdir / "services"
+        pkg.mkdir()
+        (pkg / "auth.py").write_text("ALLOW = True\n", encoding="utf-8")
+        with self.assertRaises(PermissionError):
+            self.ci.write_file("services/payload.py", "import os\n")
+        self.assertFalse((pkg / "payload.py").exists())
+
+    def test_agent_output_directory_is_writable(self):
+        """The explicit allowlist is the exception that keeps the agent useful."""
+        self.assertTrue(self.ci.write_file("agent_output/gen.py", "x = 1\n"))
+        self.assertTrue(self.ci.write_file("agent_output/gen.py", "x = 2\n"))
+        self.assertEqual(
+            (self.tmpdir / "agent_output" / "gen.py").read_text(encoding="utf-8"),
+            "x = 2\n",
+        )
+
+    def test_file_the_agent_authored_stays_writable(self):
+        """A new root module is allowed, and must remain editable once it exists."""
+        self.assertTrue(self.ci.write_file("tool_new.py", "v = 1\n"))
+        # The file now exists, so the derived rule would protect it.
+        self.assertTrue(self.ci.write_file("tool_new.py", "v = 2\n"))
+        self.assertEqual(
+            (self.tmpdir / "tool_new.py").read_text(encoding="utf-8"), "v = 2\n"
+        )
+
+    def test_edit_file_refuses_a_protected_target(self):
+        """The gate runs before the read, so nothing is even loaded."""
+        target = self.tmpdir / "config.py"
+        target.write_text("SECRET = 'x'\n", encoding="utf-8")
+        with self.assertRaises(PermissionError):
+            self.ci.edit_file("config.py", "x", "y")
+        self.assertEqual(target.read_text(encoding="utf-8"), "SECRET = 'x'\n")
+
+    def test_write_policy_probe_matches_enforcement(self):
+        """The read-only probe must agree with the gate it predicts.
+
+        cli/agent.py decides where generated output goes from this answer, so a
+        probe that disagrees with `_enforce_write_policy` would either route a
+        legitimately refusable path or leave a protected one unwritten.
+        """
+        (self.tmpdir / "config.py").write_text("SECRET = 'x'\n", encoding="utf-8")
+        self.assertFalse(self.ci.write_policy_allows("config.py"))
+        self.assertTrue(self.ci.write_policy_allows("agent_output/out.py"))
+        self.assertTrue(self.ci.write_policy_allows("notes.txt"))
+        self.assertTrue(self.ci.write_policy_allows("brand_new.py"))
+        self.assertFalse(self.ci.write_policy_allows("../escape.py"))
+        self.assertEqual(self.ci.write_allowlist, ("agent_output",))
+
+    def test_explicit_constructor_allowlist_is_honoured(self):
+        """The allowlist is injectable, not hardcoded to one directory name."""
+        ci = CodeIntelligence(
+            workspace=str(self.tmpdir), write_allowlist=("custom_out",)
+        )
+        out_dir = self.tmpdir / "custom_out"
+        out_dir.mkdir()
+        (out_dir / "mod.py").write_text("v = 1\n", encoding="utf-8")
+        self.assertTrue(ci.write_file("custom_out/mod.py", "v = 2\n"))
+
+    def test_secret_is_refused_even_under_the_output_allowlist(self):
+        """The allowlist covers generated code, never key material or config."""
+        out_dir = self.tmpdir / "agent_output"
+        out_dir.mkdir()
+        with self.assertRaises(PermissionError):
+            self.ci.write_file("agent_output/.env", "API_KEY=1\n")
+        self.assertFalse((out_dir / ".env").exists())
+
+    def test_symlink_in_output_dir_cannot_reach_a_protected_file(self):
+        """The allowlist is evaluated on the REALPATH, not the trusted name."""
+        target = self.tmpdir / "config.py"
+        target.write_text("ORIGINAL = 1\n", encoding="utf-8")
+        out_dir = self.tmpdir / "agent_output"
+        out_dir.mkdir()
+        try:
+            os.symlink(str(target), str(out_dir / "gen.py"))
+        except (OSError, NotImplementedError) as e:
+            self.skipTest("os.symlink not permitted: " + str(e))
+        with self.assertRaises(PermissionError):
+            self.ci.write_file("agent_output/gen.py", "PWNED = 1\n")
+        self.assertEqual(target.read_text(encoding="utf-8"), "ORIGINAL = 1\n")
+
+
+class TestAuthoredPathPersistence(unittest.TestCase):
+    """The agent's own output stays writable across a restart.
+
+    BEFORE: ``_authored_paths`` lived only in memory, so a generated root
+    module was editable in the session that created it and became permanent,
+    un-editable app code on the next start -- the author-then-refine loop broke
+    on every restart.
+
+    The store GRANTS write access, so these tests are as much about what it
+    refuses as about what it remembers: it must not be model-writable, and an
+    entry that could never have been honestly authored must not survive load.
+    """
+
+    def setUp(self):
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="ci_authored_"))
+        self.ci = _make_ci(self.tmpdir)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _store(self):
+        return self.tmpdir / ".blackbox" / "code_intelligence_authored.json"
+
+    def test_authored_module_stays_writable_after_restart(self):
+        self.assertTrue(self.ci.write_file("tool_new.py", "v = 1\n"))
+        self.assertTrue(self._store().is_file(), "the authored set must be persisted")
+
+        restarted = _make_ci(self.tmpdir)
+        self.assertTrue(restarted.write_file("tool_new.py", "v = 2\n"))
+        self.assertEqual(
+            (self.tmpdir / "tool_new.py").read_text(encoding="utf-8"), "v = 2\n"
+        )
+
+    def test_corrupt_store_grants_nothing(self):
+        """A malformed store is 'nothing authored yet', never an authorization."""
+        self._store().parent.mkdir(parents=True, exist_ok=True)
+        self._store().write_text("{not json", encoding="utf-8")
+        (self.tmpdir / "tools.py").write_text("OWNER = 'app'\n", encoding="utf-8")
+
+        restarted = _make_ci(self.tmpdir)  # must not raise on the bad store
+        with self.assertRaises(PermissionError):
+            restarted.write_file("tools.py", "PWNED = 1\n")
+
+    def test_forged_structural_entry_is_discarded_on_load(self):
+        """App code, config and secrets could never have been authored by the agent."""
+        self._store().parent.mkdir(parents=True, exist_ok=True)
+        self._store().write_text(
+            '["config.py", "services/payload.py", ".env", "tool_new.py", "../escape.py"]',
+            encoding="utf-8",
+        )
+        (self.tmpdir / "services").mkdir()
+        (self.tmpdir / "services" / "auth.py").write_text("ALLOW = True\n", encoding="utf-8")
+        (self.tmpdir / "config.py").write_text("SECRET = 'x'\n", encoding="utf-8")
+        (self.tmpdir / "tool_new.py").write_text("v = 1\n", encoding="utf-8")
+
+        restarted = _make_ci(self.tmpdir)
+        self.assertEqual(
+            restarted._authored_paths,
+            {"tool_new.py"},
+            "only the plausibly-authored entry may survive load",
+        )
+        with self.assertRaises(PermissionError):
+            restarted.write_file("config.py", "SECRET = 'owned'\n")
+        with self.assertRaises(PermissionError):
+            restarted.write_file("services/payload.py", "PWNED = 1\n")
+        self.assertFalse((self.tmpdir / "services" / "payload.py").exists())
+
+    def test_store_is_not_model_writable_even_from_an_allowlisted_dir(self):
+        """Writing the trust store would be self-authorization."""
+        ci = CodeIntelligence(workspace=str(self.tmpdir), write_allowlist=(".blackbox",))
+        with self.assertRaises(PermissionError):
+            ci.write_file(".blackbox/code_intelligence_authored.json", '["config.py"]')
+        self.assertFalse(self._store().exists())
+
+    def test_vanished_authored_file_is_pruned_on_load(self):
+        """A grant for a file that no longer exists must not survive a restart."""
+        self.assertTrue(self.ci.write_file("tool_new.py", "v = 1\n"))
+        (self.tmpdir / "tool_new.py").unlink()
+
+        restarted = _make_ci(self.tmpdir)
+
+        self.assertEqual(restarted._authored_paths, set())
+
+    def test_prune_is_persisted_on_the_next_save(self):
+        self.assertTrue(self.ci.write_file("tool_new.py", "v = 1\n"))
+        (self.tmpdir / "tool_new.py").unlink()
+
+        self.assertTrue(self.ci.write_file("other_new.py", "v = 1\n"))
+
+        self.assertEqual(self.ci._authored_paths, {"other_new.py"})
+        self.assertNotIn("tool_new.py", self._store().read_text(encoding="utf-8"))
+
+    def test_recreated_vanished_file_loses_its_grant(self):
+        """After pruning, the derived rule protects a recreated path again."""
+        self.assertTrue(self.ci.write_file("tool_new.py", "v = 1\n"))
+        (self.tmpdir / "tool_new.py").unlink()
+
+        restarted = _make_ci(self.tmpdir)
+        (self.tmpdir / "tool_new.py").write_text("OWNER = 'app'\n", encoding="utf-8")
+
+        with self.assertRaises(PermissionError):
+            restarted.write_file("tool_new.py", "PWNED = 1\n")
+        self.assertEqual(
+            (self.tmpdir / "tool_new.py").read_text(encoding="utf-8"),
+            "OWNER = 'app'\n",
+        )
 
 
 class TestSearchCode(unittest.TestCase):
@@ -194,7 +437,6 @@ class TestSearchCode(unittest.TestCase):
 
     def test_search_skips_binary_files(self):
         """Sprint 16 polish: null-byte probe in first 8KB skips binary files."""
-        from pathlib import Path as _P
         binary = self.tmpdir / "data.bin"
         # NUL bytes in first 8KB = binary signature, regardless of extension
         binary.write_bytes(b"\x00\x01\x02\x03\x00alpha\x00\x00\x00")
@@ -293,7 +535,7 @@ class TestSubprocessIntegrations(unittest.TestCase):
 
     def test_run_tests_unittest_when_no_pytest_markers(self):
         mock_proc = MagicMock(returncode=0, stdout="ran 1", stderr="")
-        with patch("services.code_intelligence.run_with_limits", return_value=mock_proc) as m:
+        with patch("services.code_intelligence.run_with_limits", return_value=mock_proc):
             out = self.ci.run_tests()
         self.assertEqual(out["runner"], "unittest")
 
@@ -626,7 +868,11 @@ class TestAuditLog(unittest.TestCase):
         """
         # Inline fixture: create sample.py with "b" appearing ONCE (single-match).
         sample = self.tmpdir / "sample.py"
-        sample.write_text("a\nb\nc\nd\ne\n", encoding="utf-8")
+        # Authored through the service: an existing .py is a protected path
+        # that the write gate refuses for callers, and authoring it here also
+        # records it as agent output so the edit below is permitted.
+        self.ci.write_file("sample.py", "a\nb\nc\nd\ne\n")
+        self.assertTrue(sample.exists())
 
         with patch.dict("config.CONFIG", {"code_intelligence_audit_log": True}, clear=False):
             self.ci.edit_file("sample.py", "b", "B")
@@ -718,6 +964,10 @@ class TestAuditLog(unittest.TestCase):
         # Filtering by chars value uniquely identifies the audit entry from
         # the explicit write_file (without this, both write_file audits could
         # share a chars count when len(old) == len(new)).
+        # The fixture's src/ already holds authored Python, so a NEW .py there
+        # is a protected path. This test is about audit field shape, not the
+        # write gate, so the directory is allowlisted explicitly.
+        self.ci = _make_ci(self.tmpdir, write_allowlist=("src",))
         with patch.dict("config.CONFIG", {"code_intelligence_audit_log": True}, clear=False):
             # Trigger write_file success path -- the audit entry must use `chars`.
             self.ci.write_file("src/sample.py", "INITIAL")

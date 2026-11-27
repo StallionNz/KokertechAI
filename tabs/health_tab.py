@@ -560,8 +560,11 @@ class HealthTabMixin:
                 rh.push(cpu, ram.percent, vram_pct, disk.percent)
                 rh.save()  # Debounced — only writes every 30s if dirty
 
-            # Provider processes
-            self._update_process_table()
+            # Provider processes (skip heavy process enumeration when Health table is hidden off-screen)
+            proc_tbl = getattr(self, "health_process_table", None)
+            if proc_tbl is None or not hasattr(proc_tbl, "isVisible") or proc_tbl.isVisible() or getattr(self, "_force_process_update", True):
+                self._force_process_update = False
+                self._update_process_table()
             # Provider status (throttled to 30s intervals)
             self._update_health_provider_status()
 

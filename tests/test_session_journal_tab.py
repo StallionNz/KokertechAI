@@ -723,7 +723,6 @@ class TestSessionJournalTabMixin(unittest.TestCase):
 
         """
 
-        csv_content = "timestamp,session_offset_s,category,message,data\n2026-07-12T14:30:00,0,session,Test,{}\n"
 
         mock_dialog.return_value = (
 

@@ -79,7 +79,6 @@ class TestPluginStoreTabMixin(unittest.TestCase):
         self.assertEqual(plugins[1]["error_count"], 0)
 
     def test_refresh_table_populates_rows(self):
-        from PyQt6.QtCore import Qt
         from tabs.plugin_store_tab import PluginStoreTabMixin
         obj = PluginStoreTabMixin()
         with patch.object(obj, "_ps_refresh_table"):
@@ -128,7 +127,6 @@ class TestPluginStoreTabMixin(unittest.TestCase):
         self.assertIn("unavailable", obj._ps_stats_label.text())
 
     def test_selection_changed_shows_details(self):
-        from PyQt6.QtCore import Qt
         from tabs.plugin_store_tab import PluginStoreTabMixin
         obj = PluginStoreTabMixin()
         with patch.object(obj, "_ps_refresh_table"):
@@ -152,6 +150,32 @@ class TestPluginStoreTabMixin(unittest.TestCase):
         self.assertTrue(obj._ps_clear_errors_btn.isEnabled())
         self.assertIn("Disable", obj._ps_toggle_btn.text())
 
+    def test_selection_with_null_health_score_does_not_crash(self):
+        """ANTI-FRAGILITY: a missing/None health score renders as '?' instead of raising."""
+        from tabs.plugin_store_tab import PluginStoreTabMixin
+        obj = PluginStoreTabMixin()
+        with patch.object(obj, "_ps_refresh_table"):
+            obj._tab = obj.create_plugin_store_tab()
+        mock_pr = MagicMock()
+        mock_pr.plugins = {"search_web": {}}
+        mock_pr.metadata = {"search_web": {"name": "Search Web", "description": "Search", "version": "1.0", "tags": []}}
+        mock_pr.get_execution_errors.return_value = {}
+        mock_pr.get_plugin_health_scores.return_value = {
+            "search_web": {
+                "score": None,
+                "status": "unhealthy",
+                "status_label": "🔴 Unhealthy",
+                "total_execs": 7,
+            }
+        }
+        mock_pr.is_enabled.return_value = True
+        with patch.object(obj, "_ps_get_registry", return_value=mock_pr):
+            obj._ps_refresh_table()
+            obj._ps_on_selection_changed(0, 0)
+        detail = obj._ps_detail_text.toPlainText()
+        self.assertIn("(score: ?/100)", detail)
+        self.assertIn("Unhealthy", obj._ps_table.item(0, 6).text())
+
     def test_selection_changed_negative_row_resets(self):
         from tabs.plugin_store_tab import PluginStoreTabMixin
         obj = PluginStoreTabMixin()
@@ -163,7 +187,6 @@ class TestPluginStoreTabMixin(unittest.TestCase):
         self.assertFalse(obj._ps_clear_errors_btn.isEnabled())
 
     def test_toggle_selected_calls_registry_toggle(self):
-        from PyQt6.QtCore import Qt
         from tabs.plugin_store_tab import PluginStoreTabMixin
         obj = PluginStoreTabMixin()
         obj.log_to_audit = MagicMock()
@@ -235,7 +258,6 @@ class TestPluginStoreTabMixin(unittest.TestCase):
         obj.log_to_audit.assert_called()
 
     def test_clear_selected_errors_calls_registry(self):
-        from PyQt6.QtCore import Qt
         from tabs.plugin_store_tab import PluginStoreTabMixin
         obj = PluginStoreTabMixin()
         obj.log_to_audit = MagicMock()

@@ -24,10 +24,15 @@ verify_snapshot_roundtrip - sha256-roundtrip verifier for session_chats_ snapsho
 from __future__ import annotations
 
 import argparse
-import datetime
+import logging
+import os
 import shutil
 import sys
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # repo root for shared helpers
+from time_utils import local_stamp_str
+
+logger = logging.getLogger(__name__)
 
 
 _HERE = Path(__file__).resolve().parent
@@ -44,8 +49,7 @@ from restore_session_chats_backup import (
     PARTIAL_HASH_CHARS,
     _atomic_copy,    # borrowed so SQLite writes (e.g. kokertech_vault.db)
                      # mirror the production fsync + os.replace path (HIGH #2)
-    _is_sqlite,      # borrowed so SQLite detection matches production
-)
+    )
 
 
 # --------------------------------------------------------------------------
@@ -56,7 +60,8 @@ from restore_session_chats_backup import (
 # re-import. Tracked as a follow-up; duplication is contained to ~15 lines
 # and well-tested via the gate integration.
 # --------------------------------------------------------------------------
-PROJECT_ROOT = Path(r"C:\KokertechAI")
+_ENV_WS = os.environ.get("KOKERTECH_WORKSPACE_DIR", "").strip()
+PROJECT_ROOT = Path(_ENV_WS) if _ENV_WS else Path(__file__).resolve().parent.parent
 BACKUPS_DIR = PROJECT_ROOT / "Backups"
 
 
@@ -182,12 +187,14 @@ def verify_roundtrip(backup_root, scratch_dir, rows):
         try:
             tgt.parent.mkdir(parents=True, exist_ok=True)
             _atomic_copy(src, tgt)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — DR verification: each failure is reported, not raised
+            logger.debug(f"Scratch write failed for {rel}: {e}", exc_info=True)
             drift.add(rel, Drift.SCRATCH_WRITE_FAIL, manifest_sha, str(e))
             continue
         try:
             actual_sha = sha256_of(tgt)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — DR verification: each failure is reported, not raised
+            logger.debug(f"Scratch re-hash failed for {rel}: {e}", exc_info=True)
             drift.add(rel, Drift.SCRATCH_WRITE_FAIL, manifest_sha,
                       "re-hash failed: " + str(e))
             continue
@@ -238,25 +245,21 @@ def render_verification(drift):
 # Argparser
 # --------------------------------------------------------------------------
 def build_argparser():
-    PROJECT_ROOT = Path(r"C:\KokertechAI")
-    DEFAULT_MANIFEST = (PROJECT_ROOT / "Backups" /
-                        "session_chats_20260628_094250" / "manifest.txt")
-
     p = argparse.ArgumentParser(
         prog="verify_snapshot_roundtrip",
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument(
-        "manifest", type=Path, nargs="?", default=DEFAULT_MANIFEST,
-        help="Path to manifest.txt (default: " + str(DEFAULT_MANIFEST) + ").",
+        "manifest", type=Path, nargs="?", default=None,
+        help="Path to manifest.txt (default: auto-resolve latest Backups/session_chats_*/manifest.txt).",
     )
     p.add_argument(
         "--latest", action="store_true",
         help="Auto-resolve to the latest Backups/session_chats_*/manifest.txt. "
-             "For pre-flight gate use; wins over a positional manifest. Exits 0 "
-             "cleanly with 'ROW-MISMATCH count: 0  (no snapshots to verify, --latest)' "
-             "when no snapshot exists (fresh workspace).",
+             "Default behavior when no positional manifest is provided; wins over "
+             "a positional manifest. Exits 0 cleanly with 'ROW-MISMATCH count: 0  "
+             "(no snapshots to verify, --latest)' when no snapshot exists.",
     )
     p.add_argument(
         "--scratch-dir", type=Path, default=None,
@@ -286,11 +289,10 @@ def main(argv=None):
     ap = build_argparser()
     args = ap.parse_args(argv)
 
-    # --latest mode: auto-resolve to the newest snapshot manifest. If none exist
-    # (fresh workspace, pre-snapshot), exit 0 cleanly with the gate-grepable
-    # 'ROW-MISMATCH count: 0' line so the pre-flight gate does not false-alarm
-    # on a developer who has not yet taken a snapshot.
-    if args.latest:
+    # --latest mode (or default when no positional manifest is provided):
+    # auto-resolve to the newest snapshot manifest. If none exist (fresh workspace),
+    # exit 0 cleanly with the gate-grepable 'ROW-MISMATCH count: 0' line.
+    if args.latest or args.manifest is None:
         latest = find_latest_snapshot()
         if latest is None:
             print("VERIFIER: no manifest found (looked under %s). Skipping gate (--latest)." % BACKUPS_DIR)
@@ -334,7 +336,7 @@ def main(argv=None):
         scratch_dir = (args.scratch_dir or
                        (backup_root.parent /
                         (".verify_scratch_" +
-                         datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))))
+                         local_stamp_str("%Y%m%d_%H%M%S"))))
         scratch_dir = scratch_dir.resolve(strict=False)
         if scratch_dir.exists():
             print("ERROR: scratch dir already exists: " + str(scratch_dir),
@@ -353,7 +355,11 @@ def main(argv=None):
                     shutil.rmtree(str(scratch_dir), ignore_errors=True)
                     if args.verbose:
                         print("Cleaned up scratch dir: " + str(scratch_dir))
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 — DR verification: each failure is reported, not raised
+                    logger.debug(
+                        f"Failed to remove scratch dir {scratch_dir}: {e}",
+                        exc_info=True,
+                    )
                     print("WARN: failed to remove scratch dir " + str(scratch_dir) +
                           ": " + str(e), file=sys.stderr)
             else:
@@ -364,7 +370,7 @@ def main(argv=None):
         ok_rows = [r for r in drift.rows if r[1] == Drift.OK]
         print()
         print("OK rows (" + str(len(ok_rows)) + "):")
-        for rel, _status, manifest_sha, actual in ok_rows:
+        for rel, _status, manifest_sha, _actual in ok_rows:
             print("    " + rel + "  sha=" + manifest_sha[:PARTIAL_HASH_CHARS] + "..")
 
     render_verification(drift)

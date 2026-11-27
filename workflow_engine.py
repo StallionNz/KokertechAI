@@ -10,7 +10,7 @@ that chain sub-agents, plugins, and decisions.
 import os
 import threading
 import time
-from typing import Optional, List, Dict, Tuple, Any
+from typing import Optional, List, Dict, Any
 
 from logging_config import get_logger
 
@@ -49,7 +49,11 @@ if _PYDANTIC_AVAILABLE:
 
         @model_validator(mode="after")
         def validate_dag_structure(self) -> "WorkflowDAGModel":
-            step_names = {s.name for s in self.steps}
+            step_names: set[str] = set()
+            for step in self.steps:
+                if step.name in step_names:
+                    raise ValueError(f"Duplicate step name '{step.name}' in workflow '{self.name}'.")
+                step_names.add(step.name)
             for step in self.steps:
                 if step.name in step.depends_on:
                     raise ValueError(f"Step '{step.name}' cannot depend on itself.")
@@ -142,6 +146,13 @@ class WorkflowDefinition:
         self.parallel = parallel
         self.description = description
         self.step_map = {getattr(s, "name", ""): s for s in self.steps}
+        seen_names: set[str] = set()
+        self._duplicate_step_names: list[str] = []
+        for s in self.steps:
+            sn = getattr(s, "name", "")
+            if sn in seen_names and sn not in self._duplicate_step_names:
+                self._duplicate_step_names.append(sn)
+            seen_names.add(sn)
         # Pre-compile dependency graph: step_name -> list of dependency step names [ENH-25]
         self.dependency_graph = {
             getattr(s, "name", ""): list(getattr(s, "depends_on", []) or [])
@@ -175,6 +186,10 @@ class WorkflowDefinition:
         Raises:
             ValueError: If an unknown dependency, self-cycle, or cyclic graph is detected.
         """
+        if getattr(self, "_duplicate_step_names", None):
+            raise ValueError(
+                f"Workflow '{self.name}': Duplicate step name(s) detected: {self._duplicate_step_names}"
+            )
         for s_name, deps in self.dependency_graph.items():
             for d in deps:
                 if d == s_name:
@@ -355,7 +370,11 @@ def parse_yaml(yaml_text):
                 sub_lines = []
                 while j < len(lines):
                     sub = lines[j]
-                    if sub.strip() and (sub.startswith("  ") or sub.startswith("\t")):
+                    sub_stripped = sub.strip()
+                    if not sub_stripped or sub_stripped.startswith("#"):
+                        j += 1
+                        continue
+                    if sub.startswith("  ") or sub.startswith("\t"):
                         sub_lines.append(sub)
                     else:
                         break
@@ -419,7 +438,11 @@ def _run_single_step(step: WorkflowStep) -> StepResult:
             task = step.params.get("task", "")
             agent = SubAgent(persona)
             result = agent.execute(task, timeout=step.timeout)
-            if isinstance(result, str) and (result.startswith("Error:") or result.startswith("Failed:")):
+            from plugin_registry import result_indicates_failure
+            if isinstance(result, str) and (
+                result.startswith(("Error:", "Failed:"))
+                or result_indicates_failure(result)
+            ):
                 return StepResult(step_name=step.name, status="failed", error=result, output=result)
             return StepResult(step_name=step.name, status="success", output=result)
 
@@ -440,16 +463,17 @@ def _run_single_step(step: WorkflowStep) -> StepResult:
             return StepResult(step_name=step.name, status="success", output=output)
 
         else:
-            from plugin_registry import registry
+            from plugin_registry import registry, result_indicates_failure
             intent = dict(step.params) if isinstance(step.params, dict) else {}
             intent["action"] = step.action
             result = registry.execute_command(intent)
             res_str = str(result)
-            if res_str.startswith("[ERROR]") or res_str.startswith("[EXECUTION FATAL ERROR]"):
+            if result_indicates_failure(res_str):
                 return StepResult(step_name=step.name, status="failed", error=res_str, output=res_str)
             return StepResult(step_name=step.name, status="success", output=res_str)
 
     except Exception as e:  # noqa: BLE001
+        logger.warning(f"Workflow step {step.name!r} failed: {e}", exc_info=True)
         return StepResult(step_name=step.name, status="failed", error=str(e))
 
 
@@ -522,7 +546,8 @@ def _evaluate_if_condition(
     """
     if not condition:
         return True
-    cond = condition.strip().lower()
+    trimmed = condition.strip()
+    cond = trimmed.lower()
     if cond in ("previous_failed", "on_failure"):
         last_exec = next((sr for sr in reversed(step_results) if sr.status != "skipped"), None)
         return last_exec is not None and last_exec.status == "failed"
@@ -530,12 +555,13 @@ def _evaluate_if_condition(
         last_exec = next((sr for sr in reversed(step_results) if sr.status != "skipped"), None)
         return last_exec is not None and last_exec.status == "success"
     elif cond.endswith("_failed"):
-        target_name = condition[: -len("_failed")].strip()
+        target_name = trimmed[: -len("_failed")].strip()
         return completed_map.get(target_name) == "failed"
     elif cond.endswith("_success"):
-        target_name = condition[: -len("_success")].strip()
+        target_name = trimmed[: -len("_success")].strip()
         return completed_map.get(target_name) == "success"
-    return True
+    logger.warning(f"Unrecognized workflow if_condition '{condition}'; skipping step.")
+    return False
 
 
 DEFAULT_CHECKPOINT_DIR = os.path.join(
@@ -618,7 +644,7 @@ def load_workflow_checkpoint(
     return None
 
 
-def execute_workflow(
+def execute_workflow(  # noqa: C901 — legacy god-function; decomposition tracked in LINT_DEBT_REPORT_KokertechAI_20261125.md §8
     workflow,
     progress_callback=None,
     stop_event=None,
@@ -713,7 +739,16 @@ def execute_workflow(
                             error=raw_sr.get("error", ""),
                         )
 
-        for s in workflow.steps:
+        ordered_steps = list(workflow.steps)
+        if hasattr(workflow, "validate_dag"):
+            try:
+                topo_order = workflow.validate_dag()
+                ordered_steps = [step_map[name] for name in topo_order if name in step_map]
+            except ValueError:
+                # Preserve declaration order so steps with missing dependencies still skip cleanly
+                ordered_steps = list(workflow.steps)
+
+        for s in ordered_steps:
             if stop_event and stop_event.is_set():
                 step_results.append(StepResult(step_name=s.name, status="skipped")); aborted_skip = True
                 continue
@@ -774,7 +809,10 @@ def execute_workflow(
                     deps_met = False
                     break
                 dep_status = completed_map.get(dep_name, "")
-                if dep_status == "failed" and not is_failure_handler:
+                if dep_status in ("failed", "skipped") and not is_failure_handler:
+                    deps_met = False
+                    break
+                if not dep_status and not is_failure_handler:
                     deps_met = False
                     break
 
@@ -945,15 +983,30 @@ class WorkflowEngine:
             workflow_path = cp.get("workflow_path")
             workflow_name = cp.get("workflow_name")
 
-            # Resolve workflow file path
+            from config import is_within_workspace
+            real_wf_dir = os.path.realpath(self.workflows_dir)
+
+            # Resolve workflow file path strictly within self.workflows_dir
             path = None
-            if workflow_path and os.path.isfile(workflow_path):
-                path = workflow_path
+            if workflow_path:
+                real_cp_path = os.path.realpath(str(workflow_path))
+                if not is_within_workspace(real_cp_path, real_wf_dir):
+                    logger.warning(
+                        "Rejected checkpoint workflow_path outside workflows_dir: %s",
+                        workflow_path,
+                    )
+                    return {
+                        "ok": False,
+                        "error": f"Security Exception: Checkpoint workflow_path '{workflow_path}' is outside workflows directory.",
+                    }
+                if os.path.isfile(real_cp_path):
+                    path = real_cp_path
             elif workflow_name:
                 for ext in (".yaml", ".yml", ""):
                     cand = os.path.join(self.workflows_dir, f"{workflow_name}{ext}")
-                    if os.path.isfile(cand):
-                        path = cand
+                    real_cand = os.path.realpath(cand)
+                    if is_within_workspace(real_cand, real_wf_dir) and os.path.isfile(real_cand):
+                        path = real_cand
                         break
 
             if not path or not os.path.isfile(path):
@@ -963,15 +1016,22 @@ class WorkflowEngine:
                 content = f.read()
             definition = parse_yaml(content)
 
-            # Determine resumption target step: first step that failed or was skipped
+            # Determine resumption target step in topological execution order
             raw_steps = cp.get("step_results", [])
             completed_status = {s.get("step_name"): s.get("status") for s in raw_steps}
 
+            ordered_names = [s.name for s in definition.steps]
+            if hasattr(definition, "validate_dag"):
+                try:
+                    ordered_names = definition.validate_dag()
+                except ValueError:
+                    ordered_names = [s.name for s in definition.steps]
+
             resume_step = None
-            for s in definition.steps:
-                st = completed_status.get(s.name)
+            for s_name in ordered_names:
+                st = completed_status.get(s_name)
                 if st != "success":
-                    resume_step = s.name
+                    resume_step = s_name
                     break
 
             if not resume_step:
@@ -1008,12 +1068,14 @@ class WorkflowEngine:
 
 def format_workflow_canvas(workflow_result, registry: Optional[dict] = None) -> str:
     """Format WorkflowResult into rich conversational canvas cards with code run actions."""
+    import html as _html
     from tabs.canvas_renderer import CanvasBlockRenderer
     reg = registry if registry is not None else {}
+    overall_safe = _html.escape(str(workflow_result.overall).upper())
     status_icon = "🟢" if workflow_result.overall == "success" else "🔴" if workflow_result.overall == "failed" else "⚪"
     header = (
         f"<div style='border: 1px solid rgba(16, 185, 129, 0.3); border-radius: 6px; padding: 8px; margin: 6px 0; background: rgba(16, 185, 129, 0.05);'>"
-        f"<b style='font-size: 11pt; color: #34D399;'>{status_icon} Workflow Pipeline: {workflow_result.overall.upper()}</b>"
+        f"<b style='font-size: 11pt; color: #34D399;'>{status_icon} Workflow Pipeline: {overall_safe}</b>"
         f" <span style='font-size: 8pt; color: #64748B;'>({len(workflow_result.steps)} steps)</span><br>"
     )
     step_rows = []
@@ -1021,16 +1083,18 @@ def format_workflow_canvas(workflow_result, registry: Optional[dict] = None) -> 
         s_icon = "✓" if step.status == "success" else "✗" if step.status == "failed" else "○"
         s_color = "#10B981" if step.status == "success" else "#EF4444" if step.status == "failed" else "#94A3B8"
         err = getattr(step, "error", None)
+        step_name_safe = _html.escape(str(step.step_name))
+        step_status_safe = _html.escape(str(step.status))
         row = (
             f"<div style='margin-top: 6px; padding: 4px 6px; border-left: 2px solid {s_color}; background: rgba(255, 255, 255, 0.02);'>"
-            f"<b style='color: {s_color}; font-size: 9.5pt;'>{s_icon} Step: {step.step_name}</b>"
-            f" <span style='font-size: 8pt; color: #64748B;'>[{step.status}]</span>"
+            f"<b style='color: {s_color}; font-size: 9.5pt;'>{s_icon} Step: {step_name_safe}</b>"
+            f" <span style='font-size: 8pt; color: #64748B;'>[{step_status_safe}]</span>"
         )
         if step.output:
             rendered_out = CanvasBlockRenderer.render_assistant_content(str(step.output), reg)
             row += f"<div style='margin-top: 3px; font-size: 9pt;'>{rendered_out}</div>"
         if err:
-            row += f"<div style='color: #EF4444; font-size: 8.5pt; margin-top: 2px;'>⚠️ {err}</div>"
+            row += f"<div style='color: #EF4444; font-size: 8.5pt; margin-top: 2px;'>⚠️ {_html.escape(str(err))}</div>"
         row += "</div>"
         step_rows.append(row)
     footer = "</div>"

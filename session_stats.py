@@ -11,7 +11,7 @@ import os
 import re
 import json
 import glob
-from datetime import datetime, timedelta
+import html as _html
 from typing import Any, Optional
 
 from logging_config import get_logger
@@ -86,7 +86,7 @@ def parse_yaml(filepath: str) -> Optional[dict[str, Any]]:
         try:
             import yaml  # type: ignore
             data = yaml.safe_load(raw)
-        except (ImportError, Exception) as e:
+        except Exception as e:  # noqa: BLE001 — YAML parse fallback returns None
             logger.debug(f"parse_yaml: parse error — {e}")
             return None
     if not isinstance(data, dict):
@@ -108,6 +108,8 @@ def _parse_duration_hours(raw: Any) -> float:
       - invalid string         → 0.0
     """
     if raw is None:
+        return 0.0
+    if isinstance(raw, bool):
         return 0.0
     if isinstance(raw, (int, float)):
         return float(raw)
@@ -277,13 +279,16 @@ def _badge_svg(
     total_width = label_width + value_width
     label_center_x = label_width / 2
     value_center_x = label_width + value_width / 2
+    # XML-escape text nodes: session tags are user-authored and may contain <, & or quotes.
+    safe_label = _html.escape(str(label), quote=True)
+    safe_value = _html.escape(str(value), quote=True)
 
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{total_width}" height="20">'
         f'<rect x="0" y="0" width="{label_width}" height="20" fill="{color_left}"/>'
         f'<rect x="{label_width}" y="0" width="{value_width}" height="20" fill="{color_right}"/>'
-        f'<text x="{label_center_x}" y="14" fill="#fff" font-family="sans-serif" font-size="11" text-anchor="middle">{label}</text>'
-        f'<text x="{value_center_x}" y="14" fill="#fff" font-family="sans-serif" font-size="11" text-anchor="middle">{value}</text>'
+        f'<text x="{label_center_x}" y="14" fill="#fff" font-family="sans-serif" font-size="11" text-anchor="middle">{safe_label}</text>'
+        f'<text x="{value_center_x}" y="14" fill="#fff" font-family="sans-serif" font-size="11" text-anchor="middle">{safe_value}</text>'
         f"</svg>"
     )
 

@@ -113,6 +113,29 @@ class TestPersonaFilter(unittest.TestCase):
         self.assertNotIn("[AGENT CONTRACT: Kokertech]", res.system_prompt)
 
 
+    @patch.dict("config.CONFIG", {"god_reviewer_contract": True, "active_agent": "Buffy"}, clear=False)
+    def test_active_agent_default_empty_honors_config_buffy(self):
+        """REGRESSION GUARD (Batch 2B): PromptContext.active_agent='' lets CONFIG['active_agent']='Buffy' take effect."""
+        with open(os.path.join(self.agent_dir, "Buffy.agent.md"), "w", encoding="utf-8") as f:
+            f.write("## Buffy Rules\nMinimal targeted edits.\n")
+        ctx = PromptContext(system_prompt="Base prompt", workspace=self.temp_dir.name)
+        self.assertEqual(ctx.active_agent, "")
+        flt = PersonaFilter(workspace=self.temp_dir.name)
+        res = flt.apply(ctx)
+        self.assertIn("[AGENT CONTRACT: Buffy]", res.system_prompt)
+        self.assertIn("Minimal targeted edits.", res.system_prompt)
+
+    @patch.dict("config.CONFIG", {"god_reviewer_contract": True, "active_agent": "Kokertech"}, clear=False)
+    def test_persona_filter_uses_resolve_bundled_dir_when_no_workspace(self):
+        """REGRESSION GUARD (Batch 2B): PersonaFilter resolves bundled agent/ dir via config._resolve_bundled_dir."""
+        with patch("config._resolve_bundled_dir", return_value=self.agent_dir) as mock_resolve:
+            ctx = PromptContext(system_prompt="Base prompt", workspace="")
+            flt = PersonaFilter()
+            res = flt.apply(ctx)
+        mock_resolve.assert_called_with("agent")
+        self.assertIn("[AGENT CONTRACT: Kokertech]", res.system_prompt)
+
+
 class TestMemoryFilter(unittest.TestCase):
     """Verifies memory metrics cleaning, KV-cache prefixing, and context construction."""
 
@@ -133,7 +156,13 @@ class TestMemoryFilter(unittest.TestCase):
     def test_strip_thinking_blocks(self):
         raw = "Summary preamble <think>internal reasoning process</think> final summary."
         cleaned = MemoryFilter.strip_thinking_blocks(raw)
-        self.assertEqual(cleaned, "Summary preamble  final summary.")
+        self.assertEqual(cleaned, "Summary preamble final summary.")
+
+    def test_strip_thinking_blocks_supports_thinking_tag_and_case_insensitive(self):
+        """REGRESSION GUARD (Batch 2B): _THINK_RE strips both <think> and <thinking> case-insensitively."""
+        raw = "<THINKING>chain of thought\nline 2</THINKING>  Final answer."
+        cleaned = MemoryFilter.strip_thinking_blocks(raw)
+        self.assertEqual(cleaned, "Final answer.")
 
     def test_build_dynamic_context_text_omits_empty_sentinels(self):
         flt = MemoryFilter()

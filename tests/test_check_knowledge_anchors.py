@@ -20,7 +20,6 @@ from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 
-import pytest
 
 GATE_DIR = Path(__file__).resolve().parent.parent / "scripts"
 GATE_PATH = GATE_DIR / "check_knowledge_anchors.py"
@@ -77,7 +76,7 @@ def _run_gate_multi(src_text, target_text):
 
 def test_gate_clean_on_actual_knowledge_md():
     """E2E: real KNOWLEDGE.md exits 0 (daily-authoring canary)."""
-    result = subprocess.run(
+    result = subprocess.run(  # noqa: S603 — fixed argv list for the repo script under test; no shell
         [sys.executable, str(GATE_PATH)],
         cwd=str(PROJECT_ROOT),
         capture_output=True,

@@ -45,9 +45,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import smtplib
 import sys
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -58,6 +60,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 REPORT_PATH = REPO_ROOT / "_diag" / "tabs_regression_latest.json"
 ALERT_HISTORY = REPO_ROOT / "_diag" / "tabs_alerts_history.jsonl"
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -134,13 +138,26 @@ class DispatchResult:
     error: str = ""
 
 
+def _validated_webhook_url(url: str) -> str:
+    """Return ``url`` only when its scheme is http/https.
+
+    Blocks ``file:``, ``ftp:`` and custom schemes from an env-supplied
+    webhook before it reaches ``urllib`` (S310).
+    """
+    scheme = urllib.parse.urlparse(url).scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"unsupported webhook URL scheme: {scheme or '<none>'}")
+    return url
+
+
 def _send_slack(webhook_url: str, text: str) -> int:
+    webhook_url = _validated_webhook_url(webhook_url)
     payload = json.dumps({"text": text}, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
+    req = urllib.request.Request(  # noqa: S310 — scheme validated above
         webhook_url, data=payload,
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=10) as resp:  # noqa: S310 — scheme validated above
         return resp.status
 
 
@@ -183,7 +200,9 @@ def _dispatch(text: str, *, self_test: bool) -> list:
         try:
             status = _send_slack(slack_url, text)
             results.append(DispatchResult("slack", ok=True, detail=f"HTTP {status}"))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — CI alerting: a failed notification must not abort the run
+            # Log the type only: HTTP errors can embed the webhook URL (a secret).
+            logger.warning(f"Slack alert dispatch failed: {type(exc).__name__}")
             results.append(DispatchResult("slack", ok=False,
                                           error=f"{type(exc).__name__}: {exc}"))
 
@@ -204,7 +223,8 @@ def _dispatch(text: str, *, self_test: bool) -> list:
             )
             results.append(DispatchResult("email", ok=True,
                                           detail=f"{len(recipients)} recipient(s)"))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — CI alerting: a failed notification must not abort the run
+            logger.warning(f"Email alert dispatch failed: {type(exc).__name__}")
             results.append(DispatchResult("email", ok=False,
                                           error=f"{type(exc).__name__}: {exc}"))
 
@@ -269,8 +289,12 @@ def _main(argv=None) -> int:
             return 0
         try:
             report = json.loads(REPORT_PATH.read_text(encoding="utf-8"))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — CI alerting: a failed notification must not abort the run
             _log_err(f"[alert] could not parse report: {type(exc).__name__}: {exc}")
+            logger.debug(
+                f"Could not parse alert report: {type(exc).__name__}: {exc}",
+                exc_info=True,
+            )
             return 0
 
     exit_code = int(report.get("exit_code", 0) or 0)

@@ -1,9 +1,7 @@
 """Unit tests for logging_config.py - LogLevel, set/get_log_level, _LevelFilteredLogger, get_logger, and default_logger."""
 
-import os
-import sys
 import unittest
-from unittest.mock import patch, MagicMock, PropertyMock
+from unittest.mock import MagicMock, PropertyMock
 
 class TestLogLevel(unittest.TestCase):
     """LogLevel IntEnum values."""
@@ -220,6 +218,93 @@ class TestDefaultLogger(unittest.TestCase):
         from logging_config import default_logger, get_logger, _LevelFilteredLogger
         self.assertIsInstance(default_logger, _LevelFilteredLogger)
         self.assertIsInstance(get_logger(), _LevelFilteredLogger)
+
+class TestExcInfoSupport(unittest.TestCase):
+    """exc_info forwarding and traceback persistence."""
+
+    def setUp(self):
+        from logging_config import reset_loggers, set_log_level, LogLevel
+        reset_loggers()
+        set_log_level(LogLevel.DEBUG)
+
+    def tearDown(self):
+        from logging_config import reset_loggers, set_log_level, LogLevel
+        reset_loggers()
+        set_log_level(LogLevel.INFO)
+
+    def test_debug_forwards_exc_info(self):
+        from logging_config import _LevelFilteredLogger
+        inner = MagicMock()
+        logger = _LevelFilteredLogger(inner)
+        exc = (ValueError, ValueError("x"), None)
+        logger.debug("dbg", exc_info=exc)
+        inner.info.assert_called_once_with("[DEBUG] dbg", exc)
+
+    def test_warning_forwards_exc_info(self):
+        from logging_config import _LevelFilteredLogger
+        inner = MagicMock()
+        logger = _LevelFilteredLogger(inner)
+        exc = (ValueError, ValueError("x"), None)
+        logger.warning("warn", exc_info=exc)
+        inner.warning.assert_called_once_with("warn", exc)
+
+    def test_without_exc_info_keeps_single_argument(self):
+        from logging_config import _LevelFilteredLogger
+        inner = MagicMock()
+        logger = _LevelFilteredLogger(inner)
+        logger.debug("dbg")
+        logger.warning("warn")
+        inner.info.assert_called_once_with("[DEBUG] dbg")
+        inner.warning.assert_called_once_with("warn")
+
+    def test_error_entry_writes_the_traceback(self):
+        import os
+        import shutil
+        import tempfile
+        from logging_config import get_logger
+        tmpdir = tempfile.mkdtemp(prefix="kokertech_error_excinfo_")
+        try:
+            path = os.path.join(tmpdir, "app.log")
+            logger = get_logger(name="ErrorExcInfo", log_path=path)
+            try:
+                raise ValueError("error-boom")
+            except ValueError:
+                logger.error("error breadcrumb", exc_info=True)
+            with open(path, encoding="utf-8") as f:
+                content = f.read()
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        self.assertIn("[ERROR]", content)
+        self.assertIn("error breadcrumb", content)
+        self.assertIn("Traceback (most recent call last)", content)
+        self.assertIn("ValueError: error-boom", content)
+
+    def test_traceback_reaches_the_log_file(self):
+        import os
+        import shutil
+        import tempfile
+        from logging_config import get_logger
+        tmpdir = tempfile.mkdtemp(prefix="kokertech_excinfo_")
+        try:
+            path = os.path.join(tmpdir, "app.log")
+            logger = get_logger(name="ExcInfo", log_path=path)
+            try:
+                raise RuntimeError("debug-boom")
+            except RuntimeError:
+                logger.debug("debug breadcrumb", exc_info=True)
+            try:
+                raise ValueError("warn-boom")
+            except ValueError:
+                logger.warning("warning breadcrumb", exc_info=True)
+            with open(path, encoding="utf-8") as f:
+                content = f.read()
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        self.assertIn("debug breadcrumb", content)
+        self.assertIn("RuntimeError: debug-boom", content)
+        self.assertIn("warning breadcrumb", content)
+        self.assertIn("ValueError: warn-boom", content)
+
 
 if __name__ == "__main__":
     unittest.main()

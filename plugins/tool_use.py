@@ -64,6 +64,6 @@ def execute(intent_json):
 
     except ImportError as e:
         return f"❌ ToolUseAgent not available: {str(e)}"
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — tool-use agent boundary returned to caller
         logger.error(f"ToolUseAgent execution failed: {e}")
         return f"❌ Tool-Use orchestration failed: {str(e)}"

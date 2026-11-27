@@ -10,7 +10,6 @@ NOTE: Historical cross-file QApplication singleton issue (conftest.py) — now r
         pytest test_alignment_trainer.py
 """
 
-import sys
 import unittest
 from unittest.mock import patch, MagicMock
 
@@ -35,7 +34,7 @@ class TestAlignmentTrainer(unittest.TestCase):
         try:
             self.window.close()
             self.window.deleteLater()
-        except Exception:
+        except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
             pass
         for p in reversed(self.patches):
             p.stop()

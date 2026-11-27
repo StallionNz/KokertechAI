@@ -1,5 +1,4 @@
 """Tests for module-level functions in app_hotkeys.py — _get_keyboard_module, _safe_log_to_audit."""
-import sys
 import unittest
 from unittest.mock import MagicMock, patch
 

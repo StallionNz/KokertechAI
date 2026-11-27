@@ -1,6 +1,4 @@
 import unittest
-import io
-import sys
 from unittest.mock import patch
 
 from kokertech_terminal import handle_slash_command

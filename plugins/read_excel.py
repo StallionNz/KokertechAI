@@ -1,6 +1,9 @@
 import os
 
-from config import WORKSPACE_DIR, is_within_workspace
+from config import WORKSPACE_DIR, is_secret_workspace_path, is_within_workspace
+from logging_config import get_logger
+
+logger = get_logger(name="ReadExcel")
 
 PLUGIN_METADATA = {
     "name": "Read Excel",
@@ -27,10 +30,12 @@ def execute(intent_json):
     if not raw_path:
         return "❌ Missing 'path' parameter."
 
-    full_path = os.path.abspath(os.path.join(WORKSPACE_DIR, raw_path.lstrip("\\/")))
+    full_path = os.path.realpath(os.path.abspath(os.path.join(WORKSPACE_DIR, raw_path.lstrip("\\/"))))
 
     if not is_within_workspace(full_path, WORKSPACE_DIR):
         return "❌ Security Exception: Target path is outside the workspace."
+    if is_secret_workspace_path(full_path, WORKSPACE_DIR):
+        return "❌ Security Exception: Reading secret or backup workspace paths is forbidden."
 
     if not os.path.exists(full_path):
         return f"❌ File not found: {full_path}"
@@ -65,5 +70,6 @@ def execute(intent_json):
             text_data = text_data[:CHAR_LIMIT] + "\n...[TRUNCATED TO PROTECT VRAM]"
 
         return f"✅ Parsed Spreadsheet Data ({full_path}):\n\n{text_data}"
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — spreadsheet parse boundary returned to caller
+        logger.warning(f"Spreadsheet parse failed for {full_path}: {e}", exc_info=True)
         return f"❌ Spreadsheet parse error: {str(e)}"

@@ -213,6 +213,71 @@ class TestCodingAgent:
             assert dst.endswith("atomic.py")
             assert (tmp_path / rel_file).read_text(encoding="utf-8") == "original = False\n"
 
+    def test_generated_file_in_protected_package_routed_to_output_dir(self, tmp_path):
+        """A new module for an existing package is generated output: it lands in
+        the allowlist directory, not on a protected path and not as a failure."""
+        pkg = tmp_path / "services"
+        pkg.mkdir()
+        (pkg / "existing.py").write_text("X = 1\n", encoding="utf-8")
+        agent = CodingAgent(workspace=str(tmp_path))
+
+        ok, msg = agent.write_file_with_checkpoint("services/generated.py", "Y = 2\n")
+
+        assert ok is True
+        assert agent.output_dir == "agent_output"
+        routed = tmp_path / "agent_output" / "services" / "generated.py"
+        assert routed.read_text(encoding="utf-8") == "Y = 2\n"
+        assert not (pkg / "generated.py").exists()
+        assert "agent_output/services/generated.py" in msg
+        assert "routed from" in msg
+
+        # Undo must act on the routed file, not on the refused original path.
+        assert agent.undo()[0] is True
+        assert not routed.exists()
+        assert (pkg / "existing.py").exists()
+
+    def test_existing_protected_file_is_refused_not_routed(self, tmp_path):
+        """Overwriting existing app code stays a hard refusal -- rerouting it
+        would let the agent report an edit it never made."""
+        cfg = tmp_path / "config.py"
+        cfg.write_text("SECRET = 'x'\n", encoding="utf-8")
+        agent = CodingAgent(workspace=str(tmp_path))
+
+        ok, msg = agent.write_file_with_checkpoint("config.py", "SECRET = 'owned'\n")
+
+        assert ok is False
+        assert cfg.read_text(encoding="utf-8") == "SECRET = 'x'\n"
+        assert not (tmp_path / "agent_output" / "config.py").exists()
+        assert agent.can_undo is False
+
+    def test_secret_path_is_refused_not_routed(self, tmp_path):
+        env = tmp_path / ".env"
+        env.write_text("TOKEN=orig\n", encoding="utf-8")
+        agent = CodingAgent(workspace=str(tmp_path))
+
+        ok, msg = agent.write_file_with_checkpoint(".env", "TOKEN=stolen\n")
+
+        assert ok is False
+        assert env.read_text(encoding="utf-8") == "TOKEN=orig\n"
+        assert not (tmp_path / "agent_output" / ".env").exists()
+
+    def test_output_dir_is_configurable_and_allowlisted(self, tmp_path):
+        """A custom output directory replaces the default allowlist entry."""
+        pkg = tmp_path / "pkg"
+        pkg.mkdir()
+        (pkg / "mod.py").write_text("X = 1\n", encoding="utf-8")
+        agent = CodingAgent(workspace=str(tmp_path), output_dir="generated")
+
+        ok, _ = agent.write_file_with_checkpoint("pkg/new.py", "Y = 1\n")
+
+        assert ok is True
+        assert (tmp_path / "generated" / "pkg" / "new.py").exists()
+        assert not (pkg / "new.py").exists()
+
+    def test_output_dir_rejects_traversal(self, tmp_path):
+        with pytest.raises(ValueError):
+            CodingAgent(workspace=str(tmp_path), output_dir="../outside")
+
     def test_analyze_ast(self, tmp_path):
         code = "class Calculator:\n    def add(self, a, b):\n        return a + b\n"
         (tmp_path / "calc.py").write_text(code, encoding="utf-8")

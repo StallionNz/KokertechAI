@@ -20,6 +20,8 @@ Safe attributes:
   rowspan, width, height, alt
 """
 
+import html as _std_html
+from html.parser import HTMLParser
 import re
 
 from logging_config import get_logger
@@ -74,15 +76,95 @@ _SAFE_DATA_IMAGE_PREFIX = re.compile(
 )
 
 
+_SAFE_CSS_PROPERTIES = frozenset({
+    "color", "background-color", "background", "font-size", "font-weight",
+    "font-style", "font-family", "text-align", "text-decoration", "margin",
+    "margin-top", "margin-bottom", "margin-left", "margin-right", "padding",
+    "padding-top", "padding-bottom", "padding-left", "padding-right", "border",
+    "border-color", "border-width", "border-style", "border-radius",
+    "display", "white-space", "line-height", "width", "height",
+    "max-width", "max-height", "vertical-align", "list-style-type", "opacity",
+})
+
+_DANGEROUS_CSS_PATTERN = re.compile(
+    r"(?:url\s*\(|expression\s*\(|-moz-binding\b|behavior\b|@import\b|"
+    r"javascript\s*:|vbscript\s*:|data\s*:)",
+    re.IGNORECASE,
+)
+
+
+def _decode_css_escapes(value: str) -> str:
+    """Strip CSS comments and decode backslash escapes for security checking."""
+    cleaned = re.sub(r"/\*.*?\*/", "", value, flags=re.DOTALL)
+
+    def _hex_repl(match):
+        try:
+            cp = int(match.group(1), 16)
+            return chr(cp) if 0 < cp <= 0x10FFFF else ""
+        except ValueError:
+            return ""
+
+    cleaned = re.sub(r"\\([0-9a-fA-F]{1,6})\s?", _hex_repl, cleaned)
+    cleaned = re.sub(r"\\(.)", r"\1", cleaned)
+    return cleaned
+
+
+def _sanitize_style(style_val: str) -> str:
+    """Keep only safe CSS declarations and strip url(), expression(), overlays, etc."""
+    if not style_val:
+        return ""
+    raw = _std_html.unescape(str(style_val))
+    had_trailing_semi = raw.rstrip().endswith(";")
+    safe_decls = []
+    for decl in raw.split(";"):
+        part = decl.strip()
+        if not part or ":" not in part:
+            continue
+        prop, val = part.split(":", 1)
+        prop_clean = _decode_css_escapes(prop).strip().lower()
+        val_norm = _decode_css_escapes(val).strip()
+        val_compact = re.sub(r"[\x00-\x20]+", "", val_norm)
+        if prop_clean not in _SAFE_CSS_PROPERTIES:
+            continue
+        if _DANGEROUS_CSS_PATTERN.search(val_norm) or _DANGEROUS_CSS_PATTERN.search(val_compact):
+            continue
+        if prop_clean == "display" and val_clean_lower(val_norm) in {"none"}:
+            continue
+        safe_decls.append(f"{prop.strip()}: {val.strip()}")
+    if not safe_decls:
+        return ""
+    joined = "; ".join(safe_decls)
+    return f"{joined};" if had_trailing_semi else joined
+
+
+def val_clean_lower(val: str) -> str:
+    return val.strip().lower()
+
+
+def _normalize_url_for_check(url: str) -> str:
+    """Decode HTML entities repeatedly and strip control/whitespace for scheme checks."""
+    decoded = str(url or "")
+    for _ in range(3):
+        next_decoded = _std_html.unescape(decoded)
+        if next_decoded == decoded:
+            break
+        decoded = next_decoded
+    decoded = decoded.strip().strip("\"'")
+    return re.sub(r"[\x00-\x20]+", "", decoded)
+
+
 def _is_dangerous_url(url: str) -> bool:
     """Return True if URL is dangerous (executable script, local file, or unsafe data URI)."""
     if not url:
         return False
-    if _DANGEROUS_SCHEMES.match(url):
+    normalized = _normalize_url_for_check(url)
+    if not normalized:
+        return False
+    if _DANGEROUS_SCHEMES.match(normalized):
         return True
-    if re.match(r"^\s*data:\s*", url, re.IGNORECASE):
+    if re.match(r"^data:", normalized, re.IGNORECASE):
         # Allow safe raster image data URIs only; block SVG, HTML, XML, or unknown data URIs
-        if not _SAFE_DATA_IMAGE_PREFIX.match(url):
+        if not _SAFE_DATA_IMAGE_PREFIX.match(normalized):
             return True
     return False
 
@@ -214,8 +296,9 @@ def _strip_dangerous_tags(html):
 def _strip_event_handlers(html):
     """Remove event-handler attributes from HTML tags.
 
-    Matches ``on<eventname>=`` patterns and removes the entire
-    attribute including its quoted value.
+    Matches ``on<eventname>=`` patterns (including quote-adjacent or
+    slash-adjacent handlers like ``title="x"onmouseover=alert(1)``) and
+    removes the entire attribute including its value.
 
     Args:
         html: Encoded HTML string.
@@ -223,14 +306,23 @@ def _strip_event_handlers(html):
     Returns:
         String with event handlers removed.
     """
-    # Remove on*="..." (double-quoted), on*='...' (single-quoted),
-    # on*=&quot;...&quot; (entity-quoted), or on*=value (unquoted, stopped by space or >)
-    html = re.sub(
-        r'\s+on\w+\s*=\s*(?:"[^"]*"|\'[^\']*\'|&quot;.*?&quot;|[^\s>]+)',
-        "",
-        html,
-        flags=re.IGNORECASE,
+    # Strip space-preceded handlers along with their leading whitespace so
+    # `<b onclick="x">` becomes `<b>` without leaving trailing space.
+    space_pattern = re.compile(
+        r'\s+on\w+\s*=\s*(?:"[^"]*"|\'[^\']*\'|&quot;.*?&quot;|&#39;.*?&#39;|[^\s>]+)',
+        re.IGNORECASE,
     )
+    # Strip quote/slash/entity-quote-adjacent handlers while preserving the delimiter.
+    adj_pattern = re.compile(
+        r'(["\'/]|&quot;|&#39;)on\w+\s*=\s*(?:"[^"]*"|\'[^\']*\'|&quot;.*?&quot;|&#39;.*?&#39;|[^\s>]+)',
+        re.IGNORECASE,
+    )
+    while True:
+        updated = space_pattern.sub("", html)
+        updated = adj_pattern.sub(r"\1", updated)
+        if updated == html:
+            break
+        html = updated
     return html
 
 
@@ -241,36 +333,63 @@ def _strip_event_handlers(html):
 
 
 def _strip_dangerous_urls(html):
-    """Neutralize dangerous ``href``, ``src``, ``action``, ``formaction`` URLs.
+    """Neutralize dangerous ``href``, ``src``, ``action``, ``formaction`` URLs and CSS ``style`` values.
 
     Replaces dangerous URLs with ``#blocked`` so the UI remains well-formed
-    but the link is harmless. Handles double quotes, single quotes, and entity quotes.
+    but the link is harmless. Handles double quotes, single quotes, entity quotes,
+    unquoted attribute values, and CSS ``url(...)`` / ``expression(...)`` / ``-moz-binding``
+    inside ``style`` attributes.
 
     Args:
         html: Encoded HTML string.
 
     Returns:
-        String with dangerous URL attributes replaced by ``#blocked``.
+        String with dangerous URL attributes replaced by ``#blocked`` and unsafe styles scrubbed.
     """
-    for attr in ("href", "src", "action", "formaction", "xlink:href"):
-        pattern = re.compile(
-            rf'({attr}\s*=\s*(?:"|\'|&quot;|&#39;))(.*?)(?="|\'|&quot;|&#39;)',
+    url_attrs = ("href", "src", "action", "formaction", "xlink:href")
+    for attr in url_attrs:
+        quoted_pattern = re.compile(
+            rf'(\b{attr}\s*=\s*(?:"|\'|&quot;|&#39;))(.*?)(?="|\'|&quot;|&#39;)',
             re.IGNORECASE,
         )
 
-        def _replace_url(match):
+        def _replace_quoted_url(match):
             prefix = match.group(1)
             url_val = match.group(2).strip()
-            decoded_val = (
-                url_val.replace("&amp;", "&")
-                .replace("&quot;", '"')
-                .replace("&#39;", "'")
-            )
-            if _is_dangerous_url(decoded_val):
+            if _is_dangerous_url(url_val):
                 return prefix + "#blocked"
             return match.group(0)
 
-        html = pattern.sub(_replace_url, html)
+        html = quoted_pattern.sub(_replace_quoted_url, html)
+
+        unquoted_pattern = re.compile(
+            rf'(\b{attr}\s*=\s*)(?!["\']|&quot;|&#39;)([^\s>]+)',
+            re.IGNORECASE,
+        )
+
+        def _replace_unquoted_url(match):
+            prefix = match.group(1)
+            url_val = match.group(2).strip()
+            if _is_dangerous_url(url_val):
+                return prefix + '"#blocked"'
+            return match.group(0)
+
+        html = unquoted_pattern.sub(_replace_unquoted_url, html)
+
+    # Scrub unsafe CSS inside quoted style attributes
+    style_pattern = re.compile(
+        r'(\s*\bstyle\s*=\s*)(?:"([^"]*)"|\'([^\']*)\'|&quot;(.*?)&quot;|&#39;(.*?)&#39;)',
+        re.IGNORECASE,
+    )
+
+    def _replace_style(match):
+        raw_val = next((g for g in match.groups()[1:] if g is not None), "")
+        clean = _sanitize_style(raw_val)
+        if not clean:
+            return ""
+        return f' style="{_escape_attr_value(clean)}"'
+
+    html = style_pattern.sub(_replace_style, html)
     return html
 
 
@@ -346,6 +465,89 @@ def _restore_safe_tags(html, allowed_tags=None):
 # ---------------------------------------------------------------------------
 
 
+def _escape_attr_value(val: str) -> str:
+    """Escape an attribute value for safe double-quoted HTML serialization."""
+    return (
+        str(val)
+        .replace("&", "&amp;")
+        .replace('"', "&quot;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+class _AllowlistHTMLSanitizer(HTMLParser):
+    """DOM/token parser enforcing tag & attribute allowlists on restored HTML tags."""
+
+    def __init__(self, allowed_tags: frozenset[str] | set[str]) -> None:
+        super().__init__(convert_charrefs=False)
+        self.allowed_tags = {t.lower() for t in allowed_tags}
+        self.out: list[str] = []
+
+    def _serialize_attrs(self, attrs: list[tuple[str, str | None]]) -> str:
+        parts: list[str] = []
+        for raw_name, raw_val in attrs:
+            name = (raw_name or "").strip().lower()
+            if not name or name.startswith("on") or name not in SAFE_ATTRS:
+                continue
+            val = "" if raw_val is None else raw_val
+            if name in {"href", "src", "action", "formaction", "xlink:href"}:
+                if _is_dangerous_url(val):
+                    val = "#blocked"
+            elif name == "style":
+                val = _sanitize_style(val)
+                if not val:
+                    continue
+            parts.append(f'{name}="{_escape_attr_value(val)}"')
+        return (" " + " ".join(parts)) if parts else ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t not in self.allowed_tags:
+            self.out.append(f"&lt;{tag}&gt;")
+            return
+        attr_str = self._serialize_attrs(attrs)
+        self.out.append(f"<{t}{attr_str}>")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t not in self.allowed_tags:
+            self.out.append(f"&lt;{tag}/&gt;")
+            return
+        attr_str = self._serialize_attrs(attrs)
+        self.out.append(f"<{t}{attr_str}/>")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t not in self.allowed_tags:
+            self.out.append(f"&lt;/{tag}&gt;")
+            return
+        if t not in VOID_ELEMENTS:
+            self.out.append(f"</{t}>")
+
+    def handle_data(self, data: str) -> None:
+        self.out.append(
+            data.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        )
+
+    def handle_entityref(self, name: str) -> None:
+        self.out.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        self.out.append(f"&#{name};")
+
+    def handle_comment(self, data: str) -> None:
+        pass
+
+
+def _sanitize_restored_tags(html: str, allowed_tags) -> str:
+    """Re-parse restored HTML tags through an allowlist parser to strip sneaky attributes."""
+    parser = _AllowlistHTMLSanitizer(allowed_tags)
+    parser.feed(html)
+    parser.close()
+    return "".join(parser.out)
+
+
 def _restore_safe_attrs(html):
     """Restore ``class``, ``style``, ``id`` and other safe attributes
     from their entity-encoded form within restored tags.
@@ -369,6 +571,12 @@ def _restore_safe_attrs(html):
             tag_str = re.sub(
                 rf'(\b{re.escape(attr)}\s*=\s*)&quot;((?:(?!&quot;).)*)&quot;',
                 r'\1"\2"',
+                tag_str,
+                flags=re.IGNORECASE,
+            )
+            tag_str = re.sub(
+                rf"(\b{re.escape(attr)}\s*=\s*)&#39;((?:(?!&#39;).)*)&#39;",
+                r"\1'\2'",
                 tag_str,
                 flags=re.IGNORECASE,
             )
@@ -411,7 +619,18 @@ def sanitize_html(text, allow_tags=None):
     result = _strip_dangerous_tags_content(text)
     result = _strip_dangerous_tags(result)
 
-    # Step 2: encode everything
+    # Step 2: preserve already-encoded named/numeric HTML entities so saving and
+    # reloading QTextBrowser HTML does not exponentially double-escape &lt;/&amp;/&nbsp;
+    # into &amp;lt;/&amp;amp;/&amp;nbsp;, while still escaping raw <, >, ", ', and bare &.
+    _ENTITY_TOKEN_RE = re.compile(r"&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]{1,31});")
+    _preserved_entities: list[str] = []
+
+    def _stash_entity(m: re.Match) -> str:
+        idx = len(_preserved_entities)
+        _preserved_entities.append(m.group(0))
+        return f"\x00ENT{idx}\x00"
+
+    result = _ENTITY_TOKEN_RE.sub(_stash_entity, str(result))
     result = _escape_entities(result)
 
     # Step 3: restore allowed tags
@@ -425,11 +644,20 @@ def sanitize_html(text, allow_tags=None):
     # Step 4: restore safe attributes
     result = _restore_safe_attrs(result)
 
+    # Restore stashed entities before URL/handler checks so &#x6a;avascript: inside
+    # href is decoded and caught by _strip_dangerous_urls / _AllowlistHTMLSanitizer.
+    for idx, ent in enumerate(_preserved_entities):
+        result = result.replace(f"\x00ENT{idx}\x00", ent)
+
     # Step 5: strip event handlers (on restored safe tags)
     result = _strip_event_handlers(result)
 
-    # Step 6: strip dangerous URLs (on restored safe tags)
+    # Step 6: strip dangerous URLs and unsafe CSS styles (on restored safe tags)
     result = _strip_dangerous_urls(result)
+
+    # Step 7: DOM-parse restored tags to enforce strict attribute allowlist
+    if allowed:
+        result = _sanitize_restored_tags(result, allowed)
 
     return result
 

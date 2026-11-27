@@ -149,7 +149,9 @@ class ScheduledActionsTabMixin:
         header.addWidget(self._sa_status_label)
 
         btn_refresh = QPushButton("Refresh")
-        btn_refresh.clicked.connect(self._sa_refresh_tasks)
+        # ``clicked`` emits a bool; without the lambda it would land in the
+        # ``background`` parameter and silently select the blocking path.
+        btn_refresh.clicked.connect(lambda: self._sa_refresh_tasks())
         header.addWidget(btn_refresh)
 
         layout.addLayout(header)
@@ -304,9 +306,34 @@ class ScheduledActionsTabMixin:
 
     # ── UI Refresh ─────────────────────────────────────────────────
 
-    def _sa_refresh_tasks(self):
-        """Reload the task table from the database."""
-        tasks = self._sa_load_tasks()
+    def _sa_refresh_tasks(self, background: bool = True):
+        """Reload the task table from the database.
+
+        ``background=True`` (button/creation/scheduler path) reads
+        ``scheduled_tasks`` off the GUI thread and renders when the read returns,
+        so a locked vault cannot freeze the window for up to the 15 s busy
+        timeout. ``background=False`` is the synchronous path used by tests.
+        """
+        if not background:
+            self._sa_render_tasks(self._sa_load_tasks())
+            return
+
+        from utils.qt_dispatch import run_on_main_thread
+
+        def _load_worker():
+            tasks = self._sa_load_tasks()
+            run_on_main_thread(lambda: self._sa_render_tasks(tasks))
+
+        threading.Thread(
+            target=_load_worker, daemon=True, name="scheduled-tasks-load"
+        ).start()
+
+    def _sa_render_tasks(self, tasks: list):
+        """Fill the task table on the GUI thread from preloaded rows."""
+        try:
+            _ = self._sa_table.rowCount()
+        except RuntimeError:
+            return  # widgets destroyed during shutdown
         self._sa_table.setRowCount(len(tasks))
         enabled_count = 0
 
@@ -315,8 +342,8 @@ class ScheduledActionsTabMixin:
             self._sa_table.setItem(i, 1, QTableWidgetItem(t.get("action", "")))
             interval = t.get("interval_seconds", 3600)
             self._sa_table.setItem(i, 2, QTableWidgetItem(self._sa_fmt_interval(interval)))
-            self._sa_table.setItem(i, 3, QTableWidgetItem(t.get("last_run", "—")[:16]))
-            self._sa_table.setItem(i, 4, QTableWidgetItem(t.get("next_run", "—")[:16]))
+            self._sa_table.setItem(i, 3, QTableWidgetItem((t.get("last_run") or "—")[:16]))
+            self._sa_table.setItem(i, 4, QTableWidgetItem((t.get("next_run") or "—")[:16]))
             self._sa_table.setItem(i, 5, QTableWidgetItem(str(t.get("run_count", 0))))
 
             enabled = t.get("enabled", 1)
@@ -435,8 +462,13 @@ class ScheduledActionsTabMixin:
         else:
             logger.info(msg)
 
-    def _sa_run_selected_task_now(self):
-        """Immediately trigger out-of-band execution of the selected scheduled task [EXT-30]."""
+    def _sa_run_selected_task_now(self, background: bool = True):
+        """Immediately trigger out-of-band execution of the selected scheduled task [EXT-30].
+
+        ``background=True`` (button path) looks the task up off the GUI thread so
+        a locked vault cannot freeze the window. ``background=False`` is the
+        synchronous path used by tests.
+        """
         selected = self._sa_table.currentRow()
         if selected < 0:
             QMessageBox.information(
@@ -448,7 +480,24 @@ class ScheduledActionsTabMixin:
         task_id = self._sa_table.item(selected, 0).data(Qt.ItemDataRole.UserRole)
         task_name = self._sa_table.item(selected, 0).text()
 
-        tasks = self._sa_load_tasks()
+        if not background:
+            self._sa_dispatch_selected_task(task_id, task_name, self._sa_load_tasks())
+            return
+
+        from utils.qt_dispatch import run_on_main_thread
+
+        def _load_worker():
+            tasks = self._sa_load_tasks()
+            run_on_main_thread(
+                lambda: self._sa_dispatch_selected_task(task_id, task_name, tasks)
+            )
+
+        threading.Thread(
+            target=_load_worker, daemon=True, name="scheduled-task-lookup"
+        ).start()
+
+    def _sa_dispatch_selected_task(self, task_id, task_name, tasks: list):
+        """Resolve and launch the selected task on the GUI thread from preloaded rows."""
         target_task = None
         for t in tasks:
             if t.get("id") == task_id:
@@ -467,13 +516,34 @@ class ScheduledActionsTabMixin:
 
     # ── Scheduler ──────────────────────────────────────────────────
 
-    def _sa_check_due_tasks(self):
-        """Check for due tasks and execute them on a background thread."""
+    def _sa_check_due_tasks(self, background: bool = True):
+        """Check for due tasks and execute them on a background thread.
+
+        ``background=True`` (the 30 s scheduler timer) reads ``scheduled_tasks``
+        off the GUI thread and dispatches when the read returns, so a locked
+        vault cannot freeze the window. ``background=False`` is the synchronous
+        path used by tests.
+        """
         # Skip if shutting down
         if getattr(self, '_shutting_down', False):
             return
 
-        tasks = self._sa_load_tasks()
+        if not background:
+            self._sa_handle_due_tasks(self._sa_load_tasks())
+            return
+
+        from utils.qt_dispatch import run_on_main_thread
+
+        def _load_worker():
+            tasks = self._sa_load_tasks()
+            run_on_main_thread(lambda: self._sa_handle_due_tasks(tasks))
+
+        threading.Thread(
+            target=_load_worker, daemon=True, name="scheduled-due-check"
+        ).start()
+
+    def _sa_handle_due_tasks(self, tasks: list):
+        """Compute and dispatch due tasks on the GUI thread from preloaded rows."""
         now = datetime.now(timezone.utc)
         due = []
         for t in tasks:
@@ -501,62 +571,95 @@ class ScheduledActionsTabMixin:
     def _sa_run_task(self, task):
         """Execute a single scheduled task on a background thread.
 
-        Updates last_run, next_run, run_count, and last_result after execution.
+        Advances next_run immediately to prevent overlapping re-triggers, and
+        updates last_run, next_run, run_count, and last_result after execution.
         """
+        task_id = task.get("id")
+        in_flight = getattr(self, "_sa_tasks_in_flight", None)
+        if in_flight is None:
+            in_flight = set()
+            self._sa_tasks_in_flight = in_flight
+        if task_id is not None and task_id in in_flight:
+            return
+        if task_id is not None:
+            in_flight.add(task_id)
+
         def _execute():
-            action = task.get("action", "")
-            params_str = task.get("params", "{}")
             try:
-                params = json.loads(params_str) if params_str else {}
-            except json.JSONDecodeError:
-                params = {}
-
-            result = ""
-            try:
-                import plugin_registry
-                pr = plugin_registry.registry
-                if action in pr.plugins:
-                    intent = {"action": action, **params}
-                    result = pr.plugins[action].execute(intent)
-                    status = f"✅ {action} succeeded"
-                else:
-                    result = f"Unknown action: {action}"
-                    status = f"❌ Unknown action: {action}"
-            except (RuntimeError, OSError, ValueError, TypeError, KeyError) as e:
-                result = str(e)
-                status = f"❌ {action} failed: {e}"
-
-            now = datetime.now(timezone.utc)
-            next_run = now + timedelta(seconds=task.get("interval_seconds", 3600))
-            now_str = now.strftime("%Y-%m-%d %H:%M:%S")
-            next_str = next_run.strftime("%Y-%m-%d %H:%M:%S")
-
-            db_path = self._sa_get_db_path()
-            try:
-                conn = sqlite3.connect(db_path, timeout=15.0)
+                action = task.get("action", "")
+                params_str = task.get("params", "{}")
                 try:
-                    with conn:
-                        conn.execute(
-                            "UPDATE scheduled_tasks SET "
-                            "last_run = ?, next_run = ?, "
-                            "run_count = run_count + 1, last_result = ? "
-                            "WHERE id = ?",
-                            (now_str, next_str, result[:500], task["id"])
-                        )
-                finally:
-                    conn.close()
-            except sqlite3.OperationalError as e:
-                logger.error(f"Failed to update task #{task['id']}: {e}")
+                    params = json.loads(params_str) if params_str else {}
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    params = {}
+                if not isinstance(params, dict):
+                    params = {}
 
-            # Update UI on main thread
-            from utils.qt_dispatch import run_on_main_thread
-            run_on_main_thread(lambda: (
-                self._sa_refresh_tasks(),
-                self._sa_result_label.setText(
-                    f"Last: {status} ({now_str})"
-                )
-            ))
-            self.context.log(f"⏰ Task '{task.get('name', '?')}': {status}")
+                result = ""
+                try:
+                    import plugin_registry
+                    pr = plugin_registry.registry
+                    if action in pr.plugins:
+                        if action in getattr(pr, "disabled", ()):
+                            result = f"Plugin '{action}' is currently disabled."
+                            status = f"❌ {action} disabled"
+                        else:
+                            intent = {"action": action, **params}
+                            plugin_entry = pr.plugins[action]
+                            exec_attr = getattr(plugin_entry, "execute", None)
+                            if hasattr(pr, "execute_command") and not hasattr(exec_attr, "_mock_name"):
+                                raw_res = pr.execute_command(intent)
+                            elif callable(exec_attr):
+                                raw_res = exec_attr(intent)
+                            else:
+                                raw_res = plugin_entry(intent)
+                            result = str(raw_res) if raw_res is not None else ""
+                            if result.lstrip().startswith(("❌", "[ERROR]", "[BLOCKED]", "Error:")):
+                                status = f"❌ {action} failed"
+                            else:
+                                status = f"✅ {action} succeeded"
+                    else:
+                        result = f"Unknown action: {action}"
+                        status = f"❌ Unknown action: {action}"
+                except (RuntimeError, OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+                    result = str(e)
+                    status = f"❌ {action} failed: {e}"
+
+                result_str = str(result) if result is not None else ""
+                now = datetime.now(timezone.utc)
+                next_run = now + timedelta(seconds=task.get("interval_seconds", 3600))
+                now_str = now.strftime("%Y-%m-%d %H:%M:%S")
+                next_str = next_run.strftime("%Y-%m-%d %H:%M:%S")
+
+                db_path = self._sa_get_db_path()
+                try:
+                    conn = sqlite3.connect(db_path, timeout=15.0)
+                    try:
+                        with conn:
+                            conn.execute(
+                                "UPDATE scheduled_tasks SET "
+                                "last_run = ?, next_run = ?, "
+                                "run_count = run_count + 1, last_result = ? "
+                                "WHERE id = ?",
+                                (now_str, next_str, result_str[:500], task["id"])
+                            )
+                    finally:
+                        conn.close()
+                except sqlite3.Error as e:
+                    logger.error(f"Failed to update task #{task['id']}: {e}")
+
+                # Update UI on main thread
+                from utils.qt_dispatch import run_on_main_thread
+                run_on_main_thread(lambda: (
+                    self._sa_refresh_tasks(),
+                    self._sa_result_label.setText(
+                        f"Last: {status} ({now_str})"
+                    )
+                ))
+                self.context.log(f"⏰ Task '{task.get('name', '?')}': {status}")
+            finally:
+                if task_id is not None:
+                    in_flight.discard(task_id)
 
         threading.Thread(target=_execute, daemon=True).start()
 

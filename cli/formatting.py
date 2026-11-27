@@ -6,9 +6,7 @@ import os
 import re
 import subprocess
 import sys
-import textwrap
-from datetime import datetime
-from typing import Optional
+from time_utils import local_stamp_str
 
 logger = logging.getLogger(__name__)
 
@@ -24,9 +22,8 @@ if sys.platform == "win32":
         logger.debug(f"Console UTF-8 reconfigure skipped: {e}")
 
 from rich.console import Console
-from rich.layout import Layout
-from rich.live import Live
 from rich.markdown import Markdown
+from rich.markup import escape as _escape_markup
 from rich.panel import Panel
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.rule import Rule
@@ -34,7 +31,6 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 from rich.theme import Theme
-from rich.tree import Tree
 
 # ── Theme management ──
 
@@ -106,22 +102,26 @@ def _ensure_live_console() -> SafeConsole:
 
 # ── Basic output ──
 
-def print_system(msg: str) -> None:
-    _ensure_live_console().print(f"[system]{msg}[/system]")
+def print_system(msg: str, *, markup: bool = False) -> None:
+    body = str(msg) if markup else _escape_markup(str(msg))
+    _ensure_live_console().print(f"[system]{body}[/system]")
 
 
-def print_error(msg: str) -> None:
-    _ensure_live_console().print(f"[error]ERROR: {msg}[/error]")
+def print_error(msg: str, *, markup: bool = False) -> None:
+    body = str(msg) if markup else _escape_markup(str(msg))
+    _ensure_live_console().print(f"[error]ERROR: {body}[/error]")
 
 
-def print_success(msg: str) -> None:
-    _ensure_live_console().print(f"[success]✓ {msg}[/success]")
+def print_success(msg: str, *, markup: bool = False) -> None:
+    body = str(msg) if markup else _escape_markup(str(msg))
+    _ensure_live_console().print(f"[success]✓ {body}[/success]")
 
 
 def print_user(msg: str, turn_num: int = 0) -> None:
-    ts = datetime.now().strftime("%H:%M:%S")
+    ts = local_stamp_str("%H:%M:%S")
     num_part = f"[timestamp]{turn_num}[/timestamp] " if turn_num else ""
-    _ensure_live_console().print(f"\n{num_part}[timestamp][{ts}][/timestamp] [user]You:[/user] {msg}")
+    safe_msg = _escape_markup(str(msg))
+    _ensure_live_console().print(f"\n{num_part}[timestamp][{ts}][/timestamp] [user]You:[/user] {safe_msg}")
 
 
 def print_thinking(text: str, animated: bool = False) -> None:
@@ -162,7 +162,7 @@ def _print_md_or_text(text: str) -> None:
     try:
         md = Markdown(text, code_theme="monokai")
         console.print(md)
-    except Exception:
+    except Exception:  # noqa: BLE001 — rich markdown render fallback to plain text
         console.print(Text(text, style="final"))
 
 
@@ -174,7 +174,7 @@ def print_code_block(code: str, language: str = "") -> None:
         panel = Panel(syntax, title=f"[timestamp][📋 {language or 'code'}][/timestamp]",
                      border_style="dim", padding=(0, 1))
         console.print(panel)
-    except Exception:
+    except Exception:  # noqa: BLE001 — rich syntax render fallback to plain text
         console.print(Text(code, style="final"))
 
 
@@ -185,14 +185,14 @@ def print_json_pretty(data) -> None:
     try:
         syntax = Syntax(text, "json", theme="monokai", line_numbers=False)
         console.print(Panel(syntax, title="JSON", border_style="dim"))
-    except Exception:
+    except Exception:  # noqa: BLE001 — rich JSON render fallback to plain text
         console.print(Text(text, style="final"))
 
 
 # ── Streaming ──
 
 def print_streaming_header(turn_num: int = 0) -> None:
-    ts = datetime.now().strftime("%H:%M:%S")
+    ts = local_stamp_str("%H:%M:%S")
     num_part = f"[timestamp]{turn_num}[/timestamp] " if turn_num else ""
     console.print(f"\n{num_part}[timestamp][{ts}][/timestamp] [model]AI:[/model] ", end="")
 
@@ -226,7 +226,7 @@ def print_banner() -> None:
     console.print(Text(ASCII_LOGO, style="bold highlight", justify="center"))
     banner = Panel(
         Text("KokertechAI CLI v2 — Sprint 15", style="bold white", justify="center"),
-        subtitle=f"[timestamp]{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}[/timestamp]",
+        subtitle=f"[timestamp]{local_stamp_str('%Y-%m-%d %H:%M:%S')}[/timestamp]",
         border_style="highlight", padding=(0, 2),
     )
     console.print(banner)
@@ -303,7 +303,7 @@ def print_model_info(result: dict) -> None:
         table.add_row("VRAM used", f"{result.get('vram_used_mb', 0)} MB")
         table.add_row("Latency (1 token)", f"{result.get('latency_ms', 0)} ms")
     if result.get("error"):
-        table.add_row("Error", f"[error]{result['error']}[/error]")
+        table.add_row("Error", f"[error]{_escape_markup(str(result['error']))}[/error]")
     console.print(table)
 
 
@@ -311,7 +311,7 @@ def print_vram_only() -> None:
     try:
         cmd = ["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"]
         cf = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
-        output = subprocess.check_output(cmd, timeout=5, text=True, creationflags=cf)
+        output = subprocess.check_output(cmd, timeout=5, text=True, creationflags=cf)  # noqa: S603 — fixed argv list, shell=False, no shell interpretation
         parts = output.strip().split(",")
         if len(parts) >= 2:
             used, total = int(parts[0].strip()), int(parts[1].strip())
@@ -319,7 +319,7 @@ def print_vram_only() -> None:
             bar = "█" * int(pct / 5) + "░" * (20 - int(pct / 5))
             console.print(f"[system]VRAM: [{bar}] {used}/{total} MB ({pct:.0f}%)[/system]")
             return
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — nvidia-smi VRAM probe fallback (logged)
         # Read fallback (hot path) — nvidia-smi probe failure degrades to the
         # "unavailable" line below; debug-level per §13 convention.
         logger.debug(f"nvidia-smi VRAM probe failed: {e}")
@@ -371,24 +371,25 @@ def print_memory_results(results: list) -> None:
         return
     console.print(f"[system]🔍 Found {len(results)} memories:[/system]")
     for i, r in enumerate(results[:10], 1):
-        content = r[2] if len(r) > 2 else str(r)
+        content = str(r[2]) if isinstance(r, (list, tuple)) and len(r) > 2 else str(r)
         preview = content[:200] + "..." if len(content) > 200 else content
-        console.print(f"  [highlight]{i}.[/highlight] [system]{preview}[/system]")
+        console.print(f"  [highlight]{i}.[/highlight] [system]{_escape_markup(preview)}[/system]")
 
 
 def print_search_results(results: list, pattern: str) -> None:
+    safe_pattern = _escape_markup(str(pattern))
     if not results:
-        console.print(f"[system]No matches for '{pattern}'.[/system]")
+        console.print(f"[system]No matches for '{safe_pattern}'.[/system]")
         return
-    console.print(f"[system]🔎 Found {len(results)} matches for '{pattern}':[/system]")
+    console.print(f"[system]🔎 Found {len(results)} matches for '{safe_pattern}':[/system]")
     for r in results[:20]:
-        file_path = r.get("file", "?")
+        file_path = _escape_markup(str(r.get("file", "?")))
         line_no = r.get("line", 0)
-        text = r.get("text", "").strip()
+        text = _escape_markup(str(r.get("text", "")).strip()[:120])
         # File-path hyperlinking
         console.print(
             f"  [highlight]{file_path}[/highlight]:"
-            f"[timestamp]{line_no}[/timestamp] [system]{text[:120]}[/system]")
+            f"[timestamp]{line_no}[/timestamp] [system]{text}[/system]")
 
 
 def print_diff_view(diff_text: str) -> None:
@@ -399,7 +400,7 @@ def print_diff_view(diff_text: str) -> None:
         syntax = Syntax(diff_text, "diff", theme="monokai", line_numbers=False)
         panel = Panel(syntax, title="📋 Git Diff", border_style="dim")
         console.print(panel)
-    except Exception:
+    except Exception:  # noqa: BLE001 — rich diff render fallback to plain text
         console.print(Text(diff_text[:2000], style="system"))
 
 
@@ -409,7 +410,7 @@ def print_token_footer(tokens_in: int = 0, tokens_out: int = 0,
                        elapsed_ms: int = 0, model: str = "") -> None:
     parts = []
     if model:
-        parts.append(f"model: {model}")
+        parts.append(f"model: {_escape_markup(str(model))}")
     if tokens_out:
         parts.append(f"{tokens_out} words out")
         if elapsed_ms > 0 and tokens_out > 0:
@@ -451,12 +452,13 @@ def print_audit_report(report) -> None:
 # ── Log entries ──
 
 def print_log_entries(lines: list, label: str) -> None:
+    safe_label = _escape_markup(str(label))
     if not lines:
-        console.print(f"[system]No log entries for '{label}'.[/system]")
+        console.print(f"[system]No log entries for '{safe_label}'.[/system]")
         return
-    console.print(f"[system]📋 Log ({label}, {len(lines)} lines):[/system]")
+    console.print(f"[system]📋 Log ({safe_label}, {len(lines)} lines):[/system]")
     for line in lines[:30]:
-        console.print(f"  [timestamp]{line.rstrip()[:150]}[/timestamp]")
+        console.print(f"  [timestamp]{_escape_markup(str(line).rstrip()[:150])}[/timestamp]")
     if len(lines) > 30:
         console.print(f"  [timestamp]... and {len(lines) - 30} more lines[/timestamp]")
 
@@ -478,7 +480,7 @@ def print_test_results(output: str, pattern: str) -> None:
         passed = len(re.findall(r"PASSED", output))
         failed = len(re.findall(r"FAILED", output))
         errors = len(re.findall(r"ERROR", output))
-    console.print(f"[system]🧪 Test run for '{pattern}':[/system]")
+    console.print(f"[system]🧪 Test run for '{_escape_markup(str(pattern))}':[/system]")
     console.print(f"  [success]{passed} passed[/success]  "
                   f"[error]{failed} failed[/error]  "
                   f"[highlight]{errors} errors[/highlight]")
@@ -490,15 +492,15 @@ def print_test_results(output: str, pattern: str) -> None:
 
 def print_web_preview(url: str, text: str) -> None:
     preview = text[:300] + "..." if len(text) > 300 else text
-    console.print(f"[system]🌐 {url} ({len(text)} chars):[/system]")
-    console.print(f"  [system]{preview}[/system]")
+    console.print(f"[system]🌐 {_escape_markup(str(url))} ({len(text)} chars):[/system]")
+    console.print(f"  [system]{_escape_markup(str(preview))}[/system]")
 
 
 # ── Tree ──
 
 def print_tree(tree_text: str, root: str) -> None:
-    console.print(f"[system]📁 {root}:[/system]")
-    console.print(f"  [system]{tree_text[:2000]}[/system]")
+    console.print(f"[system]📁 {_escape_markup(str(root))}:[/system]")
+    console.print(f"  [system]{_escape_markup(str(tree_text)[:2000])}[/system]")
 
 
 # ── Progress / RAG ──
@@ -548,7 +550,7 @@ def print_session_stats(context: dict, controller=None) -> None:
         try:
             model = controller._load_target_model()
             table.add_row("Active model", model or "(unknown)")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — active-model lookup enrichment is best-effort
             # Read fallback — model-info row is best-effort enrichment; the table
             # still renders with the other rows.
             logger.debug(f"Failed to resolve active model for table: {e}")
@@ -558,8 +560,8 @@ def print_session_stats(context: dict, controller=None) -> None:
 # ── Export done ──
 
 def print_export_done(path: str, fmt: str, count: int) -> None:
-    console.print(f"[success]✓ Exported {count} messages as {fmt} → "
-                  f"[highlight]{path}[/highlight][/success]")
+    console.print(f"[success]✓ Exported {count} messages as {_escape_markup(str(fmt))} → "
+                  f"[highlight]{_escape_markup(str(path))}[/highlight][/success]")
 
 
 # ── Notification toast ──
@@ -575,13 +577,13 @@ def print_notification_toast(msg: str, duration: int = 3) -> None:
 def print_changelog(lines: list) -> None:
     console.print("[system]📋 Recent Changelog:[/system]")
     for line in lines[:40]:
-        line = line.rstrip()
+        line = str(line).rstrip()
         if line.startswith("## "):
-            console.print(f"\n[highlight]{line}[/highlight]")
+            console.print(f"\n[highlight]{_escape_markup(line)}[/highlight]")
         elif line.startswith("### "):
-            console.print(f"  [model]{line}[/model]")
+            console.print(f"  [model]{_escape_markup(line)}[/model]")
         elif line.startswith("- "):
-            console.print(f"    [system]{line[:140]}[/system]")
+            console.print(f"    [system]{_escape_markup(line[:140])}[/system]")
     if len(lines) > 40:
         console.print(f"  [timestamp]... ({len(lines) - 40} more lines)[/timestamp]")
 
@@ -589,7 +591,7 @@ def print_changelog(lines: list) -> None:
 # ── Breadcrumb trail ──
 
 def print_breadcrumb(trail: str) -> None:
-    console.print(f"[timestamp]{trail}[/timestamp]")
+    console.print(f"[timestamp]{_escape_markup(str(trail))}[/timestamp]")
 
 
 # ── Keybinding bar ──

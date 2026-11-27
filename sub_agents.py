@@ -100,7 +100,7 @@ def get_persona_config(persona: str) -> dict:
     """Return default temperature and max_tokens for a persona [REW-14]."""
     cfg = dict(PERSONA_CONFIGS.get(persona, {"temperature": 0.3, "max_tokens": 2000}))
     user_configs = CONFIG.get("sub_agent_configs", {})
-    if isinstance(user_configs, dict) and persona in user_configs:
+    if isinstance(user_configs, dict) and isinstance(user_configs.get(persona), dict):
         cfg.update(user_configs[persona])
     return cfg
 
@@ -202,12 +202,14 @@ class SubAgent:
                 max_tokens=self.max_tokens,
                 timeout=timeout if timeout is not None else 60,
             )
+            if not isinstance(result, dict):
+                return f"Error: provider returned {type(result).__name__}, expected dict"
             if result.get("error"):
                 return f"Error: {result['error']}"
             return result.get("content", "No response")
         except ConnectionError as exc:
             return f"Failed: {exc}"
-        except (RuntimeError, ValueError, OSError, TypeError, KeyError) as exc:
+        except (RuntimeError, ValueError, OSError, TypeError, KeyError, AttributeError) as exc:
             return f"Failed: {exc}"
 
     def execute_async(

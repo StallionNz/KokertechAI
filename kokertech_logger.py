@@ -2,9 +2,10 @@ import os
 import sys
 import threading
 import time
-from datetime import datetime
+import traceback
 
 from config import CONFIG
+from time_utils import local_stamp_str
 
 # Rotation defaults
 _DEFAULT_MAX_BYTES = 5 * 1024 * 1024  # 5 MB
@@ -49,8 +50,29 @@ class KokertechLogger:
 
     def _format_message(self, level: str, message: str) -> str:
         """Format a log message with timestamp and level."""
-        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        ts = local_stamp_str("%Y-%m-%d %H:%M:%S")
         return f"[{level}] {ts} - {message}\n"
+
+    @staticmethod
+    def _format_traceback(exc_info) -> str:
+        """Format ``exc_info`` the way the stdlib logging module does.
+
+        Accepts True (current exception), an exception instance, or an
+        ``(type, value, traceback)`` tuple. Anything else yields no traceback,
+        so a bad caller cannot break a log write.
+        """
+        if exc_info is None or exc_info is False:
+            return ""
+        if exc_info is True:
+            exc_info = sys.exc_info()
+        if isinstance(exc_info, BaseException):
+            exc_info = (type(exc_info), exc_info, exc_info.__traceback__)
+        if not isinstance(exc_info, tuple) or len(exc_info) != 3:
+            return ""
+        exc_type, exc_value, exc_tb = exc_info
+        if exc_type is None or exc_value is None:
+            return ""
+        return "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
 
     def _write_with_retry(self, formatted: str):
         """Write formatted text to the log file with PermissionError retry.
@@ -86,12 +108,12 @@ class KokertechLogger:
         )
         sys.stderr.flush()
 
-    def _write_entry(self, level: str, message: str):
-        """Write a formatted log entry with optional rotation."""
+    def _write_entry(self, level: str, message: str, exc_info=None):
+        """Write a formatted log entry with optional rotation and traceback."""
         if self._silent:
             return
 
-        formatted = self._format_message(level, message)
+        formatted = self._format_message(level, message) + self._format_traceback(exc_info)
         projected_bytes = len(formatted.encode("utf-8"))
 
         with self._lock:
@@ -163,17 +185,17 @@ class KokertechLogger:
 
     # ── Public API ─────────────────────────────────────────────────
 
-    def info(self, message):
-        self._write_entry("INFO", message)
+    def info(self, message, exc_info=None):
+        self._write_entry("INFO", message, exc_info)
 
     def ok(self, message):
         self._write_entry("OK", message)
 
-    def warning(self, message):
-        self._write_entry("WARN", message)
+    def warning(self, message, exc_info=None):
+        self._write_entry("WARN", message, exc_info)
 
     def error(self, message, exc_info=None):
-        self._write_entry("ERROR", message)
+        self._write_entry("ERROR", message, exc_info)
 
     def log_session_start(self):
         self.info("Session started")

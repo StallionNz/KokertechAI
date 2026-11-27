@@ -99,6 +99,16 @@ class TestRLHFTrainerTabMixin(unittest.TestCase):
             p.stop()
         self.assertEqual(rows, [])
         self.assertEqual(counts, {})
+    def test_load_history_default_runs_off_gui_thread(self):
+        """The default reload must hand the SQLite read to a worker thread."""
+        from tabs.rlhf_trainer_tab import RLHFTrainerTabMixin
+        obj = RLHFTrainerTabMixin()
+        self._mk(obj)
+        with patch("tabs.rlhf_trainer_tab.threading.Thread") as thread_cls:
+            obj.load_rlhf_history()
+        thread_cls.assert_called_once()
+        self.assertTrue(thread_cls.call_args.kwargs.get("daemon"))
+
     def test_load_history_populates_lists(self):
         from tabs.rlhf_trainer_tab import RLHFTrainerTabMixin
         obj = RLHFTrainerTabMixin()
@@ -121,7 +131,7 @@ class TestRLHFTrainerTabMixin(unittest.TestCase):
         ms.Row = dict
         ms.OperationalError = sqlite3.OperationalError
         try:
-            obj.load_rlhf_history()
+            obj.load_rlhf_history(background=False)
         finally:
             p.stop()
         self.assertEqual(obj.interaction_list.count(), 1)

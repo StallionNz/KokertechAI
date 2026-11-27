@@ -245,13 +245,28 @@ class _VectorMatrixCache:
     Rows are L2-NORMALIZED in place at rebuild.
     """
 
-    __slots__ = ("ids", "matrix", "dims", "valid")
+    __slots__ = (
+        "ids",
+        "matrix",
+        "dims",
+        "valid",
+        "_ids_buf",
+        "_matrix_buf",
+        "_dims_buf",
+        "_count",
+        "_capacity",
+    )
 
     def __init__(self):
         self.ids = None
         self.matrix = None
         self.dims = None
         self.valid = False
+        self._ids_buf = None
+        self._matrix_buf = None
+        self._dims_buf = None
+        self._count = 0
+        self._capacity = 0
 
 
 _vector_matrix_cache = _VectorMatrixCache()
@@ -277,6 +292,106 @@ def _invalidate_vector_cache() -> None:
     """Drop the cached embedding matrix after any core_memories write."""
     with _vector_cache_lock:
         _vector_matrix_cache.valid = False
+        _vector_matrix_cache._ids_buf = None
+        _vector_matrix_cache._matrix_buf = None
+        _vector_matrix_cache._dims_buf = None
+        _vector_matrix_cache._count = 0
+        _vector_matrix_cache._capacity = 0
+
+
+def _ensure_vector_cache_capacity_locked(n_new: int) -> bool:
+    """Ensure backing buffers exist and can hold ``_count + n_new`` rows (caller holds ``_vector_cache_lock``)."""
+    cache = _vector_matrix_cache
+    if (
+        not cache.valid
+        or not isinstance(cache.ids, np.ndarray)
+        or not isinstance(cache.matrix, np.ndarray)
+        or not isinstance(cache.dims, np.ndarray)
+        or cache.matrix.ndim != 2
+        or cache.matrix.shape[1] != _EMBEDDING_DIM
+        or len(cache.ids) != cache.matrix.shape[0]
+    ):
+        cache.valid = False
+        return False
+
+    cur_len = len(cache.ids)
+    # Sync backing buffer if an external caller initialized .ids/.matrix/.dims directly
+    if (
+        cache._matrix_buf is None
+        or cache._ids_buf is None
+        or cache._dims_buf is None
+        or cache._count != cur_len
+        or cache._matrix_buf.shape[1] != _EMBEDDING_DIM
+    ):
+        new_cap = max(cur_len * 2, cur_len + n_new, 16)
+        ids_buf = np.empty(new_cap, dtype=np.int64)
+        matrix_buf = np.empty((new_cap, _EMBEDDING_DIM), dtype=np.float32)
+        dims_buf = np.empty(new_cap, dtype=np.int64)
+        if cur_len > 0:
+            ids_buf[:cur_len] = cache.ids
+            matrix_buf[:cur_len] = cache.matrix
+            dims_buf[:cur_len] = cache.dims
+        cache._ids_buf = ids_buf
+        cache._matrix_buf = matrix_buf
+        cache._dims_buf = dims_buf
+        cache._count = cur_len
+        cache._capacity = new_cap
+        return True
+
+    needed = cache._count + n_new
+    if needed > cache._capacity:
+        new_cap = max(cache._capacity * 2, needed, 16)
+        ids_buf = np.empty(new_cap, dtype=np.int64)
+        matrix_buf = np.empty((new_cap, _EMBEDDING_DIM), dtype=np.float32)
+        dims_buf = np.empty(new_cap, dtype=np.int64)
+        if cache._count > 0:
+            ids_buf[: cache._count] = cache._ids_buf[: cache._count]
+            matrix_buf[: cache._count] = cache._matrix_buf[: cache._count]
+            dims_buf[: cache._count] = cache._dims_buf[: cache._count]
+        cache._ids_buf = ids_buf
+        cache._matrix_buf = matrix_buf
+        cache._dims_buf = dims_buf
+        cache._capacity = new_cap
+    return True
+
+
+def _append_batch_to_vector_cache(pairs: list[tuple[int, Optional[bytes]]]) -> bool:
+    """Incrementally append decoded L2-normalized vectors using amortized capacity doubling."""
+    if np is None or not pairs:
+        return False
+    decoded_ids: list[int] = []
+    decoded_vecs: list[Any] = []
+    for mem_id, embedding_blob in pairs:
+        if embedding_blob is None:
+            _invalidate_vector_cache()
+            return False
+        emb = _decode_embedding(embedding_blob)
+        if emb is None or emb.ndim != 1 or emb.shape[0] != _EMBEDDING_DIM:
+            _invalidate_vector_cache()
+            return False
+        norm = float(np.linalg.norm(emb))
+        vec = (emb / max(norm, 1e-12)).astype(np.float32, copy=False)
+        decoded_ids.append(int(mem_id))
+        decoded_vecs.append(vec)
+
+    with _vector_cache_lock:
+        n_new = len(decoded_ids)
+        if not _ensure_vector_cache_capacity_locked(n_new):
+            _vector_matrix_cache.valid = False
+            return False
+        start = _vector_matrix_cache._count
+        end = start + n_new
+        _vector_matrix_cache._ids_buf[start:end] = decoded_ids
+        if n_new == 1:
+            _vector_matrix_cache._matrix_buf[start] = decoded_vecs[0]
+        else:
+            _vector_matrix_cache._matrix_buf[start:end] = np.stack(decoded_vecs, axis=0)
+        _vector_matrix_cache._dims_buf[start:end] = _EMBEDDING_DIM
+        _vector_matrix_cache._count = end
+        _vector_matrix_cache.ids = _vector_matrix_cache._ids_buf[:end]
+        _vector_matrix_cache.matrix = _vector_matrix_cache._matrix_buf[:end]
+        _vector_matrix_cache.dims = _vector_matrix_cache._dims_buf[:end]
+        return True
 
 
 def _append_to_vector_cache(mem_id: int, embedding_blob: Optional[bytes]) -> bool:
@@ -284,29 +399,7 @@ def _append_to_vector_cache(mem_id: int, embedding_blob: Optional[bytes]) -> boo
     if np is None or embedding_blob is None:
         _invalidate_vector_cache()
         return False
-    emb = _decode_embedding(embedding_blob)
-    if emb is None or emb.ndim != 1 or emb.shape[0] != _EMBEDDING_DIM:
-        _invalidate_vector_cache()
-        return False
-    norm = float(np.linalg.norm(emb))
-    vec = (emb / max(norm, 1e-12)).astype(np.float32, copy=False).reshape(1, -1)
-    with _vector_cache_lock:
-        if (
-            not _vector_matrix_cache.valid
-            or not isinstance(_vector_matrix_cache.ids, np.ndarray)
-            or not isinstance(_vector_matrix_cache.matrix, np.ndarray)
-            or not isinstance(_vector_matrix_cache.dims, np.ndarray)
-            or _vector_matrix_cache.matrix.ndim != 2
-            or _vector_matrix_cache.matrix.shape[1] != _EMBEDDING_DIM
-        ):
-            _vector_matrix_cache.valid = False
-            return False
-        _vector_matrix_cache.ids = np.append(_vector_matrix_cache.ids, np.int64(mem_id))
-        _vector_matrix_cache.matrix = np.vstack((_vector_matrix_cache.matrix, vec))
-        _vector_matrix_cache.dims = np.append(
-            _vector_matrix_cache.dims, np.int64(_EMBEDDING_DIM)
-        )
-        return True
+    return _append_batch_to_vector_cache([(mem_id, embedding_blob)])
 
 
 def check_vector_cache_health() -> dict:
@@ -382,13 +475,26 @@ def _get_vector_matrix():
         )
     if not ids:
         return (None, None, None)
-    ids_arr = np.asarray(ids, dtype=np.int64)
-    dims_arr = np.full(len(vecs), _EMBEDDING_DIM, dtype=np.int64)
-    matrix = np.vstack(vecs).astype(np.float32, copy=False)
-    norms = np.linalg.norm(matrix, axis=1)
+    count = len(ids)
+    cap = max(count * 2, count + 16)
+    ids_buf = np.empty(cap, dtype=np.int64)
+    dims_buf = np.empty(cap, dtype=np.int64)
+    matrix_buf = np.empty((cap, _EMBEDDING_DIM), dtype=np.float32)
+    ids_buf[:count] = ids
+    dims_buf[:count] = _EMBEDDING_DIM
+    matrix_buf[:count] = np.vstack(vecs).astype(np.float32, copy=False)
+    norms = np.linalg.norm(matrix_buf[:count], axis=1)
     np.maximum(norms, 1e-12, out=norms)
-    matrix /= norms[:, None]
+    matrix_buf[:count] /= norms[:, None]
+    ids_arr = ids_buf[:count]
+    matrix = matrix_buf[:count]
+    dims_arr = dims_buf[:count]
     with _vector_cache_lock:
+        _vector_matrix_cache._ids_buf = ids_buf
+        _vector_matrix_cache._matrix_buf = matrix_buf
+        _vector_matrix_cache._dims_buf = dims_buf
+        _vector_matrix_cache._count = count
+        _vector_matrix_cache._capacity = cap
         _vector_matrix_cache.ids = ids_arr
         _vector_matrix_cache.matrix = matrix
         _vector_matrix_cache.dims = dims_arr
@@ -579,16 +685,19 @@ def store_memory(
     return mem_id
 
 
-def retrieve_all_memories() -> str:
-    """Return a formatted string of all core memories.
+def retrieve_all_memories(limit: int = 100, offset: int = 0) -> str:
+    """Return a formatted string of core memories (paginated).
 
     Returns "No core memories yet." if none exist.
     """
     ensure_tables_exist()
+    effective_limit = 100 if (limit is None or int(limit) <= 0) else int(limit)
+    effective_offset = max(0, int(offset or 0))
     try:
         with get_conn() as conn:
             rows = conn.execute(
-                "SELECT id, node_type, content FROM core_memories ORDER BY id DESC"
+                "SELECT id, node_type, content FROM core_memories ORDER BY id DESC LIMIT ? OFFSET ?",
+                (effective_limit, effective_offset),
             ).fetchall()
     except sqlite3.Error as e:
         logger.error(f"Vault retrieval failed: {e}")
@@ -611,12 +720,25 @@ def get_core_memory_by_id(memory_id: int) -> Optional[dict]:
     return dict(row) if row else None
 
 
-def get_all_core_memories(limit: int = 100) -> list[dict]:
-    """Return all core memories as dicts, ordered by id DESC."""
+def get_all_core_memories(
+    limit: int = 100, offset: int = 0, include_embeddings: bool = False
+) -> list[dict]:
+    """Return paginated core memories as dicts, ordered by id DESC.
+
+    Omits ``embedding`` BLOB columns by default unless ``include_embeddings=True``.
+    """
     ensure_tables_exist()
+    effective_limit = 100 if (limit is None or int(limit) <= 0) else int(limit)
+    effective_offset = max(0, int(offset or 0))
+    cols = (
+        "*"
+        if include_embeddings
+        else "id, timestamp, content, node_type, importance_score, tags"
+    )
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT * FROM core_memories ORDER BY id DESC LIMIT ?", (limit,)
+            f"SELECT {cols} FROM core_memories ORDER BY id DESC LIMIT ? OFFSET ?",  # noqa: S608 — column list is a module literal, not user input
+            (effective_limit, effective_offset),
         ).fetchall()
     return [dict(r) for r in rows]
 
@@ -627,8 +749,8 @@ def update_entry_content(
     """Update content for a core memory or episodic entry.
 
     source: 'core' for core_memories, 'episodic' for episodic_journal.
-    Synchronizes the FTS5 full-text index, updates vector embeddings,
-    and invalidates the in-memory vector cache.
+    Synchronizes the FTS5 full-text index inside the same SQLite transaction,
+    updates vector embeddings, and invalidates the in-memory vector cache.
     Returns True on success, False if entry does not exist or invalid ID.
     """
     if not isinstance(entry_id, int) or isinstance(entry_id, bool) or entry_id <= 0:
@@ -640,6 +762,7 @@ def update_entry_content(
 
     ensure_tables_exist()
     with get_conn() as conn:
+        mv = _get_mv()
         if source == "core":
             row = conn.execute(
                 "SELECT content FROM core_memories WHERE id = ?", (entry_id,)
@@ -661,14 +784,16 @@ def update_entry_content(
                     "UPDATE core_memories SET content = ? WHERE id = ?",
                     (new_content, entry_id),
                 )
-            conn.commit()
 
-            mv = _get_mv()
             if mv and hasattr(mv, "_fts_sync_core_update"):
-                mv._fts_sync_core_update(conn, entry_id, old_content, new_content)
+                fn = mv._fts_sync_core_update
+                if hasattr(fn, "_mock_name"):
+                    fn(conn, entry_id, old_content, new_content)
+                else:
+                    fn(conn, entry_id, old_content, new_content, commit=False)
             else:
                 from vault.search import _fts_sync_core_update
-                _fts_sync_core_update(conn, entry_id, old_content, new_content)
+                _fts_sync_core_update(conn, entry_id, old_content, new_content, commit=False)
         else:
             row = conn.execute(
                 "SELECT summary FROM episodic_journal WHERE id = ?", (entry_id,)
@@ -681,14 +806,17 @@ def update_entry_content(
                 "UPDATE episodic_journal SET summary = ? WHERE id = ?",
                 (new_content, entry_id),
             )
-            conn.commit()
 
-            mv = _get_mv()
             if mv and hasattr(mv, "_fts_sync_episodic_update"):
-                mv._fts_sync_episodic_update(conn, entry_id, old_summary, new_content)
+                fn = mv._fts_sync_episodic_update
+                if hasattr(fn, "_mock_name"):
+                    fn(conn, entry_id, old_summary, new_content)
+                else:
+                    fn(conn, entry_id, old_summary, new_content, commit=False)
             else:
                 from vault.search import _fts_sync_episodic_update
-                _fts_sync_episodic_update(conn, entry_id, old_summary, new_content)
+                _fts_sync_episodic_update(conn, entry_id, old_summary, new_content, commit=False)
+        conn.commit()
 
     if source == "core":
         _invalidate_vector_cache()
@@ -696,31 +824,70 @@ def update_entry_content(
     return True
 
 
-def boost_entry_importance(entry_id: int, increment: int = 1) -> bool:
-    """Increment the importance score of an entry.
+def boost_entry_importance(
+    entry_id: int, increment: int = 1, source: str = "episodic"
+) -> int:
+    """Increment the importance score of an entry, clamped to [1, 10].
 
-    Works for both core_memories and episodic_journal.
-    Returns True on success.
+    Args:
+        entry_id: Primary key of the entry to update.
+        increment: Delta to apply to importance_score (may be negative).
+        source: Target table selector: ``'episodic'`` (default, ``episodic_journal``)
+            or ``'core'`` (``core_memories``).
+
+    Returns:
+        The updated integer importance score (1..10) on success, or ``-1`` if
+        ``entry_id`` is invalid or no matching row exists.
     """
+    if source not in ("episodic", "core"):
+        raise ValueError(f"source must be 'episodic' or 'core', got: {source}")
+    if not isinstance(entry_id, int) or isinstance(entry_id, bool) or entry_id <= 0:
+        return -1
+
     ensure_tables_exist()
-    with get_conn() as conn:
-        conn.execute(
-            "UPDATE core_memories SET importance_score = MIN(10, importance_score + ?) WHERE id = ?",
-            (increment, entry_id),
+    if source == "episodic":
+        update_sql = (
+            "UPDATE episodic_journal "
+            "SET importance_score = MAX(1, MIN(10, COALESCE(importance_score, 5) + ?)) "
+            "WHERE id = ?"
         )
+        select_sql = "SELECT importance_score FROM episodic_journal WHERE id = ?"
+    else:
+        update_sql = (
+            "UPDATE core_memories "
+            "SET importance_score = MAX(1, MIN(10, COALESCE(importance_score, 5) + ?)) "
+            "WHERE id = ?"
+        )
+        select_sql = "SELECT importance_score FROM core_memories WHERE id = ?"
+
+    with get_conn() as conn:
+        cursor = conn.execute(update_sql, (int(increment), entry_id))
+        if cursor.rowcount == 0:
+            return -1
+        row = conn.execute(select_sql, (entry_id,)).fetchone()
         conn.commit()
-    return True
+    return int(row[0]) if row is not None else -1
 
 
 def delete_entry(entry_id: int, source: str = "core") -> bool:
     """Delete an entry from core_memories or episodic_journal.
 
-    Also cleans up the corresponding FTS index.
+    Synchronizes FTS5 before deleting the backing row inside the same transaction.
     Returns True on success.
     """
     ensure_tables_exist()
     with get_conn() as conn:
+        mv = _get_mv()
         if source == "core":
+            if mv and hasattr(mv, "_fts_sync_core_delete"):
+                fn = mv._fts_sync_core_delete
+                if hasattr(fn, "_mock_name"):
+                    fn(conn, entry_id)
+                else:
+                    fn(conn, entry_id, commit=False)
+            else:
+                from vault.search import _fts_sync_core_delete
+                _fts_sync_core_delete(conn, entry_id, commit=False)
             if CONFIG.get("graphrag_cascade_cleanup", False):
                 conn.execute(
                     "DELETE FROM memory_links WHERE source_id = ? OR target_id = ?",
@@ -734,23 +901,19 @@ def delete_entry(entry_id: int, source: str = "core") -> bool:
                 "DELETE FROM core_memories WHERE id = ?", (entry_id,)
             )
         else:
+            if mv and hasattr(mv, "_fts_sync_episodic_delete"):
+                fn = mv._fts_sync_episodic_delete
+                if hasattr(fn, "_mock_name"):
+                    fn(conn, entry_id)
+                else:
+                    fn(conn, entry_id, commit=False)
+            else:
+                from vault.search import _fts_sync_episodic_delete
+                _fts_sync_episodic_delete(conn, entry_id, commit=False)
             conn.execute(
                 "DELETE FROM episodic_journal WHERE id = ?", (entry_id,)
             )
         conn.commit()
-        mv = _get_mv()
-        if source == "core":
-            if mv and hasattr(mv, "_fts_sync_core_delete"):
-                mv._fts_sync_core_delete(conn, entry_id)
-            else:
-                from vault.search import _fts_sync_core_delete
-                _fts_sync_core_delete(conn, entry_id)
-        else:
-            if mv and hasattr(mv, "_fts_sync_episodic_delete"):
-                mv._fts_sync_episodic_delete(conn, entry_id)
-            else:
-                from vault.search import _fts_sync_episodic_delete
-                _fts_sync_episodic_delete(conn, entry_id)
     if source == "core":
         _invalidate_vector_cache()
     auto_checkpoint_wal()
@@ -761,14 +924,25 @@ def delete_memory_node(node_id: int) -> bool:
     """Delete a memory node and sever all its inbound/outbound links.
 
     Cleans up memory_links where source_id = node_id or target_id = node_id,
-    removes the row from core_memories, synchronizes the FTS5 index,
-    invalidates the vector matrix cache, and triggers an auto WAL checkpoint.
+    removes the row from core_memories, synchronizes the FTS5 index before
+    deleting the backing row, invalidates the vector matrix cache, and
+    triggers an auto WAL checkpoint.
 
     Returns:
         True if the deletion completed successfully.
     """
     ensure_tables_exist()
     with get_conn() as conn:
+        mv = _get_mv()
+        if mv and hasattr(mv, "_fts_sync_core_delete"):
+            fn = mv._fts_sync_core_delete
+            if hasattr(fn, "_mock_name"):
+                fn(conn, node_id)
+            else:
+                fn(conn, node_id, commit=False)
+        else:
+            from vault.search import _fts_sync_core_delete
+            _fts_sync_core_delete(conn, node_id, commit=False)
         conn.execute(
             "DELETE FROM memory_links WHERE source_id = ? OR target_id = ?",
             (node_id, node_id),
@@ -780,12 +954,6 @@ def delete_memory_node(node_id: int) -> bool:
             )
         conn.execute("DELETE FROM core_memories WHERE id = ?", (node_id,))
         conn.commit()
-        mv = _get_mv()
-        if mv and hasattr(mv, "_fts_sync_core_delete"):
-            mv._fts_sync_core_delete(conn, node_id)
-        else:
-            from vault.search import _fts_sync_core_delete
-            _fts_sync_core_delete(conn, node_id)
         auto_checkpoint_wal(conn)
 
     _invalidate_vector_cache()

@@ -15,7 +15,10 @@ logger = get_logger(name="ComputerUse")
 # Module-level state
 _safety_enabled = True
 _confirm_callback = None
-_pyautogui = None
+try:
+    import pyautogui as _pyautogui  # type: ignore[import-untyped]
+except (ImportError, OSError, RuntimeError, KeyError):
+    _pyautogui = None
 
 
 def set_safety(enabled: bool) -> None:
@@ -99,7 +102,12 @@ def type_text(text: str, interval: float = 0.05) -> str:
 
 
 def scroll(clicks: int) -> str:
-    """Scroll the mouse wheel by *clicks* units."""
+    """Scroll the mouse wheel by *clicks* units at the current cursor position.
+
+    Sign convention follows pyautogui: positive scrolls UP, negative scrolls
+    DOWN. The wheel target is whatever window is under the cursor, so the
+    cursor must be over the pane you want to move.
+    """
     if not _confirm(f"scroll ({clicks} clicks)"):
         return "Scroll blocked by safety gate."
     try:

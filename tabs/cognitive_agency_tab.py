@@ -1,5 +1,6 @@
 """Cognitive Agency (SCBE & Growth Arcs) tab mixin."""
 import os, sqlite3
+import threading
 from typing import TYPE_CHECKING
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTableWidget, QTableWidgetItem, QSplitter, QHeaderView
@@ -42,7 +43,9 @@ class CognitiveAgencyTabMixin:
         top_bar.addWidget(title)
         top_bar.addStretch()
         refresh_btn = QPushButton("REFRESH LEDGERS")
-        refresh_btn.clicked.connect(self.refresh_agency_data)
+        # ``clicked`` emits a bool; without the lambda it would land in the
+        # ``background`` parameter and silently select the blocking path.
+        refresh_btn.clicked.connect(lambda: self.refresh_agency_data())
         top_bar.addWidget(refresh_btn)
         layout.addLayout(top_bar)
 
@@ -137,17 +140,17 @@ class CognitiveAgencyTabMixin:
         # Status label
         if not hasattr(self, 'models_status_label'):
             return
-        if snapshot_status == "success":
+        if snapshot_status == "success" or (snapshot_status == "ok" and snapshot_models):
             self.models_status_label.setText(
                 f"🔍 Available Local Models — {len(snapshot_models)} online"
             )
             self.models_status_label.setStyleSheet(
                 "font-size: 9pt; color: #10B981; padding: 2px;"
             )
-        elif snapshot_status == "empty":
+        elif snapshot_status == "empty" or (snapshot_status == "ok" and not snapshot_models):
+            diag_note = f" ({snapshot_diagnostic[:60]})" if snapshot_diagnostic else ""
             self.models_status_label.setText(
-                f"🔍 Available Local Models — none found "
-                f"({snapshot_diagnostic[:60]})"
+                f"🔍 Available Local Models — none found{diag_note}"
             )
             self.models_status_label.setStyleSheet(
                 "font-size: 9pt; color: #FBBF24; padding: 2px;"
@@ -221,7 +224,15 @@ class CognitiveAgencyTabMixin:
             except (RuntimeError, AttributeError, OSError) as ex:
                 logger.debug(f"Audit log write failed (models table): {ex}")
 
-    def refresh_agency_data(self):
+    def refresh_agency_data(self, background: bool = True):
+        """Refresh the bias-ledger and growth-arc tables.
+
+        ``background=True`` (button/startup path) reads the ledgers off the GUI
+        thread and renders when the read returns, so a locked or slow vault can
+        no longer freeze the window for up to the 15 s busy timeout.
+        ``background=False`` is the synchronous path used by tests and by
+        shutdown-sensitive callers.
+        """
         import memory_vault
         db_path = getattr(memory_vault, "DB_PATH", os.path.join(WORKSPACE_DIR, "kokertech_vault.db"))
         # Probe panel comes AFTER SQLite on purpose: the user-pressed
@@ -239,36 +250,76 @@ class CognitiveAgencyTabMixin:
             pass
 
         if not os.path.exists(db_path): return
+
+        if not background:
+            self._render_agency_data(self._load_agency_data(db_path))
+            return
+
+        from utils.qt_dispatch import run_on_main_thread
+
+        def _load_worker():
+            data = self._load_agency_data(db_path)
+            run_on_main_thread(lambda: self._render_agency_data(data))
+
+        threading.Thread(
+            target=_load_worker, daemon=True, name="agency-ledger-load"
+        ).start()
+
+    def _load_agency_data(self, db_path: str) -> dict:
+        """Read the bias-ledger and growth-arc rows. No widget access: safe off-thread."""
+        data = {"biases": [], "growths": [], "bias_error": None, "growth_error": None, "fatal_error": None}
         try:
             conn = sqlite3.connect(db_path, timeout=15.0)
             cursor = conn.cursor()
             try:
                 cursor.execute("SELECT timestamp, bias_type, confidence_score, description FROM bias_ledger ORDER BY id DESC LIMIT 50")
-                biases = cursor.fetchall()
-                self.bias_table.setRowCount(len(biases))
-                for ri, rd in enumerate(biases):
-                    self.bias_table.setItem(ri, 0, QTableWidgetItem(str(rd[0])))
-                    self.bias_table.setItem(ri, 1, QTableWidgetItem(str(rd[1])))
-                    self.bias_table.setItem(ri, 2, QTableWidgetItem(f"{rd[2]}%"))
-                    self.bias_table.setItem(ri, 3, QTableWidgetItem(str(rd[3])))
+                data["biases"] = cursor.fetchall()
             except sqlite3.OperationalError as e:
-                self.context.log(f"ℹ️ Agency bias ledger not initialized: {e}", is_debug=True)
+                data["bias_error"] = str(e)
             try:
                 cursor.execute("SELECT timestamp, event_description, energy_shift FROM growth_arcs ORDER BY id DESC LIMIT 50")
-                growths = cursor.fetchall()
-                self.growth_table.setRowCount(len(growths))
-                for ri, rd in enumerate(growths):
-                    self.growth_table.setItem(ri, 0, QTableWidgetItem(str(rd[0])))
-                    self.growth_table.setItem(ri, 1, QTableWidgetItem(str(rd[1])))
-                    shift = float(rd[2])
-                    shift_str = f"+{shift}%" if shift > 0 else f"{shift}%"
-                    item = QTableWidgetItem(shift_str)
-                    if shift > 0: item.setForeground(QColor("#10B981"))
-                    elif shift < 0: item.setForeground(QColor("#EF4444"))
-                    self.growth_table.setItem(ri, 2, item)
+                data["growths"] = cursor.fetchall()
             except sqlite3.OperationalError as e:
-                self.context.log(f"ℹ️ Agency growth arcs not initialized: {e}", is_debug=True)
+                data["growth_error"] = str(e)
             finally:
                 conn.close()
         except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
-            self.context.log(f"⚠️ Failed to refresh agency data: {e}")
+            data["fatal_error"] = str(e)
+        return data
+
+    def _render_agency_data(self, data: dict) -> None:
+        """Fill both ledger tables on the GUI thread from preloaded rows."""
+        if data.get("fatal_error"):
+            self.context.log(f"⚠️ Failed to refresh agency data: {data['fatal_error']}")
+            return
+        try:
+            _ = self.bias_table.rowCount()
+            _ = self.growth_table.rowCount()
+        except RuntimeError:
+            return  # widgets destroyed during shutdown
+
+        if data["bias_error"] is not None:
+            self.context.log(f"ℹ️ Agency bias ledger not initialized: {data['bias_error']}", is_debug=True)
+        else:
+            biases = data["biases"]
+            self.bias_table.setRowCount(len(biases))
+            for ri, rd in enumerate(biases):
+                self.bias_table.setItem(ri, 0, QTableWidgetItem(str(rd[0])))
+                self.bias_table.setItem(ri, 1, QTableWidgetItem(str(rd[1])))
+                self.bias_table.setItem(ri, 2, QTableWidgetItem(f"{rd[2]}%"))
+                self.bias_table.setItem(ri, 3, QTableWidgetItem(str(rd[3])))
+
+        if data["growth_error"] is not None:
+            self.context.log(f"ℹ️ Agency growth arcs not initialized: {data['growth_error']}", is_debug=True)
+        else:
+            growths = data["growths"]
+            self.growth_table.setRowCount(len(growths))
+            for ri, rd in enumerate(growths):
+                self.growth_table.setItem(ri, 0, QTableWidgetItem(str(rd[0])))
+                self.growth_table.setItem(ri, 1, QTableWidgetItem(str(rd[1])))
+                shift = float(rd[2])
+                shift_str = f"+{shift}%" if shift > 0 else f"{shift}%"
+                item = QTableWidgetItem(shift_str)
+                if shift > 0: item.setForeground(QColor("#10B981"))
+                elif shift < 0: item.setForeground(QColor("#EF4444"))
+                self.growth_table.setItem(ri, 2, item)

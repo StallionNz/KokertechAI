@@ -2,7 +2,12 @@ import os
 import shutil
 import logging
 
-from config import WORKSPACE_DIR, is_within_workspace
+from config import (
+    WORKSPACE_DIR,
+    is_protected_workspace_path,
+    is_secret_workspace_path,
+    is_within_workspace,
+)
 
 PLUGIN_METADATA = {
     "name": "Write File",
@@ -23,12 +28,29 @@ SCHEMA = {
     "backup": "<optional boolean, default true>"
 }
 
+def _as_bool(val, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return default
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("true", "1", "yes", "y", "on"):
+            return True
+        if s in ("false", "0", "no", "n", "off", ""):
+            return False
+    return default
+
+
 def execute(intent_json):
     raw_path = intent_json.get("path") or intent_json.get("filename")
     content = intent_json.get("content", "")
     mode = str(intent_json.get("mode", "overwrite")).strip().lower()
-    is_append = bool(intent_json.get("append", False)) or mode == "append"
-    backup = intent_json.get("create_backup", intent_json.get("backup", True))
+    is_append = _as_bool(intent_json.get("append"), default=False) or mode == "append"
+    raw_backup = intent_json.get("create_backup", intent_json.get("backup", True))
+    backup = _as_bool(raw_backup, default=True)
     
     if not raw_path or not str(raw_path).strip(): 
         return "❌ Missing 'path' parameter."
@@ -39,13 +61,33 @@ def execute(intent_json):
     if not clean_path or clean_path == ".":
         return "❌ Security Exception: Target path is the workspace root itself; root write is forbidden."
 
+    raw_stem = os.path.splitext(os.path.basename(clean_path.rstrip("\\/")))[0].upper()
     # Strip leading slashes to prevent absolute path override hacks
-    full_path = os.path.abspath(os.path.join(WORKSPACE_DIR, clean_path))
-    
+    full_path = os.path.realpath(os.path.abspath(os.path.join(WORKSPACE_DIR, clean_path)))
+    full_stem = os.path.splitext(os.path.basename(full_path))[0].upper()
+    _reserved_devices = {
+        "CON", "PRN", "AUX", "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+    if raw_stem in _reserved_devices or full_stem in _reserved_devices:
+        return "❌ Security Exception: Target path is a reserved Windows device name."
+
     # Critical Security Gate: containment, not a string prefix.
     norm_root = os.path.normcase(os.path.realpath(WORKSPACE_DIR))
-    if not is_within_workspace(full_path, WORKSPACE_DIR) or os.path.normcase(os.path.realpath(full_path)) == norm_root: 
+    norm_full = os.path.normcase(full_path)
+    if not is_within_workspace(full_path, WORKSPACE_DIR) or norm_full == norm_root: 
         return "❌ Security Exception: Target path is outside the strictly enforced workspace or is the workspace root."
+
+    if is_protected_workspace_path(full_path, WORKSPACE_DIR):
+        return f"❌ Security Exception: Writing to protected configuration or executable path '{clean_path}' is forbidden."
+
+    # Protected-path covers code/config/the live vault.  Secret-path covers what
+    # is protected only by being sensitive: other workspace databases and their
+    # -wal/-shm sidecars, key material, and backup snapshots (Backups/,
+    # settings_backups/) that hold copies of all of the above.
+    if is_secret_workspace_path(full_path, WORKSPACE_DIR):
+        return f"❌ Security Exception: Writing to secret, database, or backup path '{clean_path}' is forbidden."
         
     try:
         # Automatically create parent directories if they don't exist

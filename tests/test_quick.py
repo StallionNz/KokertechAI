@@ -7,10 +7,9 @@ check_last_save_integrity (returns integrity dict).
 
 import os
 import json
-import sys
 import tempfile
 import unittest
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 from config import _is_valid_json, _write_save_marker, check_last_save_integrity
 from logging_config import get_logger

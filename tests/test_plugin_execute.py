@@ -758,7 +758,7 @@ class TestWebhookPlugin(unittest.TestCase):
         self.assertIn('must be a JSON dictionary', res)
 
     def test_execute_callable_plugin_dispatch(self):
-        """ANTI-FRAGILITY: callable plugins without .execute attribute must be dispatched directly."""
+        """ANTI-FRAGILITY: WEBHOOK routes through PluginRegistry.execute_command with action injected."""
         from plugins.webhook import execute
         dummy_called = []
         def dummy_plugin(params):
@@ -770,7 +770,26 @@ class TestWebhookPlugin(unittest.TestCase):
             res = execute({'target': 'DUMMY', 'payload': {'param1': 'val1'}})
             self.assertIn('✅ Webhook triggered', res)
             self.assertIn('dummy_ok', res)
-            self.assertEqual(dummy_called, [{'param1': 'val1'}])
+            self.assertEqual(dummy_called, [{'param1': 'val1', 'action': 'DUMMY'}])
+
+    def test_execute_blocks_recursive_webhook(self):
+        """ANTI-FRAGILITY: WEBHOOK must refuse recursive target='WEBHOOK'."""
+        from plugins.webhook import execute
+        res = execute({'target': 'WEBHOOK', 'payload': {'target': 'SYSTEM_STATUS'}})
+        self.assertIn('Recursive WEBHOOK', res)
+
+    def test_register_all_flask_unique_endpoints(self):
+        """ANTI-FRAGILITY: register_all() registers multiple plugins on Flask without endpoint collision."""
+        from flask import Flask
+        from plugins.webhook import register_all
+
+        app = Flask("test_webhook_unique_endpoints")
+        app.config["TESTING"] = True
+        count = register_all(app)
+        self.assertGreater(count, 1)
+        rules = {rule.rule for rule in app.url_map.iter_rules()}
+        self.assertNotIn("/webhook/WEBHOOK", rules)
+        self.assertIn("/webhook/SYSTEM_STATUS", rules)
 
 
 class TestMcpClientPlugin(unittest.TestCase):
@@ -803,6 +822,24 @@ class TestMcpClientPlugin(unittest.TestCase):
                 from plugins.mcp_client import execute
                 result = execute({'name': 'test', 'url': 'http://localhost:9100'})
                 self.assertIn('Connected', result)
+
+    @patch('mcp_client.MCPServerConnection')
+    @patch('mcp_client.get_mcp_client')
+    def test_connect_reports_discovery_error(self, mock_get_client, mock_conn_cls):
+        mock_client = MagicMock()
+        mock_conn = MagicMock()
+        mock_conn.discover_tools.return_value = []
+        mock_conn.error = 'Connection refused by server'
+        mock_client.servers = {}
+        mock_get_client.return_value = mock_client
+        mock_conn_cls.return_value = mock_conn
+
+        with patch('config.CONFIG', {}):
+            with patch('config.save_settings'):
+                from plugins.mcp_client import execute
+                result = execute({'name': 'test', 'url': 'http://localhost:9100'})
+                self.assertNotIn('Connected to MCP server', result)
+                self.assertIn('Connection refused by server', result)
 
 
 class TestCaptureScreenPlugin(unittest.TestCase):
@@ -850,7 +887,6 @@ class TestExtractAudioPlugin(unittest.TestCase):
 
     def test_success(self):
         # Inject fake whisper module to avoid numba/numpy version conflicts
-        import sys
         fake_whisper = MagicMock()
         fake_model = MagicMock()
         fake_model.transcribe.return_value = {'text': ' hello world '}
@@ -907,7 +943,6 @@ class TestGenerateDocxPlugin(unittest.TestCase):
 
     def test_success(self):
         # Inject fake docx module to avoid ModuleNotFoundError
-        import sys
         fake_docx = MagicMock()
         fake_docx.Document.return_value = MagicMock()
         with patch.dict('sys.modules', {'docx': fake_docx}):
@@ -923,7 +958,6 @@ class TestGenerateDocxPlugin(unittest.TestCase):
 
     def test_default_filename(self):
         # Inject fake docx module to avoid ModuleNotFoundError
-        import sys
         fake_docx = MagicMock()
         fake_docx.Document.return_value = MagicMock()
         with patch.dict('sys.modules', {'docx': fake_docx}):
@@ -1071,7 +1105,6 @@ class TestSystemStatusPlugin(unittest.TestCase):
 
     def test_status(self):
         # Inject fake psutil via sys.modules to avoid ImportError on systems without psutil
-        import sys
         fake_psutil = MagicMock()
         fake_psutil.cpu_percent.return_value = 45.0
         fake_psutil.virtual_memory.return_value = MagicMock(
@@ -1104,7 +1137,6 @@ class TestExecuteScriptPlugin(unittest.TestCase):
         mock_result = MagicMock()
         mock_result.stdout = 'hello world'
         mock_result.stderr = ''
-        from plugins.execute_script import WORKSPACE_DIR
         with patch('scripts.safe_subprocess.run_with_limits', return_value=mock_result):
             from plugins.execute_script import execute
             result = execute({'content': 'print("hello")', 'filename': 'test_script.py'})
@@ -1138,10 +1170,40 @@ class TestExecuteScriptPlugin(unittest.TestCase):
             self.assertIn('fence stripped', result)
 
     def test_existing_file_resolution(self):
+        import plugins.execute_script
+        tmp = _make_temp_workspace()
+        orig_ws = plugins.execute_script.WORKSPACE_DIR
+        self.addCleanup(lambda: setattr(plugins.execute_script, 'WORKSPACE_DIR', orig_ws))
+        self.addCleanup(lambda: __import__('shutil').rmtree(tmp, ignore_errors=True))
+        script_path = os.path.join(tmp, 'sample_task.py')
+        with open(script_path, 'w', encoding='utf-8') as f:
+            f.write('print("hello from file")\n')
+        plugins.execute_script.WORKSPACE_DIR = tmp
         mock_result = MagicMock()
         mock_result.stdout = 'existing file ok'
         mock_result.stderr = ''
         with patch('scripts.safe_subprocess.run_with_limits', return_value=mock_result):
-            from plugins.execute_script import execute
-            result = execute({'filename': 'plugins/system_status.py'})
+            result = plugins.execute_script.execute({'filename': 'sample_task.py'})
             self.assertIn('existing file ok', result)
+
+    def test_explicit_sandbox_true_refuses_when_docker_unavailable(self):
+        """`sandbox: true` must never degrade into unsandboxed local execution."""
+        import plugins.execute_script
+        with patch.dict(plugins.execute_script.CONFIG, {'docker_sandbox_enabled': False}), \
+                patch('docker_sandbox.is_docker_available', return_value=False), \
+                patch('scripts.safe_subprocess.run_with_limits') as mock_run:
+            result = plugins.execute_script.execute(
+                {'content': 'print("must not run")', 'sandbox': True}
+            )
+        self.assertIn('refusing to execute unsandboxed', result.lower())
+        mock_run.assert_not_called()
+
+    def test_local_fallback_fails_closed_without_policy_guard(self):
+        """A missing CommandPolicyGuard is a refusal, not an unscreened run."""
+        import plugins.execute_script
+        with patch('services.registry.get_services', return_value={}), \
+                patch.dict('sys.modules', {'services.tool_execution_service': None}), \
+                patch('scripts.safe_subprocess.run_with_limits') as mock_run:
+            result = plugins.execute_script.execute({'content': 'print("must not run")'})
+        self.assertIn('command policy guard unavailable', result.lower())
+        mock_run.assert_not_called()

@@ -27,6 +27,17 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import QWidget
 
 
+def _safe_float(value, default: float = 0.0) -> float:
+    """Coerce possibly-None/non-numeric probe values into a finite float."""
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return default
+    if math.isnan(out) or math.isinf(out):
+        return default
+    return out
+
+
 class TelemetrySparklineWidget(QWidget):
     """Executive Cockpit telemetry widget for live status bar monitoring."""
 
@@ -63,15 +74,15 @@ class TelemetrySparklineWidget(QWidget):
 
     def set_vram(self, used_mb: float, total_mb: float):
         """Update VRAM capacity numbers."""
-        self._vram_used_gb = max(0.0, float(used_mb) / 1024.0)
-        self._vram_total_gb = max(0.0, float(total_mb) / 1024.0)
+        self._vram_used_gb = max(0.0, _safe_float(used_mb) / 1024.0)
+        self._vram_total_gb = max(0.0, _safe_float(total_mb) / 1024.0)
         self._update_tooltip()
         self.update()
 
     def set_draft_stats(self, speedup: float, acceptance_rate: float):
         """Update speculative drafting speedup multiplier and acceptance percentage."""
-        self._draft_speedup = max(1.0, float(speedup))
-        self._draft_acceptance = max(0.0, min(100.0, float(acceptance_rate)))
+        self._draft_speedup = max(1.0, _safe_float(speedup, 1.0))
+        self._draft_acceptance = max(0.0, min(100.0, _safe_float(acceptance_rate)))
         self._is_speculative = self._draft_speedup > 1.01
         self._update_tooltip()
         self.update()

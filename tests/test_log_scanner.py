@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import sys
 import tempfile
 import unittest
 from contextlib import contextmanager
@@ -409,6 +408,14 @@ class TestScanExecutionLogIntegration(unittest.TestCase):
         """vault_upgrade.upgrade_schema() invokes scan_execution_log
         (audit-before-mutate) -- exercises the ``_patched_invoke``
         ceremony mirrored here from test_vault_upgrade.py::_patched_upgrade."""
+        import sqlite3
+
+        conn = sqlite3.connect(self._db_path, timeout=15.0)
+        try:
+            conn.execute("CREATE TABLE core_memories (id INTEGER PRIMARY KEY)")
+            conn.commit()
+        finally:
+            conn.close()
         _write_log(
             self._log_path,
             "[AUTO] normal session\n"

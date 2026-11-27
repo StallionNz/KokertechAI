@@ -14,6 +14,9 @@ Design (Sprint 16):
   module-level mutable state. ServiceRegistry can inject workspace via factory.
 - Workspace-relative path validation - rejects ../../etc/passwd traversal.
 - run_with_limits (scripts.safe_subprocess) for ALL subprocess calls.
+- Model-initiated writes are gated by config.is_protected_workspace_path.
+  The only exception is the explicit agent-output allowlist plus files this
+  instance authored (see _DEFAULT_WRITE_ALLOWLIST / _enforce_write_policy).
 - edit_file mirrors the str_replace anti-pattern: ValueError on not-found
   + multi-match by default; allow_multiple=True is the explicit opt-in.
 
@@ -22,14 +25,17 @@ Cross-file hygiene: no module-level mutable globals (rg cache is per-instance).
 from __future__ import annotations
 
 import ast
+import itertools
+import json
 import logging
 import os
 import re
 import shutil
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Union
+from typing import Dict
 
+from config import is_protected_workspace_path, is_secret_workspace_path
 from scripts.safe_subprocess import run_with_limits
 
 # Module-level logger (Round 5 polish #b). Used by _audit_log to emit
@@ -75,6 +81,38 @@ _DESTRUCTIVE_ACTIONS = frozenset({"write_file", "edit_file", "git_commit"})
 # 10K+ chars). Mirrors ToolUseAgent._audit_log convention (truncates long
 # payloads to a bounded cap so one failing call doesn't bloat the trail).
 _AUDIT_ERR_MAX_CHARS = 200
+_MAX_READ_FILE_BYTES = 10 * 1024 * 1024
+
+# ── Model-initiated write policy (2026-11-19 audit) ────────────────────────
+# config.is_protected_workspace_path is the single source of truth for "code,
+# config, or runtime state a tool call must not create, overwrite, rename, or
+# delete". The plugin surface (WRITE_FILE / RENAME_FILE / DELETE_FILE) and the
+# hook bus already enforce it; this service did not, which left the coding
+# agent able to rewrite the very modules that gate it.
+#
+# The allowlist is the only exception, and it is explicit rather than
+# heuristic: workspace-relative paths under these prefixes are the agent's own
+# output. A file this instance has already written successfully counts as its
+# own output too, so the write -> refine loop keeps working once a generated
+# module starts matching the protected rule (any EXISTING .py is protected --
+# overwriting one is code planting, because it is imported on a later start).
+_DEFAULT_WRITE_ALLOWLIST: tuple[str, ...] = ("agent_output",)
+
+# Durable record of the files this service authored, so the write -> refine loop
+# survives a restart: once a generated root module exists, the derived
+# protection rule treats it as app code and would refuse the next edit.
+#
+# WHERE it lives matters as much as what it holds. A list of paths that grants
+# write access is a trust store, so it must not be something the model can
+# write: `data/` is not a protected namespace, but `.blackbox/` is (it is the
+# assistant's own gitignored state), so a model-initiated WRITE_FILE, RENAME_FILE
+# or DELETE_FILE cannot reach it. _enforce_write_policy refuses the exact file
+# anyway, and every entry is re-checked against the STRUCTURAL rules on load --
+# `config.py`, `services/...` or a secret could never have been honestly
+# authored, so a tampered or corrupted store grants nothing. Entries whose file
+# is gone are pruned too: a grant for a path that does not exist never helps an
+# edit, and it would silently re-authorize that name if something recreated it.
+_AUTHORED_STORE_REL = ".blackbox/code_intelligence_authored.json"
 
 
 class CodeIntelligence:
@@ -92,13 +130,142 @@ class CodeIntelligence:
     # wrap the check-mutate sequence in a class-level threading.Lock.
     _audit_warned: bool = False
 
-    def __init__(self, workspace: str, linter_cmd=None):
+    def __init__(self, workspace: str, linter_cmd=None, write_allowlist=None):
         if not workspace:
             raise ValueError("workspace must be a non-empty path")
         self.workspace = os.path.abspath(workspace)
         self._rg_path = shutil.which("rg")
         self._linter_cmd = linter_cmd
         self._audit_log_name = "data/code_intelligence_audit.jsonl"
+        entries = _DEFAULT_WRITE_ALLOWLIST if write_allowlist is None else write_allowlist
+        self._write_allowlist = tuple(
+            str(entry).strip().strip("/").replace("\\", "/").lower()
+            for entry in entries
+            if str(entry).strip().strip("/")
+        )
+        # Workspace-relative keys of files this instance created or overwrote
+        # successfully: the agent's own output, writable again without an
+        # explicit directory on the allowlist.
+        self._authored_paths: set[str] = set()
+        self._authored_store_rel = _AUTHORED_STORE_REL
+        self._load_authored_paths()
+
+    # ── Authored-path persistence ───────────────────────────────────────
+
+    def _authored_store_path(self) -> str:
+        return os.path.join(self.workspace, *self._authored_store_rel.split("/"))
+
+    def _load_authored_paths(self) -> None:
+        """Restore the authored-path set from the previous session. Fail-soft.
+
+        A missing, unreadable, or malformed store is simply "nothing authored
+        yet": losing the record costs the agent a permission error on its own
+        file, while trusting a bad record would cost the workspace its code.
+        """
+        try:
+            with open(self._authored_store_path(), "r", encoding="utf-8") as f:
+                entries = json.load(f)
+        except (OSError, ValueError):
+            return
+        if not isinstance(entries, list):
+            return
+        for entry in entries:
+            key = self._sanitise_authored_key(entry)
+            if key:
+                self._authored_paths.add(key)
+        self._prune_authored_paths()
+
+    def _sanitise_authored_key(self, entry) -> str:
+        """Workspace-relative key for a persisted entry, or "" when untrustworthy.
+
+        Rejects anything that cannot be a plain in-workspace relative path, and
+        anything the STRUCTURAL rules already protect: the agent can never have
+        authored app code, configuration, or a secret, so such an entry is
+        either forged or the product of a bug. ANTI-FRAGILITY: locked by
+        tests/test_code_intelligence.py::TestAuthoredPathPersistence.
+        """
+        if not isinstance(entry, str):
+            return ""
+        key = entry.strip().replace("\\", "/").lower()
+        if not key or ".." in key.split("/"):
+            return ""
+        full = os.path.join(self.workspace, key)
+        if self._policy_key(Path(full)) != key:
+            return ""
+        if is_secret_workspace_path(full, self.workspace):
+            return ""
+        if is_protected_workspace_path(full, self.workspace, derived=False):
+            return ""
+        return key
+
+    def _prune_authored_paths(self) -> int:
+        """Drop authored keys whose file no longer exists; return how many went.
+
+        An entry is a standing grant to overwrite one path, so a grant for a
+        vanished file is pure downside: it cannot help an edit (there is nothing
+        to edit) and it keeps a stale name authorized if anything recreates that
+        path later. Pruning runs on load and before every save, so a file moved,
+        renamed, or deleted outside the agent is forgotten at the next boundary.
+
+        ANTI-FRAGILITY: locked by
+        tests/test_code_intelligence.py::TestAuthoredPathPersistence.
+        """
+        stale = [key for key in self._authored_paths if not self._authored_key_exists(key)]
+        for key in stale:
+            self._authored_paths.discard(key)
+        return len(stale)
+
+    def _authored_key_exists(self, key: str) -> bool:
+        """True when the file behind an authored key is still on disk.
+
+        The direct probe is exact on Windows (where the policy key's lowercasing
+        matches the filesystem). On a case-sensitive filesystem a lowercased key
+        would miss its own file, so a miss is re-checked by name against the real
+        directory listing before the entry is called stale.
+        """
+        full = os.path.join(self.workspace, *key.split("/"))
+        if os.path.isfile(full):
+            return True
+        parent, _, base = full.rpartition(os.sep)
+        if not base:
+            return False
+        try:
+            with os.scandir(parent) as entries:
+                for entry in entries:
+                    try:
+                        if entry.name.lower() == base and entry.is_file():
+                            return True
+                    except OSError:
+                        continue
+        except OSError:
+            return False
+        return False
+
+    def _save_authored_paths(self) -> None:
+        """Persist the authored-path set. Fail-soft, like the audit trail.
+
+        A failed save only defers the problem to the next restart; it must never
+        break the write that succeeded, so every error here is debug-logged and
+        swallowed.
+        """
+        try:
+            self._prune_authored_paths()
+            store = self._authored_store_path()
+            os.makedirs(os.path.dirname(store), exist_ok=True)
+            with open(store, "w", encoding="utf-8") as f:
+                json.dump(sorted(self._authored_paths), f, indent=0)
+        except (OSError, TypeError, ValueError) as e:
+            logger.debug(f"could not persist authored paths: {e}")
+
+    @property
+    def write_allowlist(self) -> tuple[str, ...]:
+        """The effective output allowlist (workspace-relative, lowercased).
+
+        Exposed so callers that place generated output can anchor themselves to
+        the same directories the write policy trusts, instead of repeating the
+        literal (cli/agent.py routes refused generated files here).
+        """
+        return self._write_allowlist
 
     def _audit_log(self, entry: dict) -> None:
         """Append a JSONL audit entry to data/<workspace>/code_intelligence_audit.jsonl.
@@ -171,15 +338,97 @@ class CodeIntelligence:
 
         try:
             common = os.path.commonpath([check_resolved, check_ws])
-        except ValueError:
+        except ValueError as exc:
             raise ValueError(
                 "path escapes workspace: " + repr(path) + " resolves to " + resolved_abs + ", workspace=" + ws_abs
-            )
+            ) from exc
         if common != check_ws:
             raise ValueError(
                 "path escapes workspace: " + repr(path) + " resolves to " + resolved_abs + ", workspace=" + ws_abs
             )
         return resolved
+
+    def _policy_key(self, resolved: Path) -> str:
+        """Workspace-relative, realpath-resolved, lowercased policy key.
+
+        Realpath matters: a symlink planted inside an allowlisted directory
+        would otherwise be trusted under its own name while the write lands on
+        the protected file it points at. Fails closed (returns "") when the
+        path cannot be made relative to the workspace.
+        """
+        try:
+            real = os.path.realpath(str(resolved))
+            ws = os.path.realpath(self.workspace)
+            rel = os.path.relpath(real, ws).replace("\\", "/").lower()
+        except (OSError, ValueError):
+            return ""
+        if rel == ".." or rel.startswith("../"):
+            return ""
+        return rel
+
+    def _enforce_write_policy(self, resolved: Path) -> None:
+        """Refuse model-initiated writes to protected paths, unless allowlisted.
+
+        Raises:
+            PermissionError: the target is a secret, or a protected workspace
+                path (app code, configuration, runtime state) that is neither
+                under the explicit output allowlist nor a file this instance
+                authored.
+
+        ANTI-FRAGILITY: locked by
+        tests/test_code_intelligence.py::TestWritePolicy.
+        """
+        rel = self._policy_key(resolved)
+        if not rel:
+            raise PermissionError(
+                "refusing to write " + repr(str(resolved))
+                + ": target does not resolve inside the workspace"
+            )
+        # Secrets are never writable -- not in the output directory either.
+        if is_secret_workspace_path(str(resolved), self.workspace):
+            raise PermissionError(
+                "refusing to write secret workspace path '" + rel + "'"
+            )
+        # The authored-path store authorizes later writes; a write to it would
+        # be self-authorization. Checked before the allowlist and the authored
+        # set so neither can ever reopen it.
+        if rel == self._authored_store_rel:
+            raise PermissionError(
+                "refusing to write the authored-path store '" + rel + "'"
+            )
+        if rel in self._authored_paths:
+            return
+        for prefix in self._write_allowlist:
+            if rel == prefix or rel.startswith(prefix + "/"):
+                return
+        if is_protected_workspace_path(str(resolved), self.workspace):
+            raise PermissionError(
+                "refusing to write protected workspace path '" + rel + "': "
+                "application code, configuration and runtime state are not "
+                "model-writable; write generated output under "
+                + repr(list(self._write_allowlist))
+            )
+
+    def write_policy_allows(self, path: str) -> bool:
+        """True when a write to `path` would pass `_enforce_write_policy`.
+
+        Read-only probe: lets a caller decide WHERE generated output should
+        land before writing, instead of catching a PermissionError mid-write
+        (cli/agent.py uses it to route generated files into the allowlist
+        directory). Invalid or workspace-escaping paths answer False.
+
+        ANTI-FRAGILITY: locked by
+        tests/test_code_intelligence.py::TestWritePolicy.
+        """
+        try:
+            resolved = self._validate_path(path)
+        except ValueError:
+            return False
+        try:
+            self._enforce_write_policy(resolved)
+        except PermissionError:
+            return False
+        return True
 
     def read_file(self, path: str, start_line=None, end_line=None) -> str:
         """Read a file as UTF-8 with optional 1-indexed line range."""
@@ -190,16 +439,22 @@ class CodeIntelligence:
             raise IsADirectoryError("not a file: " + str(resolved))
         if start_line is not None and end_line is not None and start_line > end_line:
             raise ValueError("start_line (" + str(start_line) + ") > end_line (" + str(end_line) + ")")
+        if start_line is not None or end_line is not None:
+            start_idx = max(0, (start_line or 1) - 1)
+            stop_idx = max(0, end_line) if end_line is not None else None
+            if stop_idx is not None and stop_idx <= start_idx:
+                return ""
+            with open(resolved, "r", encoding="utf-8", errors="replace") as f:
+                return "".join(itertools.islice(f, start_idx, stop_idx))
+        file_size = resolved.stat().st_size
+        if file_size > _MAX_READ_FILE_BYTES:
+            raise ValueError(
+                f"File '{resolved.name}' is {file_size} bytes, exceeding the "
+                f"{_MAX_READ_FILE_BYTES}-byte full-read limit; pass start_line/end_line "
+                f"to stream a bounded slice."
+            )
         with open(resolved, "r", encoding="utf-8", errors="replace") as f:
-            text = f.read()
-        if start_line is None and end_line is None:
-            return text
-        lines = text.splitlines(keepends=True)
-        start_idx = max(0, (start_line or 1) - 1)
-        end_idx = end_line if end_line is not None else len(lines)
-        if start_idx >= len(lines):
-            return ""
-        return "".join(lines[start_idx:end_idx])
+            return f.read()
 
     def write_file(self, path: str, content: str, create_dirs: bool = True) -> bool:
         """Write file content; create parent dirs if create_dirs=True.
@@ -212,12 +467,19 @@ class CodeIntelligence:
         """
         resolved = self._validate_path(path)
         try:
+            self._enforce_write_policy(resolved)
             if create_dirs:
                 parent = resolved.parent
                 if not parent.exists():
                     parent.mkdir(parents=True, exist_ok=True)
             with open(resolved, "w", encoding="utf-8") as f:
                 f.write(content)
+            authored_key = self._policy_key(resolved)
+            if authored_key and authored_key not in self._authored_paths:
+                # The agent's own output: a later write to this exact path is
+                # allowed even though the file now matches the protected rule.
+                self._authored_paths.add(authored_key)
+                self._save_authored_paths()
             self._audit_log({"action": "write_file", "path": str(resolved), "ok": True, "chars": len(content)})
             return True
         except Exception as e:
@@ -228,6 +490,7 @@ class CodeIntelligence:
                 "error_type": type(e).__name__,
                 "error_msg": str(e)[:_AUDIT_ERR_MAX_CHARS],
             })
+            logger.warning(f"write_file failed for {resolved}: {e}", exc_info=True)
             raise
 
     def edit_file(self, path: str, old_text: str, new_text: str, allow_multiple: bool = False) -> bool:
@@ -258,6 +521,10 @@ class CodeIntelligence:
         resolved = path
         try:
             resolved = self._validate_path(path)
+            # Gate BEFORE reading: a protected target must not be loaded into
+            # memory just to be refused on the way back out, and the refusal
+            # must land in the audit trail as the edit_file failure.
+            self._enforce_write_policy(resolved)
             if not old_text:
                 raise ValueError("old_text must be non-empty")
             text = self.read_file(path)
@@ -287,6 +554,7 @@ class CodeIntelligence:
                 "error_type": type(e).__name__,
                 "error_msg": str(e)[:_AUDIT_ERR_MAX_CHARS],
             })
+            logger.warning(f"edit_file failed for {resolved}: {e}", exc_info=True)
             raise
 
     def search_code(self, pattern: str, paths=None):
@@ -296,7 +564,7 @@ class CodeIntelligence:
         try:
             regex = re.compile(pattern)
         except re.error as e:
-            raise ValueError("invalid regex: " + str(e))
+            raise ValueError("invalid regex: " + str(e)) from e
         if not paths:
             paths = ["."]
         scope_paths = []
@@ -320,7 +588,7 @@ class CodeIntelligence:
 
     def _search_with_ripgrep(self, pattern, scope_paths):
         try:
-            cmd = [self._rg_path, "--json", "--line-number", pattern] + [str(p) for p in scope_paths]
+            cmd = [self._rg_path, "--json", "--line-number", "-e", pattern, "--"] + [str(p) for p in scope_paths]
             result = run_with_limits(
                 cmd, timeout=30, memory_mb=256, cwd=self.workspace,
                 capture_output=True, text=True,
@@ -422,11 +690,12 @@ class CodeIntelligence:
             elif isinstance(node, ast.ClassDef):
                 classes.append(self._extract_class(node))
             elif isinstance(node, ast.Import):
-                imports.append({
-                    "module": node.names[0].name,
-                    "names": [node.names[0].asname or node.names[0].name],
-                    "line": node.lineno,
-                })
+                for alias in node.names:
+                    imports.append({
+                        "module": alias.name,
+                        "names": [alias.asname or alias.name],
+                        "line": node.lineno,
+                    })
             elif isinstance(node, ast.ImportFrom):
                 imports.append({
                     "module": node.module or "",
@@ -712,7 +981,7 @@ class CodeIntelligence:
             sha = ""
             if result.returncode == 0 and not dry_run:
                 sha_res = run_with_limits(
-                    ["git", "-C", self.workspace, "rev-parse", "HEAD"],
+                    [git_path, "-C", self.workspace, "rev-parse", "HEAD"],
                     timeout=10, cwd=self.workspace, capture_output=True, text=True,
                 )
                 sha = (sha_res.stdout or "").strip() if sha_res.returncode == 0 else ""
@@ -741,6 +1010,7 @@ class CodeIntelligence:
                 "error_msg": str(e)[:_AUDIT_ERR_MAX_CHARS],
                 "allow_destructive": allow_destructive,
             })
+            logger.warning(f"git_commit failed: {e}", exc_info=True)
             raise
 
     def parse_error(self, output: str):

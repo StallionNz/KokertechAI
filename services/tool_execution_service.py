@@ -81,7 +81,7 @@ class CommandPolicyGuard:
     # Blacklist patterns for destructive operations (case-insensitive regex)
     _DESTRUCTIVE_PATTERNS = [
         # Disk formatting and volume wipes
-        re.compile(r"\bformat\b(\s+[a-zA-Z]:)?", re.IGNORECASE),
+        re.compile(r"\bformat(?:\.com|\.exe)?\s+(?:[a-zA-Z]:|/[qQxXvVfFsS]\b)", re.IGNORECASE),
         re.compile(r"\bdiskpart\b", re.IGNORECASE),
         re.compile(r"\bclean\s+all\b", re.IGNORECASE),
         # Recursive directory removal on root or system drives
@@ -101,6 +101,8 @@ class CommandPolicyGuard:
         re.compile(r"\bStop-Process\b.*-Name\s+(csrss|lsass|smss|services|svchost)", re.IGNORECASE),
         # Fork bombs
         re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;:", re.IGNORECASE),
+        # Encoded PowerShell payload bypasses
+        re.compile(r"\b(?:powershell|pwsh)(?:\.exe)?\b.*\s-(?:e|ec|enc|encodedcommand)\s+[A-Za-z0-9+/=]{8,}", re.IGNORECASE),
     ]
 
     # Cautionary patterns (file modifications, installs, git state mutations)
@@ -139,6 +141,118 @@ class CommandPolicyGuard:
 
         return RiskLevel.SAFE, "Command passed security heuristic"
 
+    _DANGEROUS_PY_MODULES = frozenset({
+        "ctypes", "importlib", "pty", "winreg", "subprocess", "os", "shutil",
+        "runpy", "socket", "io", "_io", "pathlib", "webbrowser", "pickle",
+        "builtins", "sys", "urllib", "http", "posix", "nt", "_winapi", "msvcrt",
+    })
+    _DANGEROUS_PY_DUNDERS = frozenset({
+        "__builtins__", "__subclasses__", "__globals__", "__code__",
+        "__closure__", "__mro__", "__bases__", "__base__", "__class__",
+        "__dict__", "__import__", "__loader__", "__spec__",
+    })
+    _DANGEROUS_FIRST_CLASS_BUILTINS = frozenset({
+        "eval", "exec", "compile", "__import__", "open",
+        "getattr", "setattr", "delattr", "globals", "locals", "vars",
+    })
+    _UNAMBIGUOUS_DANGEROUS_ATTRS = frozenset({
+        "rmtree", "rmdir", "unlink", "write_text", "write_bytes",
+        "popen", "startfile", "check_output", "check_call",
+        "getoutput", "getstatusoutput", "run_path", "run_module",
+    })
+    _DANGEROUS_PY_NAMES = frozenset({
+        "rmtree", "system", "unlink", "remove", "rmdir", "write_text", "write_bytes",
+        "popen", "startfile", "check_output", "check_call",
+        "getoutput", "getstatusoutput", "run_path", "run_module",
+        "shutil.rmtree", "shutil.move", "shutil.copy", "shutil.copy2",
+        "shutil.copyfile", "shutil.copytree", "shutil.chown",
+        "shutil.make_archive", "shutil.unpack_archive",
+        "os.system", "os.popen", "os.startfile", "os.unlink", "os.remove",
+        "os.rmdir", "os.removedirs", "os.rename", "os.replace", "os.open",
+        "os.chmod", "os.chown", "os.kill", "os.fork",
+        "posix.system", "posix.popen", "nt.system", "nt.popen",
+        "Path.unlink", "Path.rmdir", "Path.write_text", "Path.write_bytes",
+        "pathlib.Path.unlink", "pathlib.Path.rmdir",
+        "pathlib.Path.write_text", "pathlib.Path.write_bytes",
+        "subprocess.Popen", "subprocess.call", "subprocess.run",
+        "subprocess.check_output", "subprocess.check_call",
+        "subprocess.getoutput", "subprocess.getstatusoutput",
+        "runpy.run_path", "runpy.run_module",
+        "io.open", "io.FileIO", "_io.open", "_io.FileIO",
+        "eval", "exec", "compile", "__import__", "importlib.import_module",
+        "import_module", "builtins.__import__", "builtins.open",
+        "builtins.eval", "builtins.exec", "builtins.compile",
+        "getattr", "setattr", "delattr", "globals", "locals", "vars",
+        "builtins.getattr", "builtins.setattr", "builtins.delattr",
+        "ctypes.CDLL", "ctypes.WinDLL", "ctypes.windll", "ctypes.cdll",
+    })
+    _DANGEROUS_PY_PREFIXES = (
+        "os.spawn", "os.exec", "posix.spawn", "posix.exec",
+        "shutil.copy", "pathlib.Path.write_", "Path.write_",
+    )
+    _ALLOWED_OPEN_READ_CHARS = frozenset("rbtU")
+
+    @classmethod
+    def _screen_open_call(cls, node: ast.Call) -> Optional[str]:
+        """Return a block reason if an open() call uses a write or non-constant mode."""
+        for arg in node.args:
+            if isinstance(arg, ast.Starred):
+                return "Prohibited dynamic starred argument in open() call"
+        mode_node = node.args[1] if len(node.args) >= 2 else None
+        for kw in node.keywords:
+            if kw.arg is None:
+                return "Prohibited dynamic **kwargs in open() call"
+            if kw.arg == "mode":
+                mode_node = kw.value
+        if mode_node is None:
+            return None
+        if not isinstance(mode_node, ast.Constant) or not isinstance(mode_node.value, str):
+            return "Prohibited non-constant file mode in open() call"
+        mode_val = mode_node.value
+        if not mode_val or any(ch not in cls._ALLOWED_OPEN_READ_CHARS for ch in mode_val):
+            return f"Prohibited file write mode '{mode_val}' in open() call"
+        return None
+
+    @classmethod
+    def _screen_call_node(cls, node: ast.Call, import_map: Dict[str, str]) -> Optional[str]:
+        """Inspect a single ast.Call node and return a block reason if dangerous."""
+        if isinstance(node.func, ast.Subscript):
+            return "Prohibited subscript call detected in Python AST"
+
+        resolved_names: set[str] = set()
+        if isinstance(node.func, ast.Name):
+            raw_id = node.func.id
+            resolved_names.add(raw_id)
+            if raw_id in import_map:
+                resolved_names.add(import_map[raw_id])
+            if raw_id == "open" or import_map.get(raw_id) in ("builtins.open", "io.open", "_io.open"):
+                open_err = cls._screen_open_call(node)
+                if open_err:
+                    return open_err
+        elif isinstance(node.func, ast.Attribute):
+            attr = node.func.attr
+            val = node.func.value
+            if isinstance(val, ast.Subscript):
+                return f"Prohibited subscript attribute call '.{attr}()' detected in Python AST"
+            if attr in cls._UNAMBIGUOUS_DANGEROUS_ATTRS or attr.startswith("write_"):
+                resolved_names.add(attr)
+            if isinstance(val, ast.Name):
+                mod_alias = val.id
+                mod_real = import_map.get(mod_alias, mod_alias)
+                resolved_names.add(f"{mod_alias}.{attr}")
+                resolved_names.add(f"{mod_real}.{attr}")
+
+        matched = resolved_names & cls._DANGEROUS_PY_NAMES
+        if not matched:
+            matched = {
+                name for name in resolved_names
+                if name.startswith(cls._DANGEROUS_PY_PREFIXES)
+            }
+        if matched:
+            call_label = sorted(matched, key=len, reverse=True)[0]
+            return f"Prohibited call '{call_label}' detected in Python AST"
+        return None
+
     @classmethod
     def screen_python_code(cls, code: str) -> Tuple[RiskLevel, str]:
         """Parse Python AST to inspect for prohibited dangerous operations."""
@@ -163,47 +277,51 @@ class CommandPolicyGuard:
                     asname = alias.asname or alias.name
                     import_map[asname] = f"{mod}.{alias.name}" if mod else alias.name
 
-        dangerous_names = {
-            "rmtree", "system", "unlink", "remove", "rmdir",
-            "shutil.rmtree", "os.system", "posix.system",
-            "os.unlink", "os.remove", "os.rmdir",
-            "Path.unlink", "Path.rmdir", "pathlib.Path.unlink", "pathlib.Path.rmdir",
-            "subprocess.Popen", "subprocess.call", "subprocess.run",
-            "eval", "exec", "__import__", "importlib.import_module",
-            "import_module", "builtins.__import__",
-            "builtins.eval", "builtins.exec",
+        # 1. Inspect AST nodes for dangerous dunders, calls, open() modes, and subscript traversal
+        direct_call_funcs = {
+            id(node.func)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
         }
-
         for node in ast.walk(tree):
-            # Check for direct calls to dangerous functions
+            if isinstance(node, ast.Name) and node.id in cls._DANGEROUS_PY_DUNDERS:
+                return (
+                    RiskLevel.DESTRUCTIVE,
+                    f"Prohibited dunder identifier '{node.id}' detected in Python AST",
+                )
+            if (
+                isinstance(node, ast.Name)
+                and isinstance(node.ctx, ast.Load)
+                and id(node) not in direct_call_funcs
+                and (
+                    node.id in cls._DANGEROUS_FIRST_CLASS_BUILTINS
+                    or import_map.get(node.id) in cls._DANGEROUS_PY_NAMES
+                )
+            ):
+                return (
+                    RiskLevel.DESTRUCTIVE,
+                    f"Prohibited indirect builtin reference '{node.id}' detected in Python AST",
+                )
+            if isinstance(node, ast.Attribute) and node.attr in cls._DANGEROUS_PY_DUNDERS:
+                return (
+                    RiskLevel.DESTRUCTIVE,
+                    f"Prohibited dunder attribute '{node.attr}' detected in Python AST",
+                )
             if isinstance(node, ast.Call):
-                resolved_names = set()
-                if isinstance(node.func, ast.Name):
-                    raw_id = node.func.id
-                    resolved_names.add(raw_id)
-                    if raw_id in import_map:
-                        resolved_names.add(import_map[raw_id])
-                elif isinstance(node.func, ast.Attribute):
-                    attr = node.func.attr
-                    # Unambiguous filesystem wipe methods are dangerous even without prefix
-                    if attr in {"rmtree", "rmdir", "unlink"}:
-                        resolved_names.add(attr)
-                    val = node.func.value
-                    if isinstance(val, ast.Name):
-                        mod_alias = val.id
-                        mod_real = import_map.get(mod_alias, mod_alias)
-                        resolved_names.add(f"{mod_alias}.{attr}")
-                        resolved_names.add(f"{mod_real}.{attr}")
+                call_err = cls._screen_call_node(node, import_map)
+                if call_err:
+                    return RiskLevel.DESTRUCTIVE, call_err
 
-                matched = resolved_names & dangerous_names
-                if matched:
-                    call_label = sorted(matched, key=len, reverse=True)[0]
-                    return (
-                        RiskLevel.DESTRUCTIVE,
-                        f"Prohibited call '{call_label}' detected in Python AST",
-                    )
+        # 2. Enforce dangerous stdlib module import blocklist (defense-in-depth)
+        for mod_target in import_map.values():
+            top_mod = mod_target.split(".", 1)[0]
+            if top_mod in cls._DANGEROUS_PY_MODULES:
+                return (
+                    RiskLevel.DESTRUCTIVE,
+                    f"Prohibited module import '{mod_target}' detected in Python AST",
+                )
 
-        # Also run regex screen over raw code for shell commands embedded in strings
+        # 3. Run regex screen over raw code for shell commands embedded in strings
         risk, reason = cls.screen_command(code)
         if risk == RiskLevel.DESTRUCTIVE:
             return risk, reason
@@ -537,30 +655,60 @@ class ToolExecutionService:
         # 2. Docker path if requested and enabled
         if use_docker and CONFIG.get("docker_sandbox_enabled", False):
             try:
-                from docker_sandbox import SandboxConfig, execute_code
-                cfg = SandboxConfig(timeout=timeout or 30, image=image)
-                docker_res = execute_code(code, config=cfg)
-                elapsed_ms = round((time.time() - t0) * 1000, 2)
-                return ToolExecutionResult(
-                    command=f"docker python {filename}",
-                    stdout=docker_res.stdout,
-                    stderr=docker_res.stderr,
-                    exit_code=docker_res.exit_code,
-                    duration_ms=elapsed_ms,
-                    status="success" if docker_res.exit_code == 0 else "error",
-                    sandboxed=True,
+                from docker_sandbox import (
+                    SandboxConfig,
+                    execute_code,
+                    is_allowed_docker_image,
+                    is_docker_available,
                 )
+                if not is_allowed_docker_image(image):
+                    err_msg = f"Docker image '{image}' is not in the allowed sandbox image allowlist."
+                    self.audit_log("script_blocked", {"reason": err_msg, "filename": filename})
+                    return ToolExecutionResult(
+                        command=f"docker python {filename}",
+                        status="policy_blocked",
+                        exit_code=-1,
+                        error_message=err_msg,
+                        sandboxed=True,
+                        duration_ms=round((time.time() - t0) * 1000, 2),
+                    )
+                if is_docker_available():
+                    cfg = SandboxConfig(timeout=timeout or 30, image=image)
+                    docker_res = execute_code(code, config=cfg)
+                    elapsed_ms = round((time.time() - t0) * 1000, 2)
+                    return ToolExecutionResult(
+                        command=f"docker python {filename}",
+                        stdout=docker_res.stdout,
+                        stderr=docker_res.stderr,
+                        exit_code=docker_res.exit_code,
+                        duration_ms=elapsed_ms,
+                        status="success" if docker_res.exit_code == 0 and not docker_res.error else "error",
+                        error_message=docker_res.error or None,
+                        sandboxed=True,
+                    )
+                logger.warning("Docker daemon unavailable; falling back to AST-screened local sandbox")
             except (ImportError, OSError, RuntimeError) as e:
                 logger.warning(f"Docker sandbox unavailable, falling back to local: {e}")
 
         # 3. Local isolated execution
+        import tempfile
         sanitized_name = os.path.basename(filename) or "temp_script.py"
+        if not sanitized_name.endswith(".py"):
+            sanitized_name += ".py"
         scratch_dir = os.path.join(self.workspace, "_scratch")
         os.makedirs(scratch_dir, exist_ok=True)
-        script_path = os.path.join(scratch_dir, sanitized_name)
+        script_path = ""
 
         try:
-            with open(script_path, "w", encoding="utf-8") as f:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                dir=scratch_dir,
+                prefix="exec_",
+                suffix=f"_{sanitized_name}",
+                delete=False,
+                encoding="utf-8",
+            ) as f:
+                script_path = f.name
                 f.write(code)
 
             import shutil
@@ -575,6 +723,7 @@ class ToolExecutionService:
                 memory_mb=memory_mb,
                 cwd=cwd or self.workspace,
                 allow_destructive=True,  # already screened above
+                enforce_containment=True,
             )
         finally:
             try:

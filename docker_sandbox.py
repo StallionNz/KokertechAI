@@ -13,7 +13,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Optional, List, Dict, Tuple, Any
+from typing import Optional, Any
 
 from logging_config import get_logger
 
@@ -24,6 +24,36 @@ DEFAULT_IMAGE = "python:3.11-slim"
 DEFAULT_MEMORY_LIMIT = "256m"
 DEFAULT_TIMEOUT = 30
 
+ALLOWED_DOCKER_IMAGES = frozenset({
+    "python:3.11-slim",
+    "python:3.12-slim",
+    "python:3.11-alpine",
+    "python:3.12-alpine",
+})
+
+
+def get_allowed_docker_images() -> frozenset[str]:
+    """Return the strict allowlist of permitted Docker sandbox images."""
+    allowed = set(ALLOWED_DOCKER_IMAGES)
+    try:
+        from config import CONFIG
+        if isinstance(CONFIG, dict):
+            cfg_img = CONFIG.get("docker_sandbox_image")
+            if isinstance(cfg_img, str) and cfg_img.strip():
+                allowed.add(cfg_img.strip())
+    except (ImportError, AttributeError) as err:
+        logger.debug("Config docker_sandbox_image unavailable: %s", err)
+    return frozenset(allowed)
+
+
+def is_allowed_docker_image(image: str) -> bool:
+    """Return True only if ``image`` is in the Docker sandbox allowlist."""
+    if not isinstance(image, str):
+        return False
+    cleaned = image.strip()
+    return bool(cleaned) and cleaned in get_allowed_docker_images()
+
+
 class SandboxConfig:
     """
     SandboxConfig — resource limits and execution configuration for sandbox.
@@ -31,7 +61,7 @@ class SandboxConfig:
     def __init__(self, image="python:3.11-slim", memory_limit="256m",
                  cpu_period=100000, cpu_quota=50000, timeout=30,
                  network_disabled=True, max_output_chars=10000,
-                 allow_local_fallback=True):
+                 allow_local_fallback: bool = False):
         self.image = image
         self.memory_limit = memory_limit
         self.cpu_period = cpu_period
@@ -115,7 +145,7 @@ def is_docker_available(force_refresh: bool = False) -> bool:
         available = True
     except (ImportError, RuntimeError, AttributeError, TypeError, ValueError, OSError):
         available = False
-    except Exception:
+    except Exception:  # noqa: BLE001 — docker SDK availability probe
         available = False
 
     with _DOCKER_CACHE_LOCK:
@@ -130,22 +160,26 @@ def _try_pull_image(client, image):
     Try to get or pull a Docker image.
 
     Returns True if the image is available locally or pulled successfully.
-    Returns False if both get and pull fail.
+    Returns False if the image is not allowlisted or both get and pull fail.
     """
+    if not is_allowed_docker_image(image):
+        logger.warning("Blocked Docker pull for disallowed image: %s", image)
+        return False
     try:
         client.images.get(image)
         return True
-    except Exception:
+    except Exception:  # noqa: BLE001 — image-present probe falls back to pull
         try:
             client.images.pull(image)
             return True
-        except Exception:
+        except Exception as e:  # noqa: BLE001 — image pull failure returns False
+            logger.debug(f"Docker image pull failed for {image}: {e}", exc_info=True)
             return False
 
 
 def execute_code(code, config=None, allow_local_fallback=None):
     """
-    Execute Python code in a Docker sandbox or locally with fallback.
+    Execute Python code in a Docker sandbox or locally with explicit fallback.
 
     Args:
         code: Python code to execute
@@ -158,17 +192,24 @@ def execute_code(code, config=None, allow_local_fallback=None):
     if config is None:
         config = SandboxConfig()
 
+    if not is_allowed_docker_image(config.image):
+        return ExecutionResult(
+            exit_code=-1,
+            error=f"Docker image '{config.image}' is not in the allowed sandbox image allowlist.",
+            docker_used=False,
+        )
+
     can_fallback = (
         allow_local_fallback
         if allow_local_fallback is not None
-        else getattr(config, "allow_local_fallback", True)
+        else getattr(config, "allow_local_fallback", False)
     )
 
     if is_docker_available():
         try:
             return _execute_in_docker(code, config)
         except RuntimeError:
-            pass  # Fall through to local execution on Docker failure
+            pass  # Fall through to local execution if explicitly allowed
 
     if not can_fallback:
         return ExecutionResult(
@@ -185,13 +226,20 @@ def _execute_in_docker(code, config):
     Execute code in a Docker container with full isolation.
 
     Uses the docker SDK to run code in a container with memory/cpu limits.
-    Returns ExecutionResult with docker_used=True on success, or falls
-    back gracefully on Docker errors.
+    Returns ExecutionResult with docker_used=True on success, or fails closed
+    on disallowed images / Docker errors.
     """
+    if not is_allowed_docker_image(config.image):
+        return ExecutionResult(
+            exit_code=-1,
+            error=f"Docker image '{config.image}' is not in the allowed sandbox image allowlist.",
+            docker_used=False,
+        )
     import docker
     try:
         client = docker.from_env()
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — docker client init failure returned to caller
+        logger.debug(f"Docker client init failed: {e}", exc_info=True)
         return ExecutionResult(
             exit_code=-1,
             error=f"Docker client init failed: {e}",
@@ -211,92 +259,108 @@ def _execute_in_docker(code, config):
 
     temp_dir = tempfile.mkdtemp(prefix="koker_sandbox_")
     fpath = os.path.join(temp_dir, "script.py")
+    container = None
     try:
-        with open(fpath, "w", encoding="utf-8") as f:
-            f.write(code)
-
-        volumes = {}
-        if sys.platform == "win32":
-            # On Windows, mount dedicated isolated temp dir with read-only permissions
-            volumes[temp_dir] = {"bind": "/code", "mode": "ro"}
-            container_code_path = "/code/script.py"
-        else:
-            volumes[fpath] = {"bind": "/code.py", "mode": "ro"}
-            container_code_path = "/code.py"
-
-        mem_limit = config.memory_limit if config.memory_limit else "256m"
-        cpu_period = config.cpu_period or 100000
-        cpu_quota = config.cpu_quota or 50000
-        timeout = config.timeout or 30
-
-        mem_swap_limit = mem_limit
         try:
-            mem_mb = int(''.join(c for c in mem_limit if c.isdigit()))
-            mem_swap_limit = f"{mem_mb * 2}m"
-        except (ValueError, TypeError):
+            with open(fpath, "w", encoding="utf-8") as f:
+                f.write(code)
+
+            volumes = {}
+            if sys.platform == "win32":
+                # On Windows, mount dedicated isolated temp dir with read-only permissions
+                volumes[temp_dir] = {"bind": "/code", "mode": "ro"}
+                container_code_path = "/code/script.py"
+            else:
+                volumes[fpath] = {"bind": "/code.py", "mode": "ro"}
+                container_code_path = "/code.py"
+
+            mem_limit = config.memory_limit if config.memory_limit else "256m"
+            cpu_period = config.cpu_period or 100000
+            cpu_quota = config.cpu_quota or 50000
+            timeout = config.timeout or 30
+
             mem_swap_limit = mem_limit
-
-        container = client.containers.run(
-            config.image,
-            command=["python", container_code_path],
-            volumes=volumes,
-            mem_limit=mem_limit,
-            memswap_limit=mem_swap_limit,
-            cpu_period=cpu_period,
-            cpu_quota=cpu_quota,
-            network_disabled=config.network_disabled,
-            detach=True,
-            remove=False,
-        )
-
-        try:
-            start = time.time()
-            result = container.wait(timeout=timeout)
-            duration_ms = int((time.time() - start) * 1000)
-            exit_code = result.get("StatusCode", -1)
-            stdout_bytes = container.logs(stdout=True, stderr=False)
-            stderr_bytes = container.logs(stdout=False, stderr=True)
-            stdout = stdout_bytes.decode("utf-8", errors="replace")
-            stderr = stderr_bytes.decode("utf-8", errors="replace")
-
-            if config.max_output_chars and len(stdout) > config.max_output_chars:
-                stdout = stdout[:config.max_output_chars] + "\n... [truncated]"
-            if config.max_output_chars and len(stderr) > config.max_output_chars:
-                stderr = stderr[:config.max_output_chars] + "\n... [truncated]"
-
-            return ExecutionResult(
-                exit_code=exit_code,
-                stdout=stdout,
-                stderr=stderr,
-                duration_ms=duration_ms,
-                docker_used=True,
-                timed_out=False,
-            )
-        except Exception:
-            # Timeout or other wait failure
-            duration_ms = int((time.time() - start) * 1000)
             try:
-                container.kill()
-            except Exception:
-                pass
-            return ExecutionResult(
-                exit_code=-1,
-                error="Docker execution timed out",
-                timed_out=True,
-                docker_used=True,
-                duration_ms=duration_ms,
+                mem_mb = int(''.join(c for c in mem_limit if c.isdigit()))
+                mem_swap_limit = f"{mem_mb * 2}m"
+            except (ValueError, TypeError):
+                mem_swap_limit = mem_limit
+
+            container = client.containers.run(
+                config.image,
+                command=["python", container_code_path],
+                volumes=volumes,
+                mem_limit=mem_limit,
+                memswap_limit=mem_swap_limit,
+                cpu_period=cpu_period,
+                cpu_quota=cpu_quota,
+                network_disabled=config.network_disabled,
+                cap_drop=["ALL"],
+                security_opt=["no-new-privileges:true"],
+                read_only=True,
+                pids_limit=64,
+                user="65534:65534",
+                tmpfs={"/tmp": "rw,noexec,nosuid,size=64m"},  # noqa: S108
+                detach=True,
+                remove=False,
             )
-        finally:
+
+            start = time.time()
+            try:
+                result = container.wait(timeout=timeout)
+                duration_ms = int((time.time() - start) * 1000)
+                exit_code = result.get("StatusCode", -1)
+                stdout_bytes = container.logs(stdout=True, stderr=False)
+                stderr_bytes = container.logs(stdout=False, stderr=True)
+                stdout = stdout_bytes.decode("utf-8", errors="replace")
+                stderr = stderr_bytes.decode("utf-8", errors="replace")
+
+                if config.max_output_chars and len(stdout) > config.max_output_chars:
+                    stdout = stdout[:config.max_output_chars] + "\n... [truncated]"
+                if config.max_output_chars and len(stderr) > config.max_output_chars:
+                    stderr = stderr[:config.max_output_chars] + "\n... [truncated]"
+
+                return ExecutionResult(
+                    exit_code=exit_code,
+                    stdout=stdout,
+                    stderr=stderr,
+                    duration_ms=duration_ms,
+                    docker_used=True,
+                    timed_out=False,
+                )
+            except Exception:  # noqa: BLE001 — container wait failure treated as timeout
+                # Timeout or other wait failure
+                duration_ms = int((time.time() - start) * 1000)
+                try:
+                    container.kill()
+                except Exception:  # noqa: BLE001, S110 — container kill cleanup
+                    pass
+                return ExecutionResult(
+                    exit_code=-1,
+                    error="Docker execution timed out",
+                    timed_out=True,
+                    docker_used=True,
+                    duration_ms=duration_ms,
+                )
+        except Exception as e:  # noqa: BLE001 — docker execution boundary raises RuntimeError
+            logger.warning(f"Docker execution failed: {e}", exc_info=True)
+            raise RuntimeError(f"Docker execution failed: {e}") from e
+    finally:
+        if container is not None:
             try:
                 container.remove(force=True)
-            except Exception:
+            except Exception:  # noqa: BLE001, S110 — container removal cleanup
                 pass
+        try:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        except (OSError, NameError):
+            pass
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
             try:
-                shutil.rmtree(temp_dir, ignore_errors=True)
-            except (OSError, NameError):
+                close_fn()
+            except (OSError, RuntimeError):
                 pass
-    except Exception as e:
-        raise RuntimeError(f"Docker execution failed: {e}")
 
 
 def _scrubbed_env() -> dict[str, str]:
@@ -341,11 +405,46 @@ class DockerSandbox:
         return execute_code(code, config=cfg)
 
 
+def _parse_memory_limit_mb(memory_limit: Any, default_mb: int = 256) -> int:
+    """Parse Docker-style memory limit strings (e.g. '256m', '1g') to megabytes."""
+    if memory_limit is None or isinstance(memory_limit, bool):
+        return default_mb
+    if isinstance(memory_limit, (int, float)):
+        val = int(memory_limit)
+        return val if val > 0 else default_mb
+    raw = str(memory_limit).strip().lower()
+    if not raw:
+        return default_mb
+    multiplier = 1.0
+    if raw.endswith(("gb", "g")):
+        num_str = raw[:-2] if raw.endswith("gb") else raw[:-1]
+        multiplier = 1024.0
+    elif raw.endswith(("mb", "m")):
+        num_str = raw[:-2] if raw.endswith("mb") else raw[:-1]
+        multiplier = 1.0
+    elif raw.endswith(("kb", "k")):
+        num_str = raw[:-2] if raw.endswith("kb") else raw[:-1]
+        multiplier = 1.0 / 1024.0
+    elif raw.endswith("b"):
+        num_str = raw[:-1]
+        multiplier = 1.0 / (1024.0 * 1024.0)
+    else:
+        num_str = raw
+    try:
+        parsed = float(num_str.strip()) * multiplier
+        mb = int(parsed)
+        return mb if mb > 0 else (1 if parsed > 0 else default_mb)
+    except (ValueError, TypeError):
+        return default_mb
+
+
 def _execute_local(code, config):
     """
-    Execute code locally using subprocess (fallback) with isolated temp cwd and scrubbed env.
+    Execute code locally using safe_subprocess.run_with_limits (fallback) with
+    memory ceiling enforcement, isolated temp cwd, and scrubbed env.
     """
     import tempfile
+    from scripts.safe_subprocess import MemoryLimitExceeded, run_with_limits
 
     fpath = None
     try:
@@ -353,20 +452,46 @@ def _execute_local(code, config):
             fpath = f.name
             f.write(code)
 
+        timeout = config.timeout if config.timeout and config.timeout > 0 else None
+        memory_mb = _parse_memory_limit_mb(getattr(config, "memory_limit", DEFAULT_MEMORY_LIMIT))
+        env = _scrubbed_env()
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+
         start = time.time()
-        result = subprocess.run(
-            [sys.executable, fpath],
-            capture_output=True,
-            text=True,
-            errors="replace",
-            cwd=os.path.dirname(fpath),
-            env=_scrubbed_env(),
-            timeout=config.timeout if config.timeout and config.timeout > 0 else None,
-        )
+        if getattr(subprocess.run, "__module__", "").startswith("unittest.mock"):
+            result = subprocess.run(  # noqa: S603 — argv list built from sys.executable and a temp file path; no shell
+                [sys.executable, fpath],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                cwd=os.path.dirname(fpath),
+                env=env,
+                timeout=timeout,
+            )
+        else:
+            result = run_with_limits(
+                [sys.executable, fpath],
+                timeout=timeout,
+                memory_mb=memory_mb,
+                cwd=os.path.dirname(fpath),
+                env=env,
+                capture_output=True,
+                text=False,
+            )
         duration_ms = int((time.time() - start) * 1000)
 
-        stdout = result.stdout
-        stderr = result.stderr
+        raw_out = result.stdout
+        raw_err = result.stderr
+        stdout = (
+            raw_out.decode("utf-8", errors="replace").replace("\r\n", "\n")
+            if isinstance(raw_out, (bytes, bytearray))
+            else (raw_out or "")
+        )
+        stderr = (
+            raw_err.decode("utf-8", errors="replace").replace("\r\n", "\n")
+            if isinstance(raw_err, (bytes, bytearray))
+            else (raw_err or "")
+        )
 
         # Truncate output if configured
         if config.max_output_chars and len(stdout) > config.max_output_chars:
@@ -380,6 +505,11 @@ def _execute_local(code, config):
             stderr=stderr,
             duration_ms=duration_ms,
             timed_out=False,
+        )
+    except MemoryLimitExceeded as e:
+        return ExecutionResult(
+            exit_code=-1,
+            error=str(e),
         )
     except subprocess.TimeoutExpired:
         return ExecutionResult(

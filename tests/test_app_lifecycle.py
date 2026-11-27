@@ -10,8 +10,8 @@ NOTE: Historical cross-file QApplication singleton issue (conftest.py) — now r
         pytest test_app_lifecycle.py
 """
 
-import os, sys, threading, unittest
-from unittest.mock import MagicMock, patch, call, PropertyMock
+import os, threading, unittest
+from unittest.mock import MagicMock, patch, PropertyMock
 import pytest
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QMessageBox
@@ -1129,7 +1129,6 @@ class TestChatHistoryDebounce(unittest.TestCase):
         other debounce tests bypass the actual timer fire path with
         ``_flush_chat_history_save()`` for speed and determinism.
         """
-        import time
         from PyQt6.QtWidgets import QApplication
         # Wrap _save_chat_history so we can assert call count while
         # preserving the real implementation (file gets written)
@@ -1463,8 +1462,8 @@ class TestChatHistoryBadge(unittest.TestCase):
     def test_badge_uses_neutral_gray_when_off(self):
         with patch.dict("config.CONFIG", {"chat_history_enabled": False}):
             self.lc._update_chat_history_badge()
-        # Neutral gray doesn't compete with other status indicators visually
-        self.assertIn("#6B7280", self.lc.chat_history_badge.styleSheet())
+        # WCAG 2.2 AA neutral gray doesn't compete with other status indicators visually
+        self.assertIn("#9CA3AF", self.lc.chat_history_badge.styleSheet())
 
     def test_badge_is_visible_after_update(self):
         """Privacy-conscious users should always see the current state."""
@@ -1562,6 +1561,16 @@ class TestChatHistoryReactiveToggle(unittest.TestCase):
         self.lc._clear_chat_history = types.MethodType(
             AppLifecycleMixin._clear_chat_history, self.lc
         )
+        # The toggle persists through the shared failure-indicator helpers
+        # (same mixin in production) — graft them so the grafted method can
+        # resolve them on this stand-in instance.
+        for _helper in (
+            "_persist_settings", "_show_save_failure", "_clear_save_failure",
+        ):
+            setattr(
+                self.lc, _helper,
+                types.MethodType(getattr(SettingsTabMixin, _helper), self.lc),
+            )
         # Wire the minimal attributes the handler needs.
         self.lc.log_to_audit = MagicMock()
         self.lc.chat_history_badge = QLabel()
@@ -1973,11 +1982,10 @@ class TestChatHistorySaveBadge(unittest.TestCase):
         starting a new one (or hiding immediately)."""
         self.lc._show_save_badge()
         self.lc._hide_save_badge(fade=True)  # Start fade #1
-        anim1 = self.lc._save_badge_fade_anim
         # Hide again immediately — should stop the in-flight animation
         self.lc._hide_save_badge(fade=False)
-        # anim1 should have been stopped (can't easily verify state, but
-        # the second hide should have completed without error)
+        # The in-flight animation should have been stopped; the second hide
+        # must complete without error.
         self.assertTrue(self._badge().isHidden())  # now hidden
 
     # ── Wiring into the debounce flow ──
@@ -2417,7 +2425,7 @@ class TestChatHistoryCrossFileIsolation(unittest.TestCase):
             w.show()
             windows.append(w)
         timers = []
-        for i in range(3):
+        for _ in range(3):
             t = QTimer()
             t.setInterval(60_000)  # 60s - never fires during the test
             t.start()
@@ -2457,32 +2465,40 @@ class TestChatHistoryCrossFileIsolation(unittest.TestCase):
         self.assertIsInstance(plugin_registry.registry.execute_command, _MM,
             'plugin_registry.execute_command was not patched - heavy setup is broken')
         try:
+            from PyQt6.QtCore import QEvent
+            anim.stop()
+            anim.setTargetObject(None)
+            anim.deleteLater()
+            anim = None
             for t in timers:
                 t.stop(); t.deleteLater()
+            timers.clear()
             for w in windows:
-                w.deleteLater()
-            anim.stop(); anim.deleteLater()
+                w.hide(); w.deleteLater()
+            windows.clear()
             for pp in prior_patches:
                 pp.stop()
-            for _ in range(20):
+            prior_patches.clear()
+            for _ in range(5):
                 app.processEvents()
-            try: app.sendPostedEvents()
-            except Exception: pass
+            try: QApplication.sendPostedEvents(None, int(QEvent.Type.DeferredDelete))
+            except Exception: pass  # noqa: S110 — cleanup is best-effort; the assertions are the check
             gc.collect()
             self._sp(); self._sw(); self._sd(); self._sb(); self._sr(); self._ss()
         finally:
+            if anim is not None:
+                try: anim.stop(); anim.setTargetObject(None); anim.deleteLater()
+                except Exception: pass  # noqa: S110 — cleanup is best-effort; the assertions are the check
             for t in timers:
-                try: t.stop()
-                except Exception: pass
+                try: t.stop(); t.deleteLater()
+                except Exception: pass  # noqa: S110 — cleanup is best-effort; the assertions are the check
             for w in windows:
                 try: w.deleteLater()
-                except Exception: pass
-            try: anim.stop()
-            except Exception: pass
+                except Exception: pass  # noqa: S110 — cleanup is best-effort; the assertions are the check
             for pp in prior_patches:
                 try: pp.stop()
-                except Exception: pass
-            for _ in range(10):
+                except Exception: pass  # noqa: S110 — cleanup is best-effort; the assertions are the check
+            for _ in range(5):
                 try: app.processEvents()
                 except Exception: break
             gc.collect()
@@ -2535,13 +2551,13 @@ class TestChatHistoryCrossFileIsolation(unittest.TestCase):
             self.assertIn('ON', badge.text()); self.assertIn('#10B981', badge.styleSheet())
         finally:
             try: badge.deleteLater()
-            except Exception: pass
+            except Exception: pass  # noqa: S110 — cleanup is best-effort; the assertions are the check
     def _sr(self):
         import types
         from PyQt6.QtWidgets import QLabel
         from app_ui import AppUIMixin
         from tabs.settings_tab import SettingsTabMixin
-        lc = self._ml(); lc._update_chat_history_badge = types.MethodType(AppUIMixin._update_chat_history_badge, lc); lc._on_chat_history_toggle = types.MethodType(SettingsTabMixin._on_chat_history_toggle, lc); lc.log_to_audit = MagicMock()
+        lc = self._ml(); lc._update_chat_history_badge = types.MethodType(AppUIMixin._update_chat_history_badge, lc); lc._on_chat_history_toggle = types.MethodType(SettingsTabMixin._on_chat_history_toggle, lc); lc._persist_settings = types.MethodType(SettingsTabMixin._persist_settings, lc); lc._clear_save_failure = types.MethodType(SettingsTabMixin._clear_save_failure, lc); lc.log_to_audit = MagicMock()
         badge = QLabel(); lc.chat_history_badge = badge
         try:
             with patch('tabs.settings_tab.save_settings'): lc._on_chat_history_toggle(True)
@@ -2549,7 +2565,7 @@ class TestChatHistoryCrossFileIsolation(unittest.TestCase):
             self.assertTrue(CONFIG.get('chat_history_enabled')); self.assertIn('ON', badge.text())
         finally:
             try: badge.deleteLater()
-            except Exception: pass
+            except Exception: pass  # noqa: S110 — cleanup is best-effort; the assertions are the check
     def _ss(self):
         from PyQt6.QtWidgets import QTextEdit
         lc = self._ml(); cd = QTextEdit(); cd.resize(400, 300); lc.chat_display = cd
@@ -2563,9 +2579,9 @@ class TestChatHistoryCrossFileIsolation(unittest.TestCase):
             badge = getattr(lc, 'chat_history_save_badge', None)
             if badge is not None:
                 try: badge.deleteLater()
-                except Exception: pass
+                except Exception: pass  # noqa: S110 — cleanup is best-effort; the assertions are the check
             try: cd.deleteLater()
-            except Exception: pass
+            except Exception: pass  # noqa: S110 — cleanup is best-effort; the assertions are the check
 
 
 class TestAppLifecycleErrorCallbacks(unittest.TestCase):
@@ -2576,16 +2592,15 @@ class TestAppLifecycleErrorCallbacks(unittest.TestCase):
         lc.log_to_audit = MagicMock()
         lc._last_code_block = "print(1)"
 
-        with patch("docker_sandbox.execute_code", side_effect=RuntimeError("Docker crashed")), \
+        with patch("docker_sandbox.is_docker_available", return_value=True), \
+             patch("docker_sandbox.execute_code", side_effect=RuntimeError("Docker crashed")), \
              patch("threading.Thread") as mock_thread, \
-             patch("PyQt6.QtCore.QTimer.singleShot") as mock_single_shot:
+             patch("utils.qt_dispatch.run_on_main_thread", side_effect=lambda fn: fn()):
             def run_sync(target=None, **kwargs):
                 target()
                 return MagicMock()
             mock_thread.side_effect = run_sync
             lc._action_run_code_block()
-            callback = mock_single_shot.call_args[0][1]
-            callback()
             self.assertTrue(any("❌ Sandbox execution failed: Docker crashed" in str(c) for c in lc.chat_display.append.call_args_list))
 
     def test_handle_ab_test_exception_callback(self):
@@ -2598,15 +2613,12 @@ class TestAppLifecycleErrorCallbacks(unittest.TestCase):
         lc.controller.process_input_with_personas.side_effect = RuntimeError("AB test model timeout")
 
         with patch("threading.Thread") as mock_thread, \
-             patch("PyQt6.QtCore.QTimer.singleShot") as mock_single_shot:
+             patch("utils.qt_dispatch.run_on_main_thread", side_effect=lambda fn: fn()):
             def run_sync(target=None, **kwargs):
                 target()
                 return MagicMock()
             mock_thread.side_effect = run_sync
             lc._action_send_ab_test("prompt", "a", "b")
-            for call in mock_single_shot.call_args_list:
-                fn = call[0][1]
-                fn()
             self.assertTrue(any("❌ A/B test failed: AB test model timeout" in str(c) for c in lc.chat_display.append.call_args_list))
 
 
@@ -2642,3 +2654,182 @@ class TestAppLifecycleErrorCallbacks(unittest.TestCase):
             prewarm_fn()
             mock_provider.health_check.assert_called_once_with(run_benchmark=True)
             self.assertTrue(any("✅ Model pre-warmed" in str(c) for c in lc._safe_emit_audit.call_args_list))
+
+
+class TestAppLifecycleHardeningAndPerf(unittest.TestCase):
+    """Regression tests for Track 4 security, teardown, and async perf fixes."""
+
+    def test_load_chat_history_sanitizes_malicious_html(self):
+        tmpdir = tempfile.mkdtemp(prefix="chat_san_")
+        try:
+            data_dir = os.path.join(tmpdir, "data")
+            os.makedirs(data_dir, exist_ok=True)
+            hist_path = os.path.join(data_dir, "chat_history.json")
+            malicious = (
+                "<p style='color:#3B82F6;'>Safe</p>"
+                "<script>alert(1)</script>"
+                "<a href='file:///C:/Windows/System32/calc.exe'>Run</a>"
+                "<img src='http://attacker.invalid/x.png' onerror='alert(2)'>"
+            )
+            with open(hist_path, "w", encoding="utf-8") as f:
+                json.dump({"html": malicious}, f)
+
+            lc = _mk()
+            with patch("app_lifecycle.WORKSPACE_DIR", tmpdir), \
+                 patch.dict("config.CONFIG", {"chat_history_enabled": True, "freeform_mode": False, "mock_mode": False}, clear=False):
+                lc._load_chat_history()
+
+            lc.chat_display.setHtml.assert_called_once()
+            rendered = lc.chat_display.setHtml.call_args[0][0]
+            self.assertIn("Safe", rendered)
+            self.assertNotIn("<script", rendered.lower())
+            self.assertNotIn("file:///", rendered.lower())
+            self.assertNotIn("onerror", rendered.lower())
+            self.assertNotIn("<img", rendered.lower())
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def test_startup_api_cmd_blocks_disallowed_commands_and_allows_uvicorn(self):
+        from app_lifecycle import _validate_api_cmd_args
+        with self.assertRaises(ValueError):
+            _validate_api_cmd_args(["powershell", "-NoP", "-c", "whoami"])
+        with self.assertRaises(ValueError):
+            _validate_api_cmd_args(["python", "-c", "print(1)"])
+        with self.assertRaises(ValueError):
+            _validate_api_cmd_args(["lms", "serve", "&&", "calc"])
+        self.assertEqual(_validate_api_cmd_args(["lms", "serve"]), ["lms", "serve"])
+        self.assertEqual(
+            _validate_api_cmd_args(["python", "-m", "uvicorn", "kokerpro_fastapi:app"]),
+            ["python", "-m", "uvicorn", "kokerpro_fastapi:app"],
+        )
+
+    def test_update_vram_non_blocking_with_slow_probe(self):
+        import time as _t
+        lc = _mk()
+        done_ev = threading.Event()
+
+        def _slow_vram():
+            _t.sleep(0.35)
+            done_ev.set()
+            return 1024
+
+        lc.controller.get_vram_usage = _slow_vram
+        t0 = _t.perf_counter()
+        lc.update_vram()
+        elapsed_ms = (_t.perf_counter() - t0) * 1000.0
+        self.assertLess(elapsed_ms, 50.0, f"update_vram blocked UI thread for {elapsed_ms:.1f}ms")
+        self.assertTrue(done_ev.wait(timeout=2.0))
+
+    def test_consolidation_and_daily_summary_do_not_block_main_thread(self):
+        import time as _t
+        lc = _mk()
+        lc.file_logger = MagicMock()
+        lc.log_to_audit = MagicMock()
+        ev1 = threading.Event()
+        ev2 = threading.Event()
+
+        def _slow_consolidate(**kwargs):
+            _t.sleep(0.35)
+            ev1.set()
+            return 2
+
+        def _slow_daily(**kwargs):
+            _t.sleep(0.35)
+            ev2.set()
+            return 1
+
+        mock_mv = MagicMock()
+        mock_mv.consolidate_episodic = _slow_consolidate
+        mock_mv.generate_daily_summary = _slow_daily
+        with patch.dict("sys.modules", {"memory_vault": mock_mv}):
+            t0 = _t.perf_counter()
+            lc._run_consolidation()
+            t1 = (_t.perf_counter() - t0) * 1000.0
+            t2 = _t.perf_counter()
+            lc._run_daily_summary_check()
+            t3 = (_t.perf_counter() - t2) * 1000.0
+
+        self.assertLess(t1, 200.0, f"_run_consolidation blocked for {t1:.1f}ms")
+        self.assertLess(t3, 200.0, f"_run_daily_summary_check blocked for {t3:.1f}ms")
+        self.assertTrue(ev1.wait(timeout=2.0))
+        self.assertTrue(ev2.wait(timeout=2.0))
+
+    def test_ab_test_result_escapes_html_special_chars(self):
+        lc = _mk()
+        for attr in (
+            "ab_vote_label", "btn_ab_vote_a", "btn_ab_vote_b",
+            "btn_ab_vote_tie", "btn_ab_vote_skip", "ab_vote_bar",
+        ):
+            setattr(lc, attr, MagicMock())
+        with patch("memory_vault.get_recent_persona_votes", return_value=[]):
+            result = {
+                "prompt": "test",
+                "vote_id": -1,
+                "response_a": {"final": "std::vector<int> & <script>x</script>"},
+                "response_b": {"final": "<b>bold</b> & 'quoted'"},
+            }
+            lc._handle_ab_test_result(result, "You are <A>.", "You are \"B\".")
+        appended = lc.chat_display.append.call_args[0][0]
+        self.assertIn("std::vector&lt;int&gt; &amp; &lt;script&gt;x&lt;/script&gt;", appended)
+        self.assertIn("&lt;b&gt;bold&lt;/b&gt; &amp; &#x27;quoted&#x27;", appended)
+        self.assertIn("Persona A: &lt;A&gt;", appended)
+        self.assertIn("Persona B: &quot;B&quot;", appended)
+
+    def test_action_wipe_memory_confirmation_cancel_and_yes(self):
+        from PyQt6.QtWidgets import QMessageBox
+        lc = _mk()
+        lc.controller.wipe_memory = MagicMock()
+        lc.chat_display.toPlainText.return_value = ""
+        with patch("app_lifecycle.QMessageBox.question", return_value=QMessageBox.StandardButton.Cancel) as mock_q:
+            lc.action_wipe_memory()
+        mock_q.assert_called_once()
+        lc.controller.wipe_memory.assert_not_called()
+        lc.chat_display.clear.assert_not_called()
+
+        with patch("app_lifecycle.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes) as mock_q:
+            lc.action_wipe_memory()
+        mock_q.assert_called_once()
+        lc.controller.wipe_memory.assert_called_once()
+        lc.chat_display.clear.assert_called_once()
+
+    def test_progress_tab_unmounted_signal_handlers_do_not_crash(self):
+        from tabs.progress_tab import ProgressTabMixin
+        from PyQt6.QtCore import QObject
+
+        class _Unmounted(ProgressTabMixin, QObject):
+            pass
+
+        obj = _Unmounted()
+        obj._on_pipeline_update(1, 5, "STEP 1/5: test")
+        obj._on_rag_update({"phase": "decompose", "message": "testing"})
+        obj._on_tool_call("SEARCH_WEB", "running", "query")
+
+    def test_close_event_closes_mcp_connections_under_lock(self):
+        from app_lifecycle import AppLifecycleMixin
+        lc = AppLifecycleMixin()
+        lc._shutting_down = False
+        lc.active_threads = []
+        lc.controller = MagicMock()
+        lc.controller.api_process = None
+        lc.file_logger = MagicMock()
+        lc.file_logger.log_path = None
+        lc.log_to_audit = MagicMock()
+        lc._stop_wake_listener = MagicMock()
+        lc._save_window_geometry = MagicMock()
+        lc._hide_typing_indicator = MagicMock()
+        lc._hide_progress_panel = MagicMock()
+        lc._suppress_quit = True
+
+        conn = MagicMock()
+        conn.enabled = True
+        mock_mcp = MagicMock()
+        mock_mcp._lock = threading.RLock()
+        mock_mcp.servers = {"srv1": conn}
+
+        with patch("mcp_client.get_mcp_client", return_value=mock_mcp), \
+             patch("memory_vault.consolidate_episodic", return_value=0), \
+             patch("memory_vault.start_new_session"):
+            lc.closeEvent(MagicMock())
+
+        self.assertFalse(conn.enabled)
+        conn.close.assert_called_once()

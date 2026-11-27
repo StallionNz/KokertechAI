@@ -1,6 +1,9 @@
 import os
 
 from config import WORKSPACE_DIR, is_within_workspace
+from logging_config import get_logger
+
+logger = get_logger(name="ReadPDF")
 
 PLUGIN_METADATA = {
     "name": "Read PDF",
@@ -31,10 +34,14 @@ def execute(intent_json):
     if not raw_path:
         return "❌ Missing 'path'."
 
-    full_path = os.path.abspath(os.path.join(WORKSPACE_DIR, raw_path.lstrip("\\/")))
+    full_path = os.path.abspath(os.path.join(WORKSPACE_DIR, str(raw_path).lstrip("\\/")))
+    real_path = os.path.realpath(full_path)
+    from config import is_secret_workspace_path
 
-    if not is_within_workspace(full_path, WORKSPACE_DIR):
+    if not is_within_workspace(full_path, WORKSPACE_DIR) or not is_within_workspace(real_path, WORKSPACE_DIR):
         return "❌ Security Exception: Target path is outside the strictly enforced workspace."
+    if is_secret_workspace_path(full_path, WORKSPACE_DIR) or is_secret_workspace_path(real_path, WORKSPACE_DIR):
+        return f"❌ Security Exception: Reading secret or sensitive path '{raw_path}' is forbidden."
 
     if not os.path.exists(full_path):
         return f"❌ File not found: {full_path}"
@@ -59,5 +66,6 @@ def execute(intent_json):
             text = text[:3000] + "\n...[TRUNCATED TO PROTECT VRAM]"
 
         return f"✅ Read PDF ({full_path}):\n{text}"
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — PDF read boundary returned to caller
+        logger.warning(f"PDF read failed for {full_path}: {e}", exc_info=True)
         return f"❌ PDF read error: {str(e)}"

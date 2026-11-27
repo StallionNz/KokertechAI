@@ -24,6 +24,7 @@ Exit codes:
   2   pre-flight error (manifest missing, scratch-dir conflict, etc.)
 """
 import argparse
+import os
 import shutil
 import subprocess
 import sys
@@ -41,8 +42,9 @@ if str(_PROJECT_ROOT) not in sys.path:
 from scripts.safe_subprocess import run_with_limits, MemoryLimitExceeded
 from config import CONFIG
 
-PROJECT_ROOT = Path(r"C:\KokertechAI")
-SCRIPTS_DIR = PROJECT_ROOT / "scripts"
+_ENV_WS = os.environ.get("KOKERTECH_WORKSPACE_DIR", "").strip()
+PROJECT_ROOT = Path(_ENV_WS) if _ENV_WS else _PROJECT_ROOT
+SCRIPTS_DIR = _PROJECT_ROOT / "scripts"
 BACKUPS_DIR = PROJECT_ROOT / "Backups"
 
 

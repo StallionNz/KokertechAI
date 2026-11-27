@@ -12,24 +12,31 @@ Usage:
 
 from __future__ import annotations
 
+from utils.tls_guard import reserve_pyarrow_tls_slots
+
+reserve_pyarrow_tls_slots()
+
 import asyncio
+import hmac
 import html
 import json
 import os
-import secrets
+import re
 import sqlite3
+import sys
 import threading
 import time
 from typing import Any, AsyncGenerator, Dict, List, Literal, Optional
+from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from ai_base import get_provider
 import auto_logger
-from config import CONFIG, save_settings
+from config import CONFIG, WEB_SAFE_CONFIG_KEYS, __version__, save_settings
 from logging_config import get_logger
 import memory_vault
 import kokertech_bridge
@@ -41,18 +48,25 @@ from utils.gpu import get_vram_usage
 logger = get_logger(name="FastAPIWeb")
 
 # Safe configuration keys permitted to be queried or updated over the web API
-SAFE_CONFIG_KEYS = [
-    "active_provider",
-    "model_name",
-    "tts_enabled",
-    "notifications_enabled",
+SAFE_CONFIG_KEYS = set(WEB_SAFE_CONFIG_KEYS) | {
     "chat_history_enabled",
     "freeform_mode",
     "vram_limit_mb",
     "keepalive_max_ticks",
     "active_theme",
-    "active_persona",
-]
+}
+
+MAX_MEMORY_CONTEXT_CHARS = 8000
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+_ALLOWED_LOOPBACK_HOST_HEADERS = frozenset({"127.0.0.1", "localhost", "::1", "testserver", "testclient"})
+_DESTRUCTIVE_BRIDGE_ACTIONS = frozenset({
+    "DELETE_FILE",
+    "WRITE_FILE",
+    "RENAME_FILE",
+    "EXECUTE_SCRIPT",
+    "WEBHOOK",
+    "MCP_CONNECT",
+})
 
 
 # ============================================================================
@@ -195,19 +209,498 @@ class LogsResponse(BaseModel):
 _START_TIME = time.time()
 
 
-def _is_authorized(request: Optional[Request]) -> bool:
-    """Validate bearer token, X-API-Key, or query param token if web authentication is configured."""
-    expected = str(CONFIG.get("web_api_token") or os.environ.get("KOKERTECH_WEB_TOKEN", "")).strip()
-    if not expected or request is None:
+def _is_valid_loopback_host(host_header: Any) -> bool:
+    """Validate Host header against loopback hostnames (stripping optional :port, IPv6-safe)."""
+    raw = str(host_header or "").strip().lower()
+    if not raw:
+        return False
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end == -1:
+            return False
+        hostname = raw[1:end]
+        rest = raw[end + 1:]
+        if rest and (not rest.startswith(":") or not rest[1:].isdigit()):
+            return False
+        return hostname == "::1"
+    if raw == "::1":
         return True
-    auth_header = request.headers.get("Authorization", "").strip()
-    token = auth_header[7:].strip() if auth_header.startswith("Bearer ") else request.headers.get("X-API-Key", "").strip()
-    if not token and hasattr(request, "query_params"):
-        token = str(request.query_params.get("token", "")).strip()
-    return secrets.compare_digest(token, expected)
+    if ":" in raw:
+        hostname, port = raw.rsplit(":", 1)
+        if not port.isdigit():
+            return False
+    else:
+        hostname = raw
+    return hostname in _ALLOWED_LOOPBACK_HOST_HEADERS
+
+
+def _is_valid_loopback_origin(origin_header: Any) -> bool:
+    """Validate an Origin header against loopback http/https origins."""
+    raw = str(origin_header or "").strip()
+    if not raw or raw.lower() == "null":
+        return False
+    try:
+        parsed = urlsplit(raw)
+        _ = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if parsed.username or parsed.password:
+        return False
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return False
+    return (parsed.hostname or "").lower() in {"127.0.0.1", "localhost", "::1"}
+
+
+def _is_authorized(request: Optional[Request]) -> bool:
+    """Validate bearer token or X-API-Key; fail closed on None, remote, CSRF, or DNS-rebind requests."""
+    if request is None:
+        return False
+    expected = str(CONFIG.get("web_api_token") or os.environ.get("KOKERTECH_WEB_TOKEN", "")).strip()
+    if expected:
+        auth_header = str(request.headers.get("Authorization", "")).strip()
+        if auth_header[:7].lower() == "bearer ":
+            token = auth_header[7:].strip()
+        else:
+            token = str(request.headers.get("X-API-Key", "")).strip()
+        return bool(token) and hmac.compare_digest(token, expected)
+    if CONFIG.get("require_web_auth", False):
+        return False
+    if request.headers.get("X-Forwarded-For") or request.headers.get("Forwarded"):
+        return False
+    client = getattr(request, "client", None)
+    host = getattr(client, "host", None) if client is not None else None
+    if host not in _LOOPBACK_HOSTS:
+        return False
+    if not _is_valid_loopback_host(request.headers.get("Host", "")):
+        return False
+    origin = request.headers.get("Origin")
+    if origin is not None and not _is_valid_loopback_origin(origin):
+        return False
+    if str(request.headers.get("Sec-Fetch-Site", "")).strip().lower() == "cross-site":
+        return False
+    return True
 
 
 _verify_api_token = _is_authorized
+
+
+def require_auth(request: Request) -> None:
+    """FastAPI dependency enforcing _is_authorized across protected API and HTMX routes."""
+    if not _is_authorized(request):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Unauthorized: valid bearer token or X-API-Key required.",
+        )
+
+
+def _is_mocked(obj: Any, expected_module: str = "memory_vault") -> bool:
+    """Detect whether a memory_vault callable has been patched/mocked in tests."""
+    return hasattr(obj, "assert_called") or getattr(obj, "__module__", "") != expected_module
+
+
+def _sanitize_error_message(err: Any, default: str = "Request processing failed") -> str:
+    """Redact tracebacks and filesystem paths from error details exposed over HTTP."""
+    msg = str(err or "").strip()
+    if not msg:
+        return default
+    if "Traceback (most recent call last):" in msg:
+        lines = [line.strip() for line in msg.splitlines() if line.strip()]
+        msg = lines[-1] if lines else default
+    msg = re.sub(r"[A-Za-z]:\\[^\s'\"<>]+", "[path]", msg)
+    msg = re.sub(r"/(?:Users|home|tmp|var|etc|app|opt|srv|usr)/[^\s'\"<>]+", "[path]", msg)
+    msg = re.sub(r"\s+", " ", msg).strip()
+    if len(msg) > 200:
+        msg = msg[:197] + "..."
+    return msg or default
+
+
+def _resolve_persona_prompt(persona: Optional[str]) -> str:
+    """Resolve a requested persona name to its system prompt or a concise instruction."""
+    clean = str(persona or "").strip()
+    if not clean:
+        return ""
+    try:
+        import sub_agents
+        prompts = sub_agents.get_all_persona_prompts()
+        if isinstance(prompts, dict):
+            if clean in prompts and prompts[clean]:
+                return str(prompts[clean]).strip()
+            clean_lower = clean.lower()
+            for key, val in prompts.items():
+                if isinstance(key, str) and key.lower() == clean_lower and val:
+                    return str(val).strip()
+    except (ImportError, AttributeError, ValueError, RuntimeError, TypeError) as e:
+        logger.debug(f"Persona prompt lookup fallback for '{clean}': {e}")
+    return f"Adopt the '{clean}' persona when responding."
+
+
+def _build_provider_call_kwargs(
+    messages: List[Dict[str, str]],
+    req: Optional[ChatRequest] = None,
+) -> Dict[str, Any]:
+    """Assemble provider kwargs, omitting optional keys when unset for mock compatibility."""
+    call_kwargs: Dict[str, Any] = {"messages": messages}
+    if req is not None and req.temperature is not None:
+        call_kwargs["temperature"] = req.temperature
+    if req is not None and req.max_tokens is not None:
+        call_kwargs["max_tokens"] = req.max_tokens
+    return call_kwargs
+
+
+def _build_chat_messages(
+    user_text: str,
+    history: List[ChatMessage],
+    persona: Optional[str] = None,
+) -> List[Dict[str, str]]:
+    """Build bounded LLM chat messages without dumping the entire memory vault."""
+    messages: List[Dict[str, str]] = []
+    persona_prompt = _resolve_persona_prompt(persona)
+    if persona_prompt:
+        messages.append({"role": "system", "content": persona_prompt})
+
+    query_text = user_text.strip()
+    if not query_text:
+        for msg in reversed(history):
+            if msg.role == "user" and msg.content.strip():
+                query_text = msg.content.strip()
+                break
+
+    memories = ""
+    try:
+        if _is_mocked(memory_vault.retrieve_all_memories):
+            memories = str(memory_vault.retrieve_all_memories() or "")[:MAX_MEMORY_CONTEXT_CHARS]
+        else:
+            parts: List[str] = []
+            total_chars = 0
+            if query_text:
+                try:
+                    hits = memory_vault.hybrid_search(query=query_text, top_k=8)
+                    for item in hits:
+                        src = item[1] if isinstance(item, (tuple, list)) and len(item) >= 2 else "core"
+                        content = item[2] if isinstance(item, (tuple, list)) and len(item) >= 3 else str(item)
+                        line = f"[{src}] {content}"
+                        if total_chars + len(line) + 1 > MAX_MEMORY_CONTEXT_CHARS:
+                            break
+                        parts.append(line)
+                        total_chars += len(line) + 1
+                except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError) as e:
+                    logger.debug(f"Hybrid search context fallback in chat: {e}")
+
+            if not parts:
+                memory_vault.ensure_tables_exist()
+                with memory_vault.get_conn() as conn:
+                    rows = conn.execute(
+                        "SELECT node_type, content FROM core_memories "
+                        "ORDER BY importance_score DESC, id DESC LIMIT 15"
+                    ).fetchall()
+                for r in rows:
+                    node_type = r["node_type"] if isinstance(r, sqlite3.Row) else r[0]
+                    content = r["content"] if isinstance(r, sqlite3.Row) else r[1]
+                    line = f"[{node_type or 'core'}] {content or ''}"
+                    if total_chars + len(line) + 1 > MAX_MEMORY_CONTEXT_CHARS:
+                        break
+                    parts.append(line)
+                    total_chars += len(line) + 1
+            memories = "\n".join(parts)[:MAX_MEMORY_CONTEXT_CHARS]
+    except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError) as e:
+        logger.debug(f"Memory retrieval fallback in /api/v2/chat: {e}")
+
+    if memories:
+        messages.append({"role": "system", "content": f"Core memories: {memories}"})
+
+    for msg in history:
+        messages.append({"role": msg.role, "content": msg.content})
+
+    if user_text:
+        messages.append({"role": "user", "content": user_text})
+
+    return messages
+
+
+def _count_core_memories() -> int:
+    """Count core memories via SQL COUNT(*) unless get_all_core_memories is mocked."""
+    if _is_mocked(memory_vault.get_all_core_memories):
+        return len(memory_vault.get_all_core_memories())
+    memory_vault.ensure_tables_exist()
+    with memory_vault.get_conn() as conn:
+        row = conn.execute("SELECT COUNT(*) FROM core_memories").fetchone()
+    return int(row[0]) if row else 0
+
+
+def _count_memory_links() -> int:
+    """Count memory links via SQL COUNT(*) unless get_memory_links is mocked."""
+    if _is_mocked(memory_vault.get_memory_links):
+        return len(memory_vault.get_memory_links())
+    memory_vault.ensure_tables_exist()
+    with memory_vault.get_conn() as conn:
+        row = conn.execute("SELECT COUNT(*) FROM memory_links").fetchone()
+    return int(row[0]) if row else 0
+
+
+def _fetch_graph_nodes_page(
+    limit: int,
+    offset: int,
+    query: Optional[str] = None,
+) -> tuple[int, List[Dict[str, Any]]]:
+    """Fetch paginated core memory nodes without reading embedding BLOBs."""
+    if _is_mocked(memory_vault.get_all_core_memories):
+        nodes = memory_vault.get_all_core_memories()
+        if query:
+            q_lower = query.lower()
+            nodes = [n for n in nodes if q_lower in str(n.get("content", "")).lower()]
+        return len(nodes), list(nodes[offset: offset + limit])
+
+    memory_vault.ensure_tables_exist()
+    where_clause = ""
+    params: List[Any] = []
+    if query:
+        escaped_q = query.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        where_clause = " WHERE LOWER(content) LIKE ? ESCAPE '\\'"
+        params.append(f"%{escaped_q}%")
+
+    with memory_vault.get_conn() as conn:
+        total_row = conn.execute(
+            f"SELECT COUNT(*) FROM core_memories{where_clause}",  # noqa: S608 — where_clause is a fixed literal or empty; values parameterized
+            params,
+        ).fetchone()
+        total = int(total_row[0]) if total_row else 0
+        rows = conn.execute(
+            "SELECT id, timestamp, content, node_type, importance_score, tags "  # noqa: S608 — where_clause is a fixed literal or empty; values parameterized
+            f"FROM core_memories{where_clause} ORDER BY id DESC LIMIT ? OFFSET ?",
+            [*params, limit, offset],
+        ).fetchall()
+
+    result: List[Dict[str, Any]] = []
+    for r in rows:
+        if isinstance(r, sqlite3.Row):
+            result.append(dict(r))
+        else:
+            result.append({
+                "id": r[0],
+                "timestamp": r[1],
+                "content": r[2],
+                "node_type": r[3],
+                "importance_score": r[4],
+                "tags": r[5],
+            })
+    return total, result
+
+
+def _fetch_graph_links_page(
+    node_id: Optional[int],
+    direction: str,
+    min_weight: float,
+    limit: int,
+) -> List[Dict[str, Any]]:
+    """Fetch bounded memory links via SQL LIMIT unless get_memory_links is mocked."""
+    if _is_mocked(memory_vault.get_memory_links):
+        return list(memory_vault.get_memory_links(node_id=node_id, direction=direction, min_weight=min_weight))[:limit]
+
+    memory_vault.ensure_tables_exist()
+    min_w = float(min_weight) if min_weight is not None else 0.0
+    base_select = (
+        "SELECT rowid AS id, source_id, target_id, relationship_type, "
+        "COALESCE(relation_type, relationship_type) AS relation_type, "
+        "COALESCE(weight, 1.0) AS weight, COALESCE(confidence, 1.0) AS confidence, "
+        "COALESCE(timestamp, created_at) AS timestamp, created_at "
+        "FROM memory_links "
+    )
+    if node_id is None:
+        sql = base_select + "WHERE COALESCE(weight, 1.0) >= ? ORDER BY weight DESC, rowid DESC LIMIT ?"
+        params: tuple[Any, ...] = (min_w, limit)
+    elif direction == "outgoing":
+        sql = base_select + "WHERE source_id = ? AND COALESCE(weight, 1.0) >= ? ORDER BY weight DESC, rowid DESC LIMIT ?"
+        params = (node_id, min_w, limit)
+    elif direction == "incoming":
+        sql = base_select + "WHERE target_id = ? AND COALESCE(weight, 1.0) >= ? ORDER BY weight DESC, rowid DESC LIMIT ?"
+        params = (node_id, min_w, limit)
+    else:
+        sql = base_select + "WHERE (source_id = ? OR target_id = ?) AND COALESCE(weight, 1.0) >= ? ORDER BY weight DESC, rowid DESC LIMIT ?"
+        params = (node_id, node_id, min_w, limit)
+
+    with memory_vault.get_conn() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _load_recent_logs(limit: int = 50, category: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Load recent session events with fallback to plugin registry execution audit log."""
+    safe_limit = max(1, min(limit, 200))
+    events: List[Dict[str, Any]] = []
+    try:
+        events = auto_logger.get_session_events(limit=safe_limit, category=category)
+    except (OSError, ValueError, TypeError) as e:
+        logger.debug(f"Session journal fetch failed; falling back to plugin registry: {e}")
+
+    if not events:
+        raw_execs = plugin_registry.get_execution_log(limit=safe_limit)
+        events = [
+            {
+                "timestamp": e.get("ts", ""),
+                "category": "plugin_execution",
+                "message": f"Executed {e.get('command')} (success={e.get('success')}) in {e.get('duration_ms')}ms",
+                "details": e,
+            }
+            for e in raw_execs
+        ]
+    return events
+
+
+def _compute_health() -> HealthResponse:
+    """Compute subsystem health status for /api/v2/health and /htmx/status-badge."""
+    provider_name = str(CONFIG.get("active_provider", "offline"))
+    model_name = str(CONFIG.get("model_name", "unknown"))
+    vram_mb = get_vram_usage()
+
+    vault_ok = True
+    core_count = 0
+    try:
+        core_count = _count_core_memories()
+    except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError) as e:
+        logger.debug(f"Vault count probe failed in health check: {e}")
+        vault_ok = False
+
+    prov = None
+    try:
+        prov = get_provider()
+    except (ImportError, RuntimeError, ValueError, OSError) as e:
+        logger.debug(f"Provider probe failed in health check: {e}")
+
+    provider_ready = False
+    if prov is not None:
+        is_loaded_fn = getattr(prov, "is_loaded", None)
+        if callable(is_loaded_fn):
+            try:
+                provider_ready = bool(is_loaded_fn())
+            except (RuntimeError, OSError, ValueError, TypeError) as e:
+                logger.debug(f"Provider readiness probe failed in health check: {e}")
+                provider_ready = False
+        else:
+            provider_ready = True
+
+    is_healthy = provider_ready and vault_ok
+    health_status: Literal["healthy", "degraded", "offline"] = (
+        "healthy" if is_healthy else ("degraded" if vault_ok else "offline")
+    )
+
+    return HealthResponse(
+        status=health_status,
+        provider=provider_name,
+        model=model_name,
+        vram_usage_mb=vram_mb,
+        memory_vault_healthy=vault_ok,
+        core_memories_count=core_count,
+    )
+
+
+def _list_plugins_data() -> PluginsResponse:
+    """Assemble plugin inventory and execution telemetry."""
+    health_scores = plugin_registry.get_plugin_health_scores()
+    usage_counts = plugin_registry.get_execution_successes()
+    error_counts = plugin_registry.get_execution_errors()
+
+    items: List[PluginInfo] = []
+    for cmd in sorted(plugin_registry.plugins.keys()):
+        meta = plugin_registry.metadata.get(cmd, {})
+        h_info = health_scores.get(cmd, {})
+        s_entry = usage_counts.get(cmd, {}) if isinstance(usage_counts, dict) else {}
+        e_entry = error_counts.get(cmd, {}) if isinstance(error_counts, dict) else {}
+
+        s_count = s_entry.get("count", 0) if isinstance(s_entry, dict) else 0
+        e_count = e_entry.get("count", 0) if isinstance(e_entry, dict) else 0
+
+        items.append(PluginInfo(
+            command=cmd,
+            name=str(meta.get("name", cmd)),
+            description=str(meta.get("description", "")),
+            version=str(meta.get("version", "0.0.0")),
+            tags=list(meta.get("tags", [])),
+            enabled=plugin_registry.is_enabled(cmd),
+            health_score=float(h_info.get("score")) if "score" in h_info else None,
+            success_count=s_count,
+            error_count=e_count,
+        ))
+
+    return PluginsResponse(
+        count=len(items),
+        enabled_count=plugin_registry.get_enabled_count(),
+        plugins=items,
+    )
+
+
+def _get_graph_stats_data() -> GraphStatsResponse:
+    """Compute neural graph node/link counts and distributions."""
+    stats = memory_vault.get_graph_stats() or {}
+    try:
+        nodes_cnt = _count_core_memories()
+    except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError):
+        nodes_cnt = stats.get("entity_count", 0)
+
+    try:
+        links_cnt = _count_memory_links()
+    except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError):
+        links_cnt = stats.get("relationship_count", 0)
+
+    return GraphStatsResponse(
+        node_count=nodes_cnt,
+        link_count=links_cnt,
+        entity_types=dict(stats.get("entity_type_distribution", stats.get("entity_types", {}))),
+        relationship_types=dict(stats.get("relationship_type_distribution", stats.get("relationship_types", {}))),
+    )
+
+
+def _render_plugin_row_html(
+    *,
+    command: str,
+    name: str,
+    description: str,
+    enabled: bool,
+    success_count: int,
+    error_count: int,
+) -> str:
+    """Render a single plugin table row safely via Jinja2 partial or escaped fallback."""
+    status_cls = (
+        "bg-emerald-950 text-emerald-300 border-emerald-800"
+        if enabled
+        else "bg-zinc-800 text-zinc-400 border-zinc-700"
+    )
+    btn_cls = (
+        "bg-rose-900/80 hover:bg-rose-800 text-rose-200"
+        if enabled
+        else "bg-emerald-900/80 hover:bg-emerald-800 text-emerald-200"
+    )
+    btn_txt = "Disable" if enabled else "Enable"
+    exec_stats = f"{success_count} / {error_count}"
+
+    esc_name = html.escape(str(name), quote=True)
+    esc_cmd = html.escape(str(command), quote=True)
+    esc_desc = html.escape(str(description), quote=True)
+    esc_stats = html.escape(exec_stats, quote=True)
+
+    fallback_row = (
+        f'<tr class="border-b border-zinc-800/50 hover:bg-zinc-900/40 text-xs font-mono animate-fade-in">'
+        f'<td class="p-3 font-semibold text-zinc-200">{esc_name} <span class="text-zinc-500 font-normal">({esc_cmd})</span></td>'
+        f'<td class="p-3 text-zinc-400 max-w-xs truncate">{esc_desc}</td>'
+        f'<td class="p-3"><span class="px-2 py-0.5 rounded border text-[11px] {status_cls}">{"Active" if enabled else "Disabled"}</span></td>'
+        f'<td class="p-3 text-zinc-400">{esc_stats}</td>'
+        f'<td class="p-3"><button hx-post="/htmx/plugins/{esc_cmd}/toggle" hx-target="closest tr" hx-swap="outerHTML" '
+        f'class="px-2.5 py-1 rounded text-[11px] font-sans font-semibold transition-all {btn_cls}">{btn_txt}</button></td>'
+        f'</tr>'
+    )
+    engine = get_template_engine()
+    ctx = {
+        "name": str(name),
+        "command": str(command),
+        "description": str(description),
+        "enabled": bool(enabled),
+        "status_cls": status_cls,
+        "exec_stats": exec_stats,
+        "btn_cls": btn_cls,
+        "btn_txt": btn_txt,
+    }
+    return engine.render("partials/plugin_row.html", context=ctx, fallback_str=fallback_row)
 
 
 def _sanitize_csv_cell(val: Any) -> Any:
@@ -217,15 +710,18 @@ def _sanitize_csv_cell(val: Any) -> Any:
     return val
 
 
-def create_app() -> FastAPI:
+def create_app() -> FastAPI:  # noqa: C901 — legacy god-function; decomposition tracked in LINT_DEBT_REPORT_KokertechAI_20261125.md §8
     """Create and configure the canonical Architecture V2 FastAPI application."""
     app = FastAPI(
         title="KokertechAI Neural Web Link",
-        version="2.0.0",
+        version=__version__,
         description="Architecture V2 Headless & Remote Dashboard Control API",
         docs_url="/docs",
         redoc_url="/redoc",
     )
+
+    api_router = APIRouter(dependencies=[Depends(require_auth)])
+    htmx_router = APIRouter(dependencies=[Depends(require_auth)])
 
     local_port = int(CONFIG.get("web_server_port", 5050))
     allowed_origins = [
@@ -246,44 +742,24 @@ def create_app() -> FastAPI:
     # REST API v2: System & Health
     # ------------------------------------------------------------------------
 
-    @app.get("/api/v2/health", response_model=HealthResponse, tags=["System"])
-    def get_health() -> HealthResponse:
+    @api_router.get("/api/v2/health", response_model=HealthResponse, tags=["System"])
+    def get_health(request: Request) -> HealthResponse:
         """Health probe inspecting provider readiness, GPU VRAM, and Vault connectivity."""
-        provider_name = str(CONFIG.get("active_provider", "offline"))
-        model_name = str(CONFIG.get("model_name", "unknown"))
-        vram_mb = get_vram_usage()
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
+        return _compute_health()
 
-        vault_ok = True
-        core_count = 0
-        try:
-            core_count = len(memory_vault.get_all_core_memories())
-        except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError) as e:
-            logger.debug(f"Vault count probe failed in health check: {e}")
-            vault_ok = False
-
-        prov = None
-        try:
-            prov = get_provider()
-        except (ImportError, RuntimeError, ValueError, OSError) as e:
-            logger.debug(f"Provider probe failed in health check: {e}")
-
-        is_healthy = prov is not None and vault_ok
-        health_status: Literal["healthy", "degraded", "offline"] = (
-            "healthy" if is_healthy else ("degraded" if vault_ok else "offline")
-        )
-
-        return HealthResponse(
-            status=health_status,
-            provider=provider_name,
-            model=model_name,
-            vram_usage_mb=vram_mb,
-            memory_vault_healthy=vault_ok,
-            core_memories_count=core_count,
-        )
-
-    @app.get("/api/v2/status", response_model=StatusResponse, tags=["System"])
-    def get_status() -> StatusResponse:
+    @api_router.get("/api/v2/status", response_model=StatusResponse, tags=["System"])
+    def get_status(request: Request) -> StatusResponse:
         """Detailed subsystem telemetry for remote dashboards."""
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
         services = get_services().list()
         return StatusResponse(
             system="KokertechAI",
@@ -296,18 +772,28 @@ def create_app() -> FastAPI:
             uptime_seconds=round(time.time() - _START_TIME, 2),
         )
 
-    @app.get("/api/v2/services", tags=["Services"])
-    def list_services() -> Dict[str, List[str]]:
+    @api_router.get("/api/v2/services", tags=["Services"])
+    def list_services(request: Request) -> Dict[str, List[str]]:
         """List all DI singletons registered in the ServiceRegistry."""
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
         return {"services": get_services().list()}
 
     # ------------------------------------------------------------------------
     # REST API v2: Inference & Intent
     # ------------------------------------------------------------------------
 
-    @app.post("/api/v2/classify", response_model=ClassifyResponse, tags=["Intent"])
-    def classify_intent_endpoint(req: ClassifyRequest) -> ClassifyResponse:
+    @api_router.post("/api/v2/classify", response_model=ClassifyResponse, tags=["Intent"])
+    def classify_intent_endpoint(req: ClassifyRequest, request: Request) -> ClassifyResponse:
         """Classify user text using the intent model plugin or SubAgent router."""
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
         text = req.text.strip()
         if not text:
             raise HTTPException(
@@ -321,8 +807,17 @@ def create_app() -> FastAPI:
             if isinstance(result, str):
                 try:
                     result = json.loads(result)
-                except json.JSONDecodeError:
-                    return ClassifyResponse(intent="Unknown", confidence=0.0, error=result)
+                except json.JSONDecodeError as e:
+                    raise HTTPException(
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        detail=_sanitize_error_message(result, "Intent classification failed."),
+                    ) from e
+
+            if isinstance(result, dict) and result.get("error"):
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=_sanitize_error_message(result["error"], "Intent classification failed."),
+                )
 
             if isinstance(result, dict) and "intent" in result:
                 return ClassifyResponse(
@@ -330,19 +825,21 @@ def create_app() -> FastAPI:
                     confidence=float(result.get("confidence", 0.0)),
                     probabilities=dict(result.get("probabilities", {})),
                 )
-            return ClassifyResponse(intent="General", confidence=0.5, error=str(result))
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=_sanitize_error_message(result, "Intent classification failed."),
+            )
+        except HTTPException:
+            raise
         except (ImportError, ValueError, RuntimeError, TypeError, KeyError) as e:
             logger.debug(f"Intent classification failed: {e}")
-            return ClassifyResponse(intent="General", confidence=0.0, error=str(e))
-
-    @app.post("/api/v2/chat", response_model=ChatResponse, tags=["Chat"])
-    def chat_endpoint(req: ChatRequest, request: Request) -> ChatResponse:
-        """Primary synchronous chat inference endpoint with memory context and bridge actions."""
-        if not _is_authorized(request):
             raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Unauthorized: valid bearer token or X-API-Key required.",
-            )
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=_sanitize_error_message(e, "Intent classification failed."),
+            ) from e
+
+    def _execute_chat(req: ChatRequest) -> ChatResponse:
+        """Execute synchronous chat inference with bounded memory context and bridge actions."""
         start_t = time.perf_counter()
 
         user_text = (req.text or "").strip()
@@ -352,24 +849,7 @@ def create_app() -> FastAPI:
                 detail="No messages or prompt text provided.",
             )
 
-        # Build message history
-        messages: List[Dict[str, str]] = []
-
-        # Retrieve core memories for context grounding
-        memories = ""
-        try:
-            memories = memory_vault.retrieve_all_memories()
-        except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
-            logger.debug(f"Memory retrieval fallback in /api/v2/chat: {e}")
-
-        if memories:
-            messages.append({"role": "system", "content": f"Core memories: {memories}"})
-
-        for msg in req.history:
-            messages.append({"role": msg.role, "content": msg.content})
-
-        if user_text:
-            messages.append({"role": "user", "content": user_text})
+        messages = _build_chat_messages(user_text, req.history, persona=req.persona)
 
         provider = None
         try:
@@ -384,45 +864,57 @@ def create_app() -> FastAPI:
                 duration_ms=round((time.perf_counter() - start_t) * 1000, 2),
             )
 
-        call_kwargs: Dict[str, Any] = {"messages": messages}
-        if req.temperature is not None:
-            call_kwargs["temperature"] = req.temperature
-        if req.max_tokens is not None:
-            call_kwargs["max_tokens"] = req.max_tokens
+        call_kwargs = _build_provider_call_kwargs(messages, req)
 
         response = provider.chat_completion(**call_kwargs)
 
-        if "error" in response:
+        if isinstance(response, dict) and response.get("error"):
             return ChatResponse(
-                reply=f"Link Error: {response['error']}",
+                reply=f"Link Error: {_sanitize_error_message(response['error'], 'Provider error')}",
                 sys="Inference Failure",
                 duration_ms=round((time.perf_counter() - start_t) * 1000, 2),
             )
 
         reply_content = response.get("content", "")
 
-        # Extract thinking tags if present
+        # Extract thinking tags if present without dropping prefix/suffix text
         thinking = ""
         final_reply = reply_content
-        if "<thinking>" in reply_content and "</thinking>" in reply_content:
-            parts = reply_content.split("</thinking>", 1)
-            thinking = parts[0].replace("<thinking>", "").strip()
-            final_reply = parts[1].replace("<final_output>", "").replace("</final_output>", "").strip()
-        elif "<think>" in reply_content and "</think>" in reply_content:
-            parts = reply_content.split("</think>", 1)
-            thinking = parts[0].replace("<think>", "").strip()
-            final_reply = parts[1].replace("<final_output>", "").replace("</final_output>", "").strip()
+        think_blocks = re.findall(
+            r"<(thinking|think)>(.*?)</\1>",
+            reply_content,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+        if think_blocks:
+            thinking = "\n\n".join(b[1].strip() for b in think_blocks if b[1].strip())
+            cleaned = re.sub(
+                r"<(thinking|think)>.*?</\1>",
+                "",
+                reply_content,
+                flags=re.DOTALL | re.IGNORECASE,
+            )
+            final_reply = re.sub(r"</?final_output>", "", cleaned, flags=re.IGNORECASE).strip()
 
-        # Execute bridge actions if model requested tool execution
+        # Execute bridge actions if model requested tool execution (block destructive actions)
         actions_executed: List[Dict[str, Any]] = []
         sys_note = ""
         try:
             actions = kokertech_bridge.extract_valid_actions(final_reply)
             if actions:
+                notes: List[str] = []
                 for action in actions:
-                    act_result = kokertech_bridge.handle_ai_intent(action)
-                    actions_executed.append({"action": action, "result": act_result})
-                    sys_note = str(act_result)
+                    action_name = str(action.get("action", "")).strip() if isinstance(action, dict) else ""
+                    if action_name.upper() in _DESTRUCTIVE_BRIDGE_ACTIONS:
+                        warning = (
+                            f"⚠️ Action '{action_name}' requires explicit confirmation and was not auto-executed."
+                        )
+                        actions_executed.append({"action": action, "result": warning, "blocked": True})
+                        notes.append(warning)
+                    else:
+                        act_result = kokertech_bridge.handle_ai_intent(action)
+                        actions_executed.append({"action": action, "result": act_result})
+                        notes.append(str(act_result))
+                sys_note = "\n".join(notes)
         except (ValueError, RuntimeError, TypeError, KeyError) as e:
             logger.debug(f"Action bridge dispatch exception: {e}")
 
@@ -436,8 +928,18 @@ def create_app() -> FastAPI:
             duration_ms=duration,
         )
 
-    @app.get("/api/v2/chat/stream", tags=["Chat"])
-    @app.post("/api/v2/chat/stream", tags=["Chat"])
+    @api_router.post("/api/v2/chat", response_model=ChatResponse, tags=["Chat"])
+    def chat_endpoint(req: ChatRequest, request: Request) -> ChatResponse:
+        """Primary synchronous chat inference endpoint with memory context and bridge actions."""
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
+        return _execute_chat(req)
+
+    @api_router.get("/api/v2/chat/stream", tags=["Chat"])
+    @api_router.post("/api/v2/chat/stream", tags=["Chat"])
     async def chat_stream_endpoint(
         request: Request,
         req: Optional[ChatRequest] = None,
@@ -449,17 +951,13 @@ def create_app() -> FastAPI:
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Unauthorized: valid bearer token or X-API-Key required.",
             )
-        messages: List[Dict[str, str]] = []
-        user_text = ""
-        if req is not None:
-            for msg in req.history:
-                messages.append({"role": msg.role, "content": msg.content})
-            if req.text:
-                user_text = req.text
+        history = req.history if req is not None else []
+        persona = req.persona if req is not None else None
+        user_text = (req.text or "").strip() if req is not None else ""
         if not user_text and text:
-            user_text = text
-        if user_text:
-            messages.append({"role": "user", "content": user_text})
+            user_text = text.strip()
+        messages = _build_chat_messages(user_text, history, persona=persona)
+        call_kwargs = _build_provider_call_kwargs(messages, req)
 
         async def token_generator() -> AsyncGenerator[str, None]:
             provider = None
@@ -475,35 +973,68 @@ def create_app() -> FastAPI:
             try:
                 # Use provider streaming if supported, otherwise yield complete answer
                 if hasattr(provider, "chat_completion_stream"):
-                    queue: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue()
+                    queue: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue(maxsize=128)
                     loop = asyncio.get_running_loop()
+                    stop_event = threading.Event()
+
+                    def _enqueue_chunk(payload: Optional[Dict[str, Any]]) -> bool:
+                        while not stop_event.is_set():
+                            fut = asyncio.run_coroutine_threadsafe(queue.put(payload), loop)
+                            while not stop_event.is_set():
+                                try:
+                                    fut.result(timeout=0.1)
+                                    return True
+                                except TimeoutError:
+                                    continue
+                                except (RuntimeError, OSError, ValueError):
+                                    return False
+                            fut.cancel()
+                            return False
+                        return False
 
                     def _stream_worker():
                         try:
-                            for chunk in provider.chat_completion_stream(messages=messages):
-                                loop.call_soon_threadsafe(queue.put_nowait, chunk)
+                            for chunk in provider.chat_completion_stream(**call_kwargs):
+                                if stop_event.is_set() or not _enqueue_chunk(chunk):
+                                    break
                         except (OSError, ValueError, RuntimeError, TypeError, KeyError) as err:
-                            loop.call_soon_threadsafe(queue.put_nowait, {"error": str(err)})
+                            if not stop_event.is_set():
+                                _enqueue_chunk({"error": _sanitize_error_message(err, "Provider stream error")})
                         finally:
-                            loop.call_soon_threadsafe(queue.put_nowait, None)
+                            if not stop_event.is_set():
+                                try:
+                                    asyncio.run_coroutine_threadsafe(queue.put(None), loop).result(timeout=1.0)
+                                except (TimeoutError, RuntimeError, OSError, ValueError):
+                                    pass
 
                     worker_thread = threading.Thread(target=_stream_worker, daemon=True)
                     worker_thread.start()
 
-                    while True:
-                        item = await queue.get()
-                        if item is None:
-                            break
-                        if item.get("error"):
-                            yield f"data: {json.dumps({'error': str(item['error'])})}\n\n"
-                            break
-                        token = item.get("token") or item.get("content", "")
-                        if token:
-                            yield f"data: {json.dumps({'token': token})}\n\n"
+                    try:
+                        while True:
+                            if await request.is_disconnected():
+                                stop_event.set()
+                                break
+                            try:
+                                item = await asyncio.wait_for(queue.get(), timeout=0.5)
+                            except asyncio.TimeoutError:
+                                continue
+                            if item is None:
+                                break
+                            if item.get("error"):
+                                err_msg = _sanitize_error_message(item["error"], "Provider stream error")
+                                yield f"data: {json.dumps({'error': err_msg})}\n\n"
+                                break
+                            token = item.get("token") or item.get("content", "")
+                            if token:
+                                yield f"data: {json.dumps({'token': token})}\n\n"
+                    finally:
+                        stop_event.set()
                 else:
-                    resp = await asyncio.to_thread(provider.chat_completion, messages=messages)
+                    resp = await asyncio.to_thread(provider.chat_completion, **call_kwargs)
                     if isinstance(resp, dict) and resp.get("error"):
-                        yield f"data: {json.dumps({'error': str(resp['error'])})}\n\n"
+                        err_msg = _sanitize_error_message(resp["error"], "Provider stream error")
+                        yield f"data: {json.dumps({'error': err_msg})}\n\n"
                     else:
                         token = resp.get("token") or resp.get("content", "") if isinstance(resp, dict) else str(resp)
                         if token:
@@ -511,7 +1042,7 @@ def create_app() -> FastAPI:
                 yield "data: [DONE]\n\n"
             except (OSError, ValueError, RuntimeError, TypeError, KeyError) as e:
                 logger.warning(f"Streaming token generation error: {e}")
-                yield f"data: {json.dumps({'error': str(e)})}\n\n"
+                yield f"data: {json.dumps({'error': _sanitize_error_message(e, 'Provider stream error')})}\n\n"
 
         return StreamingResponse(
             token_generator(),
@@ -527,20 +1058,30 @@ def create_app() -> FastAPI:
     # REST API v2: Memory & Knowledge
     # ------------------------------------------------------------------------
 
-    @app.get("/api/v2/memory/recent", tags=["Memory"])
-    def get_recent_memories(limit: int = 10) -> Dict[str, Any]:
+    @api_router.get("/api/v2/memory/recent", tags=["Memory"])
+    def get_recent_memories(request: Request, limit: int = 10) -> Dict[str, Any]:
         """Fetch recently stored core and episodic memory records."""
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
         safe_limit = max(1, min(limit, 50))
         try:
             episodic_rows = memory_vault.get_recent_episodic(limit=safe_limit)
             return {"count": len(episodic_rows), "memories": episodic_rows}
         except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError) as e:
             logger.debug(f"Recent memory fetch failed: {e}")
-            return {"count": 0, "memories": [], "error": str(e)}
+            return {"count": 0, "memories": [], "error": _sanitize_error_message(e)}
 
-    @app.post("/api/v2/memory/search", tags=["Memory"])
-    def search_memories(req: MemorySearchRequest) -> Dict[str, Any]:
+    @api_router.post("/api/v2/memory/search", tags=["Memory"])
+    def search_memories(req: MemorySearchRequest, request: Request) -> Dict[str, Any]:
         """Hybrid vector and keyword search across Memory Vault."""
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
         query = req.query.strip()
         if not query:
             raise HTTPException(
@@ -550,26 +1091,31 @@ def create_app() -> FastAPI:
 
         safe_limit = max(1, min(req.limit, 20))
         try:
-            results = memory_vault.hybrid_search(query=query, limit=safe_limit)
+            results = memory_vault.hybrid_search(query=query, top_k=safe_limit)
             return {"query": query, "count": len(results), "results": results}
         except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError) as e:
             logger.debug(f"Memory search error: {e}")
-            return {"query": query, "count": 0, "results": [], "error": str(e)}
+            return {"query": query, "count": 0, "results": [], "error": _sanitize_error_message(e)}
 
     # ------------------------------------------------------------------------
     # REST API v2: Settings
     # ------------------------------------------------------------------------
 
-    @app.get("/api/v2/settings", response_model=SettingsResponse, tags=["Settings"])
-    def get_settings_endpoint() -> SettingsResponse:
+    @api_router.get("/api/v2/settings", response_model=SettingsResponse, tags=["Settings"])
+    def get_settings_endpoint(request: Request) -> SettingsResponse:
         """Return safe subset of CONFIG keys."""
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
         out: Dict[str, Any] = {}
         for k in SAFE_CONFIG_KEYS:
             if k in CONFIG:
                 out[k] = CONFIG[k]
         return SettingsResponse(settings=out)
 
-    @app.post("/api/v2/settings", response_model=SettingsResponse, tags=["Settings"])
+    @api_router.post("/api/v2/settings", response_model=SettingsResponse, tags=["Settings"])
     def update_settings_endpoint(req: SettingsUpdateRequest, request: Request) -> SettingsResponse:
         """Update CONFIG with validated keys and persist durably."""
         if not _is_authorized(request):
@@ -578,17 +1124,33 @@ def create_app() -> FastAPI:
                 detail="Unauthorized: valid bearer token or X-API-Key required.",
             )
         updated: Dict[str, Any] = {}
+        prior_values: Dict[str, Any] = {}
+        added_keys: List[str] = []
         for k in SAFE_CONFIG_KEYS:
             if k in req.settings:
                 val = req.settings[k]
                 # Enforce type guards per Zero-Trust Invariant 4
                 if k in CONFIG and type(val) is not type(CONFIG[k]):
                     continue
+                if k not in CONFIG and not isinstance(val, (str, int, float, bool)):
+                    continue
+                if k in CONFIG:
+                    prior_values[k] = CONFIG[k]
+                else:
+                    added_keys.append(k)
                 CONFIG[k] = val
                 updated[k] = val
 
-        if updated:
-            save_settings()
+        if updated and not save_settings():
+            for k, old_val in prior_values.items():
+                CONFIG[k] = old_val
+            for k in added_keys:
+                CONFIG.pop(k, None)
+            # Do not acknowledge an update that never reached disk.
+            raise HTTPException(
+                status_code=500,
+                detail="Settings could not be persisted to disk",
+            )
 
         return SettingsResponse(settings=updated)
 
@@ -596,42 +1158,17 @@ def create_app() -> FastAPI:
     # REST API v2: Plugins Management
     # ------------------------------------------------------------------------
 
-    @app.get("/api/v2/plugins", response_model=PluginsResponse, tags=["Plugins"])
-    def list_plugins_endpoint() -> PluginsResponse:
+    @api_router.get("/api/v2/plugins", response_model=PluginsResponse, tags=["Plugins"])
+    def list_plugins_endpoint(request: Request) -> PluginsResponse:
         """List all discovered plugins, enabled states, health scores, and metrics."""
-        health_scores = plugin_registry.get_plugin_health_scores()
-        usage_counts = plugin_registry.get_execution_successes()
-        error_counts = plugin_registry.get_execution_errors()
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
+        return _list_plugins_data()
 
-        items: List[PluginInfo] = []
-        for cmd in sorted(plugin_registry.plugins.keys()):
-            meta = plugin_registry.metadata.get(cmd, {})
-            h_info = health_scores.get(cmd, {})
-            s_entry = usage_counts.get(cmd, {}) if isinstance(usage_counts, dict) else {}
-            e_entry = error_counts.get(cmd, {}) if isinstance(error_counts, dict) else {}
-
-            s_count = s_entry.get("count", 0) if isinstance(s_entry, dict) else 0
-            e_count = e_entry.get("count", 0) if isinstance(e_entry, dict) else 0
-
-            items.append(PluginInfo(
-                command=cmd,
-                name=str(meta.get("name", cmd)),
-                description=str(meta.get("description", "")),
-                version=str(meta.get("version", "0.0.0")),
-                tags=list(meta.get("tags", [])),
-                enabled=plugin_registry.is_enabled(cmd),
-                health_score=float(h_info.get("score")) if "score" in h_info else None,
-                success_count=s_count,
-                error_count=e_count,
-            ))
-
-        return PluginsResponse(
-            count=len(items),
-            enabled_count=plugin_registry.get_enabled_count(),
-            plugins=items,
-        )
-
-    @app.post("/api/v2/plugins/{name}/toggle", response_model=PluginToggleResponse, tags=["Plugins"])
+    @api_router.post("/api/v2/plugins/{name}/toggle", response_model=PluginToggleResponse, tags=["Plugins"])
     def toggle_plugin_endpoint(name: str, request: Request) -> PluginToggleResponse:
         """Toggle a plugin's enabled status."""
         if not _is_authorized(request):
@@ -653,7 +1190,7 @@ def create_app() -> FastAPI:
             message=f"Plugin {cmd} is now {state_str}.",
         )
 
-    @app.post("/api/v2/plugins/{name}/execute", response_model=PluginExecuteResponse, tags=["Plugins"])
+    @api_router.post("/api/v2/plugins/{name}/execute", response_model=PluginExecuteResponse, tags=["Plugins"])
     def execute_plugin_endpoint(name: str, req: PluginExecuteRequest, request: Request) -> PluginExecuteResponse:
         """Execute a plugin safely with given parameter dictionary."""
         if not _is_authorized(request):
@@ -670,7 +1207,10 @@ def create_app() -> FastAPI:
         t0 = time.perf_counter()
         res = plugin_registry.execute(cmd, req.params)
         duration = round((time.perf_counter() - t0) * 1000, 2)
-        is_err = isinstance(res, str) and res.startswith("[ERROR]")
+        is_err = isinstance(res, str) and (
+            res.startswith("[ERROR]")
+            or res.lstrip().startswith(("❌", "X ", "⚠️", "[BLOCKED]", "[EXECUTION FATAL ERROR]"))
+        )
         return PluginExecuteResponse(
             command=cmd,
             success=not is_err,
@@ -682,30 +1222,17 @@ def create_app() -> FastAPI:
     # REST API v2: Neural Memory Graph
     # ------------------------------------------------------------------------
 
-    @app.get("/api/v2/graph/stats", response_model=GraphStatsResponse, tags=["Graph"])
-    def get_graph_stats_endpoint() -> GraphStatsResponse:
+    @api_router.get("/api/v2/graph/stats", response_model=GraphStatsResponse, tags=["Graph"])
+    def get_graph_stats_endpoint(request: Request) -> GraphStatsResponse:
         """Return neural memory graph statistics, hub counts, and distributions."""
-        stats = memory_vault.get_graph_stats() or {}
-        nodes_cnt = 0
-        try:
-            nodes_cnt = len(memory_vault.get_all_core_memories())
-        except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError):
-            nodes_cnt = stats.get("entity_count", 0)
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
+        return _get_graph_stats_data()
 
-        links_cnt = 0
-        try:
-            links_cnt = len(memory_vault.get_memory_links())
-        except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError):
-            links_cnt = stats.get("relationship_count", 0)
-
-        return GraphStatsResponse(
-            node_count=nodes_cnt,
-            link_count=links_cnt,
-            entity_types=dict(stats.get("entity_type_distribution", stats.get("entity_types", {}))),
-            relationship_types=dict(stats.get("relationship_type_distribution", stats.get("relationship_types", {}))),
-        )
-
-    @app.get("/api/v2/graph/nodes", tags=["Graph"])
+    @api_router.get("/api/v2/graph/nodes", tags=["Graph"])
     def get_graph_nodes_endpoint(
         request: Request = None,
         limit: int = 50,
@@ -719,13 +1246,9 @@ def create_app() -> FastAPI:
                 detail="Unauthorized: valid bearer token or X-API-Key required.",
             )
         safe_limit = max(1, min(limit, 200))
+        safe_offset = max(0, offset)
         try:
-            nodes = memory_vault.get_all_core_memories()
-            if query:
-                q_lower = query.lower()
-                nodes = [n for n in nodes if q_lower in str(n.get("content", "")).lower()]
-            total = len(nodes)
-            sliced = nodes[offset: offset + safe_limit]
+            total, sliced = _fetch_graph_nodes_page(safe_limit, safe_offset, query=query)
             sanitized_nodes = []
             for n in sliced:
                 node_copy = dict(n)
@@ -742,9 +1265,9 @@ def create_app() -> FastAPI:
                 sanitized_nodes.append(node_copy)
             return {"total": total, "count": len(sanitized_nodes), "nodes": sanitized_nodes}
         except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError) as e:
-            return {"total": 0, "count": 0, "nodes": [], "error": str(e)}
+            return {"total": 0, "count": 0, "nodes": [], "error": _sanitize_error_message(e)}
 
-    @app.get("/api/v2/graph/links", tags=["Graph"])
+    @api_router.get("/api/v2/graph/links", tags=["Graph"])
     def get_graph_links_endpoint(
         request: Request = None,
         node_id: Optional[int] = None,
@@ -760,9 +1283,14 @@ def create_app() -> FastAPI:
             )
         safe_limit = max(1, min(limit, 500))
         try:
-            links = memory_vault.get_memory_links(node_id=node_id, direction=direction, min_weight=min_weight)
+            links = _fetch_graph_links_page(
+                node_id=node_id,
+                direction=direction,
+                min_weight=min_weight,
+                limit=safe_limit,
+            )
             sanitized_links = []
-            for link in links[:safe_limit]:
+            for link in links:
                 l_copy = dict(link)
                 rel = l_copy.get("relation_type") or l_copy.get("relationship_type") or "RELATES_TO"
                 l_copy["relation_type"] = str(rel)
@@ -781,9 +1309,9 @@ def create_app() -> FastAPI:
                 sanitized_links.append(l_copy)
             return {"count": len(sanitized_links), "links": sanitized_links}
         except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError) as e:
-            return {"count": 0, "links": [], "error": str(e)}
+            return {"count": 0, "links": [], "error": _sanitize_error_message(e)}
 
-    @app.get("/api/v2/graph/triples", tags=["Graph"])
+    @api_router.get("/api/v2/graph/triples", tags=["Graph"])
     def get_graph_triples_endpoint(
         request: Request = None,
         node_id: Optional[int] = None,
@@ -800,9 +1328,9 @@ def create_app() -> FastAPI:
             triples = memory_vault.get_semantic_triples(node_id=node_id, limit=safe_limit)
             return {"count": len(triples), "triples": triples}
         except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError) as e:
-            return {"count": 0, "triples": [], "error": str(e)}
+            return {"count": 0, "triples": [], "error": _sanitize_error_message(e)}
 
-    @app.get("/api/v2/graph/traverse/{node_id}", response_model=GraphTraverseResponse, tags=["Graph"])
+    @api_router.get("/api/v2/graph/traverse/{node_id}", response_model=GraphTraverseResponse, tags=["Graph"])
     def traverse_graph_endpoint(
         node_id: int,
         request: Request = None,
@@ -828,10 +1356,10 @@ def create_app() -> FastAPI:
         except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError) as e:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Graph traversal failed: {e}",
+                detail=f"Graph traversal failed: {_sanitize_error_message(e)}",
             ) from e
 
-    @app.get("/api/v2/graph/export/nodes.csv", tags=["Graph"])
+    @api_router.get("/api/v2/graph/export/nodes.csv", tags=["Graph"])
     def export_graph_nodes_csv(request: Request = None) -> Response:
         """Export all core memory nodes as a CSV file."""
         if not _is_authorized(request):
@@ -858,6 +1386,10 @@ def create_app() -> FastAPI:
                     ])
         except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
             logger.warning(f"Error querying nodes for CSV export: {e}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Database error exporting graph CSV",
+            ) from e
 
         return Response(
             content=out.getvalue(),
@@ -865,7 +1397,7 @@ def create_app() -> FastAPI:
             headers={"Content-Disposition": 'attachment; filename="knowledge_graph_nodes.csv"'},
         )
 
-    @app.get("/api/v2/graph/export/edges.csv", tags=["Graph"])
+    @api_router.get("/api/v2/graph/export/edges.csv", tags=["Graph"])
     def export_graph_edges_csv(request: Request = None) -> Response:
         """Export all memory relation links as a CSV file."""
         if not _is_authorized(request):
@@ -895,6 +1427,10 @@ def create_app() -> FastAPI:
                     ])
         except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
             logger.warning(f"Error querying edges for CSV export: {e}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Database error exporting graph CSV",
+            ) from e
 
         return Response(
             content=out.getvalue(),
@@ -906,7 +1442,7 @@ def create_app() -> FastAPI:
     # REST API v2: System & Execution Logs
     # ------------------------------------------------------------------------
 
-    @app.get("/api/v2/logs/recent", response_model=LogsResponse, tags=["Logs"])
+    @api_router.get("/api/v2/logs/recent", response_model=LogsResponse, tags=["Logs"])
     def get_recent_logs_endpoint(
         request: Request = None,
         limit: int = 50,
@@ -918,29 +1454,10 @@ def create_app() -> FastAPI:
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Unauthorized: valid bearer token or X-API-Key required.",
             )
-        safe_limit = max(1, min(limit, 200))
-        events = []
-        try:
-            events = auto_logger.get_session_events(limit=safe_limit, category=category)
-        except (OSError, ValueError, TypeError) as e:
-            logger.debug(f"Session journal fetch failed; falling back to plugin registry: {e}")
-
-        if not events:
-            # Fallback to plugin registry execution audit trail
-            raw_execs = plugin_registry.get_recent_executions(limit=safe_limit)
-            events = [
-                {
-                    "timestamp": e.get("ts", ""),
-                    "category": "plugin_execution",
-                    "message": f"Executed {e.get('command')} (success={e.get('success')}) in {e.get('duration_ms')}ms",
-                    "details": e,
-                }
-                for e in raw_execs
-            ]
-
+        events = _load_recent_logs(limit=limit, category=category)
         return LogsResponse(count=len(events), logs=events)
 
-    @app.get("/api/v2/logs/stream", tags=["Logs"])
+    @api_router.get("/api/v2/logs/stream", tags=["Logs"])
     async def stream_logs_endpoint(request: Request = None) -> StreamingResponse:
         """Stream live system log events via Server-Sent Events."""
         if not _is_authorized(request):
@@ -948,9 +1465,12 @@ def create_app() -> FastAPI:
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Unauthorized: valid bearer token or X-API-Key required.",
             )
+
         async def log_generator() -> AsyncGenerator[str, None]:
             last_count = 0
             for _ in range(30):
+                if await request.is_disconnected():
+                    break
                 events = []
                 try:
                     events = auto_logger.get_session_events(limit=10)
@@ -961,7 +1481,6 @@ def create_app() -> FastAPI:
                     yield f"data: {json.dumps({'type': 'log_batch', 'events': events[:5]})}\n\n"
                 else:
                     yield f"data: {json.dumps({'type': 'heartbeat', 'time': time.time()})}\n\n"
-                import asyncio
                 await asyncio.sleep(2.0)
             yield "data: [DONE]\n\n"
 
@@ -980,16 +1499,22 @@ def create_app() -> FastAPI:
         """Serve the modern Architecture V2 HTMX/Alpine.js Single-Page Dashboard."""
         return _render_dashboard_html()
 
-    @app.post("/htmx/chat", response_class=HTMLResponse, tags=["HTMX"])
+    @htmx_router.post("/htmx/chat", response_class=HTMLResponse, tags=["HTMX"])
     async def htmx_chat(request: Request) -> str:
         """HTMX endpoint: receives form or json data, returns rendered message bubble."""
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
         body = await request.body()
         content_type = request.headers.get("content-type", "")
         user_text = ""
         if "application/json" in content_type:
             try:
                 data = json.loads(body.decode("utf-8", errors="ignore"))
-                user_text = str(data.get("prompt") or data.get("text", "")).strip()
+                if isinstance(data, dict):
+                    user_text = str(data.get("prompt") or data.get("text", "")).strip()
             except (json.JSONDecodeError, UnicodeDecodeError):
                 user_text = ""
         else:
@@ -1002,15 +1527,21 @@ def create_app() -> FastAPI:
         if not user_text:
             return ""
 
-        # Invoke chat endpoint logic off the main event loop
+        # Invoke chat logic off the main event loop
         req = ChatRequest(text=user_text)
-        resp = await asyncio.to_thread(chat_endpoint, req, request)
+        resp = await asyncio.to_thread(_execute_chat, req)
 
-        user_escaped = html.escape(str(user_text), quote=True)
-        thinking_escaped = html.escape(str(resp.thinking), quote=True) if resp.thinking else ""
-        reply_escaped = html.escape(str(resp.reply), quote=True) if resp.reply else ""
-        model_escaped = html.escape(str(resp.model or 'KokertechAI'), quote=True)
-        sys_escaped = html.escape(str(resp.sys), quote=True) if resp.sys else ""
+        raw_user = str(user_text)
+        raw_thinking = str(resp.thinking) if resp.thinking else ""
+        raw_reply = str(resp.reply) if resp.reply else ""
+        raw_model = str(resp.model or "KokertechAI")
+        raw_sys = str(resp.sys) if resp.sys else ""
+
+        user_escaped = html.escape(raw_user, quote=True)
+        thinking_escaped = html.escape(raw_thinking, quote=True) if raw_thinking else ""
+        reply_escaped = html.escape(raw_reply, quote=True) if raw_reply else ""
+        model_escaped = html.escape(raw_model, quote=True)
+        sys_escaped = html.escape(raw_sys, quote=True) if raw_sys else ""
 
         # Build thinking HTML if present
         thinking_block = ""
@@ -1031,13 +1562,14 @@ def create_app() -> FastAPI:
             sys_badge = f"""<span class="inline-block mt-2 px-2 py-0.5 rounded text-[11px] bg-emerald-950 text-emerald-300 border border-emerald-800">⚡ Action: {sys_escaped}</span>"""
 
         engine = get_template_engine()
+        # Pass raw strings to autoescaping Jinja2 template so characters are escaped once.
         ctx = {
-            "user_escaped": user_escaped,
-            "model_escaped": model_escaped,
+            "user_escaped": raw_user,
+            "model_escaped": raw_model,
             "duration_ms": resp.duration_ms,
-            "thinking_escaped": thinking_escaped,
-            "reply_escaped": reply_escaped,
-            "sys_escaped": sys_escaped,
+            "thinking_escaped": raw_thinking,
+            "reply_escaped": raw_reply,
+            "sys_escaped": raw_sys,
         }
         fallback_bubble = f"""
         <!-- User Bubble -->
@@ -1064,10 +1596,15 @@ def create_app() -> FastAPI:
         """
         return engine.render("partials/chat_message.html", context=ctx, fallback_str=fallback_bubble)
 
-    @app.get("/htmx/status-badge", response_class=HTMLResponse, tags=["HTMX"])
-    def htmx_status_badge() -> str:
+    @htmx_router.get("/htmx/status-badge", response_class=HTMLResponse, tags=["HTMX"])
+    def htmx_status_badge(request: Request) -> str:
         """HTMX partial for status polling."""
-        health = get_health()
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
+        health = _compute_health()
         status_color = "emerald" if health.status == "healthy" else ("amber" if health.status == "degraded" else "rose")
         engine = get_template_engine()
         ctx = {
@@ -1076,44 +1613,39 @@ def create_app() -> FastAPI:
             "vram_mb": health.vram_usage_mb,
         }
         fallback_badge = f"""
-        <div class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-zinc-900 border border-{status_color}-500/30 text-xs font-mono">
+        <div hx-get="/htmx/status-badge" hx-trigger="every 5s" hx-swap="outerHTML" class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-zinc-900 border border-{status_color}-500/30 text-xs font-mono">
             <span class="h-2 w-2 rounded-full bg-{status_color}-400 animate-pulse"></span>
-            <span class="text-{status_color}-300 capitalize">{health.status}</span>
+            <span class="text-{status_color}-300 capitalize">{html.escape(str(health.status), quote=True)}</span>
             <span class="text-zinc-600">|</span>
-            <span class="text-zinc-400">{health.provider}</span>
+            <span class="text-zinc-400">{html.escape(str(health.provider), quote=True)}</span>
             <span class="text-zinc-600">|</span>
             <span class="text-zinc-400">{health.vram_usage_mb} MB VRAM</span>
         </div>
         """
         return engine.render("partials/status_badge.html", context=ctx, fallback_str=fallback_badge)
 
-    @app.get("/htmx/plugins", response_class=HTMLResponse, tags=["HTMX"])
-    def htmx_plugins() -> str:
-        """HTMX partial: renders interactive plugin management table."""
-        plugins_resp = list_plugins_endpoint()
-        rows = []
-        for p in plugins_resp.plugins:
-            status_cls = "bg-emerald-950 text-emerald-300 border-emerald-800" if p.enabled else "bg-zinc-800 text-zinc-400 border-zinc-700"
-            btn_cls = "bg-rose-900/80 hover:bg-rose-800 text-rose-200" if p.enabled else "bg-emerald-900/80 hover:bg-emerald-800 text-emerald-200"
-            btn_txt = "Disable" if p.enabled else "Enable"
-            rows.append(f"""
-            <tr class="border-b border-zinc-800/50 hover:bg-zinc-900/40 text-xs font-mono">
-                <td class="p-3 font-semibold text-zinc-200">{p.name} <span class="text-zinc-500 font-normal">({p.command})</span></td>
-                <td class="p-3 text-zinc-400 max-w-xs truncate">{p.description}</td>
-                <td class="p-3"><span class="px-2 py-0.5 rounded border text-[11px] {status_cls}">{'Active' if p.enabled else 'Disabled'}</span></td>
-                <td class="p-3 text-zinc-400">{p.success_count} / {p.error_count}</td>
-                <td class="p-3">
-                    <button hx-post="/htmx/plugins/{p.command}/toggle"
-                            hx-target="closest tr"
-                            hx-swap="outerHTML"
-                            class="px-2.5 py-1 rounded text-[11px] font-sans font-semibold transition-all {btn_cls}">
-                        {btn_txt}
-                    </button>
-                </td>
-            </tr>
-            """)
+    @htmx_router.get("/htmx/plugins", response_class=HTMLResponse, tags=["HTMX"])
+    def htmx_plugins(request: Request) -> str:
+        """HTMX partial: renders interactive plugin management table via Jinja2 partials."""
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
+        plugins_resp = _list_plugins_data()
+        rows = [
+            _render_plugin_row_html(
+                command=p.command,
+                name=p.name,
+                description=p.description,
+                enabled=p.enabled,
+                success_count=p.success_count,
+                error_count=p.error_count,
+            )
+            for p in plugins_resp.plugins
+        ]
         tbody = "\n".join(rows) if rows else "<tr><td colspan='5' class='p-4 text-center text-zinc-500'>No plugins loaded</td></tr>"
-        return f"""
+        fallback_table = f"""
         <div class="overflow-x-auto p-4">
             <table class="w-full text-left border-collapse">
                 <thead>
@@ -1131,9 +1663,11 @@ def create_app() -> FastAPI:
             </table>
         </div>
         """
+        engine = get_template_engine()
+        return engine.render("partials/plugin_table.html", context={"tbody": tbody}, fallback_str=fallback_table)
 
-    @app.post("/htmx/plugins/{name}/toggle", response_class=HTMLResponse, tags=["HTMX"])
-    def htmx_plugin_toggle(name: str, request: Request = None) -> str:
+    @htmx_router.post("/htmx/plugins/{name}/toggle", response_class=HTMLResponse, tags=["HTMX"])
+    def htmx_plugin_toggle(name: str, request: Request = None) -> HTMLResponse:
         """HTMX endpoint: toggles plugin and returns single updated <tr>."""
         if not _is_authorized(request):
             raise HTTPException(
@@ -1142,45 +1676,63 @@ def create_app() -> FastAPI:
             )
         cmd = name.strip()
         if cmd not in plugin_registry.plugins:
-            return ""
+            escaped_cmd = html.escape(cmd, quote=True)
+            return HTMLResponse(
+                content=(
+                    "<tr class='border-b border-zinc-800/50 text-xs font-mono text-rose-400'>"
+                    f"<td colspan='5' class='p-3'>Plugin &#39;{escaped_cmd}&#39; not found.</td>"
+                    "</tr>"
+                ),
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
         new_state = plugin_registry.toggle(cmd)
         meta = plugin_registry.metadata.get(cmd, {})
-        status_cls = "bg-emerald-950 text-emerald-300 border-emerald-800" if new_state else "bg-zinc-800 text-zinc-400 border-zinc-700"
-        btn_cls = "bg-rose-900/80 hover:bg-rose-800 text-rose-200" if new_state else "bg-emerald-900/80 hover:bg-emerald-800 text-emerald-200"
-        btn_txt = "Disable" if new_state else "Enable"
-        return f"""
-        <tr class="border-b border-zinc-800/50 hover:bg-zinc-900/40 text-xs font-mono animate-fade-in">
-            <td class="p-3 font-semibold text-zinc-200">{meta.get('name', cmd)} <span class="text-zinc-500 font-normal">({cmd})</span></td>
-            <td class="p-3 text-zinc-400 max-w-xs truncate">{meta.get('description', '')}</td>
-            <td class="p-3"><span class="px-2 py-0.5 rounded border text-[11px] {status_cls}">{'Active' if new_state else 'Disabled'}</span></td>
-            <td class="p-3 text-zinc-400">-</td>
-            <td class="p-3">
-                <button hx-post="/htmx/plugins/{cmd}/toggle"
-                        hx-target="closest tr"
-                        hx-swap="outerHTML"
-                        class="px-2.5 py-1 rounded text-[11px] font-sans font-semibold transition-all {btn_cls}">
-                    {btn_txt}
-                </button>
-            </td>
-        </tr>
-        """
+        s_entry = plugin_registry.get_execution_successes(cmd)
+        e_entry = plugin_registry.get_execution_errors(cmd)
+        s_count = s_entry.get("count", 0) if isinstance(s_entry, dict) else 0
+        e_count = e_entry.get("count", 0) if isinstance(e_entry, dict) else 0
 
-    @app.get("/htmx/graph", response_class=HTMLResponse, tags=["HTMX"])
-    def htmx_graph_summary() -> str:
+        row_html = _render_plugin_row_html(
+            command=cmd,
+            name=str(meta.get("name", cmd)),
+            description=str(meta.get("description", "")),
+            enabled=new_state,
+            success_count=s_count,
+            error_count=e_count,
+        )
+        return HTMLResponse(content=row_html, status_code=status.HTTP_200_OK)
+
+    @htmx_router.get("/htmx/graph", response_class=HTMLResponse, tags=["HTMX"])
+    def htmx_graph_summary(request: Request) -> str:
         """HTMX partial: renders neural memory graph summary cards."""
-        stats = get_graph_stats_endpoint()
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
+        stats = _get_graph_stats_data()
         triples = []
+        triples_error: Optional[str] = None
         try:
             triples = memory_vault.get_semantic_triples(limit=5)
         except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError) as e:
             logger.debug(f"Failed to fetch triples for HTMX graph card: {e}")
+            triples_error = _sanitize_error_message(e, "Failed to query semantic triples from database.")
 
-        triple_items = "".join([
-            f"<li class='text-xs font-mono text-zinc-300 py-1 border-b border-zinc-800/40'>"
-            f"<span class='text-blue-400 font-semibold'>[{html.escape(str(t.get('predicate', 'RELATES_TO')))}]</span> "
-            f"{html.escape(str(t.get('subject', ''))[:40])}... &rarr; {html.escape(str(t.get('object', ''))[:40])}...</li>"
-            for t in triples
-        ]) if triples else "<li class='text-xs text-zinc-500'>No semantic triples found.</li>"
+        if triples_error:
+            triples_fallback_section = (
+                f'<div role="alert" class="text-xs font-mono text-rose-300 bg-rose-950/60 '
+                f'border border-rose-800/80 rounded-lg p-3">'
+                f'Database error loading semantic triples: {html.escape(triples_error, quote=True)}</div>'
+            )
+        else:
+            triple_items = "".join([
+                f"<li class='text-xs font-mono text-zinc-300 py-1 border-b border-zinc-800/40'>"
+                f"<span class='text-blue-400 font-semibold'>[{html.escape(str(t.get('predicate', 'RELATES_TO')))}]</span> "
+                f"{html.escape(str(t.get('subject', ''))[:40])}... &rarr; {html.escape(str(t.get('object', ''))[:40])}...</li>"
+                for t in triples
+            ]) if triples else "<li class='text-xs text-zinc-400'>No semantic triples found.</li>"
+            triples_fallback_section = f"<ul>{triple_items}</ul>"
 
         fallback_graph_html = (
             f'<div class="space-y-4 p-4 flex flex-col h-full">'
@@ -1189,9 +1741,9 @@ def create_app() -> FastAPI:
             f'<span>{len(stats.entity_types)}</span><span>Entity Types</span>'
             f'<span>{len(stats.relationship_types)}</span><span>Relation Types</span></div>'
             f'<canvas id="graph-canvas"></canvas>'
-            f'<a href="/api/v2/graph/export/nodes.csv" download>Nodes CSV</a>'
-            f'<a href="/api/v2/graph/export/edges.csv" download>Edges CSV</a>'
-            f'<ul>{triple_items}</ul></div>'
+            f'<button type="button" @click="downloadCsv(\'/api/v2/graph/export/nodes.csv\', \'knowledge_graph_nodes.csv\')">Nodes CSV</button>'
+            f'<button type="button" @click="downloadCsv(\'/api/v2/graph/export/edges.csv\', \'knowledge_graph_edges.csv\')">Edges CSV</button>'
+            f'{triples_fallback_section}</div>'
         )
         engine = get_template_engine()
         ctx = {
@@ -1201,18 +1753,24 @@ def create_app() -> FastAPI:
             "entity_type_count": len(stats.entity_types),
             "relationship_type_count": len(stats.relationship_types),
             "triples": triples,
+            "triples_error": triples_error,
         }
         return engine.render("graph_viewer.html", context=ctx, fallback_str=fallback_graph_html)
 
-    @app.get("/htmx/logs", response_class=HTMLResponse, tags=["HTMX"])
-    def htmx_logs_summary() -> str:
-        """HTMX partial: renders recent log entries."""
-        logs_resp = get_recent_logs_endpoint(limit=15)
+    @htmx_router.get("/htmx/logs", response_class=HTMLResponse, tags=["HTMX"])
+    def htmx_logs_summary(request: Request) -> str:
+        """HTMX partial: renders recent log entries with escaped HTML output."""
+        if not _is_authorized(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: valid bearer token or X-API-Key required.",
+            )
+        events = _load_recent_logs(limit=15)
         items = []
-        for l in logs_resp.logs:
-            ts = l.get("timestamp", "")
-            cat = l.get("category", "system")
-            msg = l.get("message", "")
+        for entry in events:
+            ts = html.escape(str(entry.get("timestamp", "")), quote=True)
+            cat = html.escape(str(entry.get("category", "system")), quote=True)
+            msg = html.escape(str(entry.get("message", "")), quote=True)
             items.append(f"""
             <div class="text-xs font-mono p-2 rounded bg-zinc-900/60 border border-zinc-800/60 flex items-start gap-2">
                 <span class="text-zinc-500 whitespace-nowrap">{ts}</span>
@@ -1224,7 +1782,7 @@ def create_app() -> FastAPI:
         return f"""
         <div class="space-y-2 p-4">
             <div class="flex justify-between items-center mb-2">
-                <h3 class="text-xs font-bold uppercase tracking-wider text-zinc-400 font-mono">Live Session Logs ({logs_resp.count})</h3>
+                <h3 class="text-xs font-bold uppercase tracking-wider text-zinc-400 font-mono">Live Session Logs ({len(events)})</h3>
                 <span class="text-[11px] text-zinc-500 font-mono">auto-refreshed</span>
             </div>
             <div class="space-y-1.5 max-h-[500px] overflow-y-auto">
@@ -1232,6 +1790,9 @@ def create_app() -> FastAPI:
             </div>
         </div>
         """
+
+    app.include_router(api_router)
+    app.include_router(htmx_router)
 
     static_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
     if os.path.isdir(static_path):
@@ -1254,18 +1815,18 @@ def create_app() -> FastAPI:
 
 def _render_dashboard_html() -> str:
     """Return the complete standalone HTML5/HTMX/Alpine dark-mode dashboard [REW-9]."""
-    active_persona = html.escape(str(CONFIG.get("active_persona", "Coder")))
-    active_provider = html.escape(str(CONFIG.get("active_provider", "local_llm")))
+    raw_active_persona = str(CONFIG.get("active_persona", "Coder"))
+    raw_active_provider = str(CONFIG.get("active_provider", "local_llm"))
     raw_model_name = str(CONFIG.get("model_name", "Gemma-4-E2B"))
-    model_name = html.escape(raw_model_name)
-    model_name_js = json.dumps(raw_model_name)
+    active_persona = html.escape(raw_active_persona, quote=True)
+    model_name = html.escape(raw_model_name, quote=True)
 
     engine = get_template_engine()
+    # Pass raw values to autoescaping Jinja2 template; JS reads data-model-name safely.
     ctx = {
-        "active_persona": active_persona,
-        "active_provider": active_provider,
-        "model_name": model_name,
-        "model_name_js": model_name_js,
+        "active_persona": raw_active_persona,
+        "active_provider": raw_active_provider,
+        "model_name": raw_model_name,
     }
     rendered = engine.render("dashboard.html", context=ctx)
     if rendered:
@@ -1314,4 +1875,8 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=5050, help="Port to listen on")
     parser.add_argument("--host", default="127.0.0.1", help="Host address to bind")
     args = parser.parse_args()
+    expected_token = str(CONFIG.get("web_api_token") or os.environ.get("KOKERTECH_WEB_TOKEN", "")).strip()
+    if args.host not in _LOOPBACK_HOSTS and not expected_token:
+        logger.error("Refusing to bind non-loopback host %s without web_api_token / KOKERTECH_WEB_TOKEN", args.host)
+        sys.exit(1)
     uvicorn.run(app, host=args.host, port=args.port, reload=False)

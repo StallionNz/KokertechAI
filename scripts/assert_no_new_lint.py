@@ -20,6 +20,8 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import ast
+import functools
 import json
 import os
 import subprocess
@@ -68,18 +70,69 @@ def _violations() -> list[dict]:
         data = json.loads(out) if out.strip() else []
     except json.JSONDecodeError:
         sys.stderr.write("ruff produced non-JSON output — tool failure.\n")
-        raise SystemExit(2)
+        raise SystemExit(2) from None
     for v in data:
         if "filename" in v:
             v["filename"] = _relpath(v["filename"])
     return data
 
 
+@functools.lru_cache(maxsize=None)
+def _symbol_spans(rel_filename: str) -> tuple[tuple[int, int, str], ...]:
+    """Return sorted (start_line, end_line, qualified_name) spans for a Python file."""
+    if not rel_filename or not rel_filename.endswith(".py"):
+        return ()
+    full_path = os.path.join(PROJECT_ROOT, rel_filename)
+    if not os.path.isfile(full_path):
+        return ()
+    try:
+        with open(full_path, encoding="utf-8", errors="replace") as f:
+            tree = ast.parse(f.read(), filename=rel_filename)
+    except (OSError, SyntaxError, ValueError):
+        return ()
+    spans: list[tuple[int, int, str]] = []
+
+    def _walk(node: ast.AST, prefix: str = "") -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                qual = f"{prefix}.{child.name}" if prefix else child.name
+                end_line = getattr(child, "end_lineno", child.lineno) or child.lineno
+                spans.append((child.lineno, end_line, qual))
+                _walk(child, qual)
+            else:
+                _walk(child, prefix)
+
+    _walk(tree)
+    return tuple(spans)
+
+
+def _enclosing_symbol(rel_filename: str, row: int) -> str:
+    """Resolve the innermost enclosing class/function name for ``(rel_filename, row)``."""
+    if not rel_filename or row <= 0:
+        return ""
+    best_name = ""
+    best_len = sys.maxsize
+    for start, end, name in _symbol_spans(rel_filename):
+        if start <= row <= end and (end - start) < best_len:
+            best_name = name
+            best_len = end - start
+    return best_name
+
+
 def _key(v: dict) -> tuple:
-    # path:code:logical symbol; message text is ignored so trivial rewordings
-    # between ruff versions do not re-trigger baselined debt.
-    return (v.get("filename", ""), v.get("code", ""),
-            (v.get("logical_location") or {}).get("name", ""))
+    # path:code:enclosing symbol; message text is ignored so trivial rewordings
+    # between ruff versions do not re-trigger baselined debt. When Ruff omits
+    # logical_location (standard JSON output), resolve the enclosing class or
+    # function via AST from (filename, location.row) for both current and
+    # baseline entries.
+    filename = v.get("filename", "")
+    code = v.get("code", "")
+    sym = (v.get("logical_location") or {}).get("name", "")
+    if not sym:
+        row = (v.get("location") or {}).get("row") or 0
+        if isinstance(row, int) and row > 0:
+            sym = _enclosing_symbol(filename, row)
+    return (filename, code, sym)
 
 
 def main() -> int:
@@ -90,6 +143,13 @@ def main() -> int:
 
     current = _violations()
     if args.rebaseline:
+        for v in current:
+            if not (v.get("logical_location") or {}).get("name"):
+                row = (v.get("location") or {}).get("row") or 0
+                if isinstance(row, int) and row > 0:
+                    sym = _enclosing_symbol(v.get("filename", ""), row)
+                    if sym:
+                        v["logical_location"] = {"name": sym}
         with open(BASELINE_PATH, "w", encoding="utf-8") as f:
             json.dump(current, f, indent=1)
         print(f"Rebaselined {len(current)} violations -> {BASELINE_PATH}")

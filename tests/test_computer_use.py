@@ -209,8 +209,8 @@ class TestScreenshot(BaseActionTest):
 
     def test_custom_path(self):
         import computer_use as cu
-        result = cu.screenshot("/tmp/test.png")
-        self.mock_pa.screenshot.assert_called_once_with("/tmp/test.png")
+        result = cu.screenshot("shots/test.png")
+        self.mock_pa.screenshot.assert_called_once_with("shots/test.png")
         assert "Screenshot" in result
 
     def test_no_pyautogui(self):

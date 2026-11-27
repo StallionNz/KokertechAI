@@ -144,6 +144,65 @@ def test_missing_task():
     logger.ok("TEST 4 PASSED")
 
 
+def test_openai_tool_schemas_not_double_converted():
+    """REGRESSION GUARD (Batch 2B): registry.get_tools_for_llm() schemas keep their real name, never 'unknown'."""
+    from unittest.mock import MagicMock, patch
+    from services.tool_use_agent import ToolUseAgent, clear_tool_schema_cache
+
+    clear_tool_schema_cache()
+    llm_schemas = [
+        {
+            "name": "WEB_SEARCH",
+            "description": "Search the web",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        },
+        {"action": "LEGACY_PING", "host": "target host"},
+    ]
+    fake_provider = MagicMock()
+    fake_provider.chat_completion.return_value = {"content": "Done.", "error": None}
+
+    with patch("services.tool_use_agent.get_provider", return_value=fake_provider), \
+         patch("services.tool_use_agent._get_cached_tool_schemas", return_value=llm_schemas):
+        agent = ToolUseAgent(provider_name="local_llm", model="test-model")
+        out = agent.execute("Say hello")
+
+    assert out == "Done."
+    passed_tools = fake_provider.chat_completion.call_args.kwargs["tools"]
+    assert len(passed_tools) == 2
+    assert passed_tools[0] == {"type": "function", "function": llm_schemas[0]}
+    assert passed_tools[0]["function"]["name"] == "WEB_SEARCH"
+    assert passed_tools[1]["type"] == "function"
+    assert passed_tools[1]["function"]["name"] == "LEGACY_PING"
+
+
+def test_webhook_mcp_connect_and_nested_payload_destructive_guard():
+    """REGRESSION GUARD (Batch 2B): WEBHOOK, MCP_CONNECT, and nested target/payload dicts are flagged destructive."""
+    from services.tool_use_agent import ToolUseAgent
+
+    assert ToolUseAgent._is_destructive_tool({"action": "WEBHOOK", "url": "http://example.com"})
+    assert ToolUseAgent._is_destructive_tool({"action": "MCP_CONNECT", "url": "http://localhost:9000"})
+    assert ToolUseAgent._is_destructive_tool(
+        {"action": "WEBHOOK", "target": "EXECUTE_SCRIPT", "payload": {"code": "print(1)"}}
+    )
+    assert ToolUseAgent._is_destructive_tool(
+        {"action": "DISPATCH", "target": "EXECUTE_SCRIPT", "payload": {"code": "print(1)"}}
+    )
+    assert ToolUseAgent._is_destructive_tool(
+        {"action": "PROXY", "payload": {"action": "DELETE_FILE", "path": "notes.txt"}}
+    )
+    assert ToolUseAgent._is_destructive_tool(
+        {"action": "PROXY", "payload": '{"action": "WRITE_FILE", "path": "x.txt"}'}
+    )
+    assert ToolUseAgent._is_destructive_tool(
+        {"action": "PROXY", "payload": {"code": "import os\nos.popen('id')"}}
+    )
+    assert not ToolUseAgent._is_destructive_tool({"action": "WEB_SEARCH", "query": "python docs"})
+
+
 @requires_provider
 def test_unknown_command():
     """Test: ToolUseAgent handles unknown tool calls gracefully."""

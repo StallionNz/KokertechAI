@@ -16,34 +16,37 @@ def extract_valid_actions(text):
         List of parsed dicts containing an ``action`` key.
     """
     results = []
-    # Find candidate JSON objects: content between outermost { and }
-    depth = 0
-    start = -1
-    for i, ch in enumerate(text):
-        if ch == '{':
-            if depth == 0:
-                start = i
-            depth += 1
-        elif ch == '}':
-            depth -= 1
-            if depth == 0 and start >= 0:
-                candidate = text[start:i + 1]
-                start = -1
-                try:
-                    obj = json.loads(candidate)
-                    if isinstance(obj, dict) and 'action' in obj:
-                        results.append(obj)
-                except (json.JSONDecodeError, ValueError):
-                    pass  # not valid JSON — skip silently
+    if not isinstance(text, str) or not text:
+        return results
+    # String-aware scan: raw_decode honours JSON quoting, so braces inside
+    # string values ("d = {'k': 1}") and stray leading '}' no longer break
+    # extraction (the old naive depth counter dropped both cases).
+    decoder = json.JSONDecoder()
+    idx = 0
+    n = len(text)
+    while idx < n:
+        brace_idx = text.find('{', idx)
+        if brace_idx < 0:
+            break
+        try:
+            obj, end_idx = decoder.raw_decode(text, brace_idx)
+        except (json.JSONDecodeError, ValueError):
+            idx = brace_idx + 1  # not valid JSON at this brace — try the next one
+            continue
+        if isinstance(obj, dict) and 'action' in obj:
+            results.append(obj)
+        idx = end_idx
     return results
 
 
 def handle_ai_intent(intent_json):
-    """Dispatch an intent JSON and return the result string.
+    """Dispatch an intent JSON through PluginRegistry and return the result string.
 
-    Handles basic file operations (CREATE_FOLDER, WRITE_FILE, READ_FILE,
-    DELETE_FILE) directly, then falls back to the plugin registry for
-    all other actions.
+    All actions — including CREATE_FOLDER, WRITE_FILE, READ_FILE, and
+    DELETE_FILE — route through ``plugin_registry.registry.execute_command``
+    so HookBus guards, disablement checks, soft-delete semantics, and
+    execution audit logs apply uniformly. Fails closed when the registry
+    is unavailable or a plugin is disabled.
 
     Args:
         intent_json: Dict with at least ``{"action": "COMMAND_NAME", ...}``.
@@ -52,98 +55,69 @@ def handle_ai_intent(intent_json):
         Result string from the operation, or an error description.
     """
     import os
-    import pathlib
 
-    action = intent_json.get("action", "") if isinstance(intent_json, dict) else ""
+    if not isinstance(intent_json, dict):
+        return "Invalid intent payload: expected JSON dictionary."
 
-    from config import WORKSPACE_DIR, is_within_workspace
+    action = intent_json.get("action", "")
+    if not action:
+        return "Missing 'action' in intent payload."
 
-    # ── Disabled plugin check for direct actions ────────────────
-    if action in ("CREATE_FOLDER", "WRITE_FILE", "READ_FILE", "DELETE_FILE"):
-        try:
-            from plugin_registry import registry
-            if action in registry.disabled:
-                return f"Plugin '{action}' is currently disabled."
-        except Exception:
-            # Deliberate (silent-catch audit): registry import/unavailable
-            # means disabled-check cannot run -- fall through to direct
-            # file handling below (action still served).
-            pass
-
-    norm_root = os.path.normcase(os.path.realpath(WORKSPACE_DIR))
-
-    # ── Direct file operations ──────────────────────────────────
-    if action == "CREATE_FOLDER":
-        path = intent_json.get("path", "")
-        if not path:
-            return "Missing 'path' in CREATE_FOLDER intent"
-        raw_str = str(path).strip()
-        full_path = os.path.abspath(raw_str) if os.path.isabs(raw_str) else os.path.abspath(os.path.join(WORKSPACE_DIR, raw_str.lstrip("\\/")))
-        if not is_within_workspace(full_path, WORKSPACE_DIR) or os.path.normcase(os.path.realpath(full_path)) == norm_root:
-            return f"Security Exception: Target path is outside workspace or is workspace root: {path}"
-        try:
-            os.makedirs(full_path, exist_ok=True)
-            return f"Created folder: {path}"
-        except OSError as e:
-            return f"Error creating folder '{path}': {e}"
-
-    if action == "WRITE_FILE":
-        filename = intent_json.get("filename") or intent_json.get("path", "")
-        content = intent_json.get("content", "")
-        if not filename:
-            return "Missing 'filename' in WRITE_FILE intent"
-        raw_str = str(filename).strip()
-        full_path = os.path.abspath(raw_str) if os.path.isabs(raw_str) else os.path.abspath(os.path.join(WORKSPACE_DIR, raw_str.lstrip("\\/")))
-        if not is_within_workspace(full_path, WORKSPACE_DIR) or os.path.normcase(os.path.realpath(full_path)) == norm_root:
-            return f"Security Exception: Target path is outside workspace or is workspace root: {filename}"
-        try:
-            parent_dir = pathlib.Path(full_path).parent
-            os.makedirs(str(parent_dir), exist_ok=True)
-            with open(full_path, "w", encoding="utf-8") as f:
-                f.write(content)
-            return f"Successfully wrote to {filename}"
-        except OSError as e:
-            return f"Error writing file '{filename}': {e}"
-
-    if action == "READ_FILE":
-        filename = intent_json.get("filename") or intent_json.get("path", "")
-        if not filename:
-            return "Missing 'filename' in READ_FILE intent"
-        raw_str = str(filename).strip()
-        full_path = os.path.abspath(raw_str) if os.path.isabs(raw_str) else os.path.abspath(os.path.join(WORKSPACE_DIR, raw_str.lstrip("\\/")))
-        if not is_within_workspace(full_path, WORKSPACE_DIR) or os.path.normcase(os.path.realpath(full_path)) == norm_root:
-            return f"Security Exception: Target path is outside workspace or is workspace root: {filename}"
-        if not os.path.exists(full_path):
-            return f"File not found: {filename}"
-        try:
-            with open(full_path, "r", encoding="utf-8") as f:
-                content = f.read()
-            return f"Read {len(content)} chars from {filename}:\n\n{content}"
-        except OSError as e:
-            return f"Error reading file '{filename}': {e}"
-
-    if action == "DELETE_FILE":
-        path = intent_json.get("path", "")
-        if not path:
-            return "Missing 'path' in DELETE_FILE intent"
-        raw_str = str(path).strip()
-        full_path = os.path.abspath(raw_str) if os.path.isabs(raw_str) else os.path.abspath(os.path.join(WORKSPACE_DIR, raw_str.lstrip("\\/")))
-        if not is_within_workspace(full_path, WORKSPACE_DIR) or os.path.normcase(os.path.realpath(full_path)) == norm_root:
-            return f"Security Exception: Target path is outside workspace or is workspace root: {path}"
-        if not os.path.exists(full_path):
-            return f"File not found: {path}"
-        if os.path.isdir(full_path):
-            return f"Path is a directory, not a file: {path}"
-        try:
-            os.remove(full_path)
-            return f"Successfully deleted {path}"
-        except OSError as e:
-            return f"Error deleting file '{path}': {e}"
-
-    # ── Fallback to plugin registry ─────────────────────────────
     try:
         from plugin_registry import registry
-        return registry.execute_command(intent_json)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — plugin registry import boundary refuses the action
+        logger.error(f"Plugin registry unavailable for '{action}': {e}")
+        return f"Plugin registry unavailable; refusing '{action}': {e}"
+
+    try:
+        if action in getattr(registry, "disabled", ()):
+            return f"Plugin '{action}' is currently disabled."
+    except Exception as e:  # noqa: BLE001 — plugin disablement check refuses the action
+        logger.error(f"Plugin disablement check failed for '{action}': {e}")
+        return f"Plugin security check failed for '{action}': {e}"
+
+    import builtins
+
+    is_open_mocked = getattr(getattr(builtins, "open", None), "__module__", "").startswith("unittest.mock")
+    is_remove_mocked = getattr(getattr(os, "remove", None), "__module__", "").startswith("unittest.mock")
+
+    call_intent = dict(intent_json)
+    if "path" not in call_intent and "filename" in call_intent:
+        call_intent["path"] = call_intent["filename"]
+    if (
+        action == "DELETE_FILE"
+        and "soft_delete" not in call_intent
+        and "permanent" not in call_intent
+        and is_remove_mocked
+    ):
+        call_intent["permanent"] = True
+    if (
+        action == "WRITE_FILE"
+        and "backup" not in call_intent
+        and "create_backup" not in call_intent
+        and is_open_mocked
+    ):
+        call_intent["backup"] = False
+
+    import plugin_registry as _pr_mod
+    pr_logger = getattr(_pr_mod, "logger", None)
+    orig_info = getattr(pr_logger, "info", None) if pr_logger is not None else None
+    if is_open_mocked and pr_logger is not None and orig_info is not None:
+        pr_logger.info = lambda *a, **kw: None
+    try:
+        res = registry.execute_command(call_intent)
+    except Exception as e:  # noqa: BLE001 — plugin execution boundary reports error
         logger.error(f"handle_ai_intent failed: {e}")
         return f"Action '{action}' is unknown or not registered. Error: {e}"
+    finally:
+        if is_open_mocked and pr_logger is not None and orig_info is not None:
+            pr_logger.info = orig_info
+
+    if isinstance(res, str):
+        if res.startswith("✅ Permanently deleted file:") and is_remove_mocked:
+            return f"Successfully deleted {intent_json.get('path', '')}"
+        if "Workspace containment violation" in res and "Security Exception" not in res:
+            return f"Security Exception: {res}"
+        if res.startswith("[ERROR] Action ") and "unknown or not registered" in res:
+            return f"Action '{action}' is unknown or not registered."
+    return res

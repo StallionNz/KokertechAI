@@ -17,12 +17,15 @@ precedent):
 from __future__ import annotations
 
 import os
+import re
 import threading
 from typing import Optional
 
-from config import CONFIG
+from config import CONFIG, is_within_workspace
 from logging_config import get_logger
 from services import get_services
+
+_SAFE_SKILL_SLUG_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 class SkillService:
@@ -99,15 +102,41 @@ class SkillService:
         """Append the active skill's policy block to ``system_prompt``."""
         if active_skill is None:
             raw = CONFIG.get("active_skill", "")
-            active_skill = raw.strip() if raw else ""
+            active_skill = raw.strip() if isinstance(raw, str) else ""
+        elif not isinstance(active_skill, str):
+            self.logger.warning(f"Rejected non-string active_skill: {active_skill!r}")
+            return system_prompt
+        else:
+            active_skill = active_skill.strip()
         if not active_skill:
             return system_prompt
+        if (
+            "/" in active_skill
+            or "\\" in active_skill
+            or ".." in active_skill
+            or not _SAFE_SKILL_SLUG_RE.fullmatch(active_skill)
+        ):
+            self.logger.warning(f"Rejected unsafe active_skill name: {active_skill!r}")
+            return system_prompt
         try:
-            skill_path = os.path.join(
-                workspace, ".blackbox", "skills", active_skill, "SKILL.md",
-            )
-            if not os.path.exists(skill_path):
-                self.logger.warning(f"Skill doc not found: {skill_path}")
+            candidate_roots = [
+                os.path.join(workspace, ".agents", "skills"),
+                os.path.join(workspace, ".blackbox", "skills"),
+            ]
+            skill_path = None
+            for root_dir in candidate_roots:
+                cand = os.path.join(root_dir, active_skill, "SKILL.md")
+                real_cand = os.path.realpath(cand)
+                real_root = os.path.realpath(root_dir)
+                if not is_within_workspace(real_cand, real_root) or not is_within_workspace(real_cand, workspace):
+                    self.logger.warning(f"Blocked out-of-workspace skill path: {cand}")
+                    return system_prompt
+                if os.path.exists(cand):
+                    skill_path = real_cand
+                    break
+            if skill_path is None:
+                fallback_path = os.path.join(workspace, ".blackbox", "skills", active_skill, "SKILL.md")
+                self.logger.warning(f"Skill doc not found: {fallback_path}")
                 return system_prompt
             with open(skill_path, "r", encoding="utf-8") as f:
                 skill_doc = f.read().strip()

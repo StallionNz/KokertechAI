@@ -1,7 +1,7 @@
 """Unit tests for workers.py — AIWorker, DesireWorker, VoiceRecorderWorker, AuditorWorker."""
 import sys
 import unittest
-from unittest.mock import MagicMock, patch, PropertyMock
+from unittest.mock import MagicMock, patch
 
 class TestAIWorker(unittest.TestCase):
 

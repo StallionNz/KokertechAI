@@ -117,6 +117,20 @@ class TestCognitiveAgencyTabMixin(unittest.TestCase):
         self.assertEqual(obj.models_table.rowCount(), 1)
         self.assertEqual(obj.models_table.item(0, 0).text(), "test-model")
 
+    def test_refresh_agency_data_default_runs_off_gui_thread(self):
+        """The default refresh must hand the SQLite read to a worker thread."""
+        from tabs.cognitive_agency_tab import CognitiveAgencyTabMixin
+        obj = CognitiveAgencyTabMixin()
+        with patch.object(obj, "refresh_agency_data"):
+            obj._tab = obj.create_agency_tab()
+        obj._refresh_available_models = MagicMock()
+        with patch("os.path.exists", return_value=True), \
+                patch("tabs.cognitive_agency_tab.threading.Thread") as thread_cls:
+            obj.refresh_agency_data()
+        thread_cls.assert_called_once()
+        self.assertTrue(thread_cls.call_args.kwargs.get("daemon"))
+        self.assertEqual(obj.bias_table.rowCount(), 0)
+
     def test_refresh_agency_data_db_not_exists(self):
         from tabs.cognitive_agency_tab import CognitiveAgencyTabMixin
         obj = CognitiveAgencyTabMixin()
@@ -125,7 +139,7 @@ class TestCognitiveAgencyTabMixin(unittest.TestCase):
         # Call the real refresh_agency_data with DB path not existing
         p1 = patch("os.path.exists", return_value=False)
         with p1:
-            obj.refresh_agency_data()
+            obj.refresh_agency_data(background=False)
         # Tables should still be empty (early return when DB missing)
         self.assertEqual(obj.bias_table.rowCount(), 0)
         self.assertEqual(obj.growth_table.rowCount(), 0)
@@ -146,7 +160,7 @@ class TestCognitiveAgencyTabMixin(unittest.TestCase):
         p1 = patch("os.path.exists", return_value=True)
         p2 = patch("sqlite3.connect", return_value=mock_conn)
         with p1, p2:
-            obj.refresh_agency_data()
+            obj.refresh_agency_data(background=False)
 
         self.assertEqual(obj.bias_table.rowCount(), 1)
         self.assertEqual(obj.bias_table.item(0, 0).text(), "2026-07-09")
@@ -176,7 +190,7 @@ class TestCognitiveAgencyTabMixin(unittest.TestCase):
         p1 = patch("os.path.exists", return_value=True)
         p2 = patch("sqlite3.connect", return_value=mock_conn)
         with p1, p2:
-            obj.refresh_agency_data()
+            obj.refresh_agency_data(background=False)
 
         self.assertEqual(obj.growth_table.rowCount(), 1)
         self.assertEqual(obj.growth_table.item(0, 2).text(), "-5.0%")
@@ -192,7 +206,7 @@ class TestCognitiveAgencyTabMixin(unittest.TestCase):
         p1 = patch("os.path.exists", return_value=True)
         p2 = patch("sqlite3.connect", side_effect=sqlite3.Error("DB locked"))
         with p1, p2:
-            obj.refresh_agency_data()
+            obj.refresh_agency_data(background=False)
         obj.log_to_audit.assert_called_once()
         self.assertIn("Failed to refresh", obj.log_to_audit.call_args[0][0])
 

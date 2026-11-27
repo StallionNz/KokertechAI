@@ -9,7 +9,6 @@ import pytest
 from services.code_intelligence import CodeIntelligence
 from services.code_intelligence_factory import (
     CodeIntelligenceFactory,
-    get_code_intelligence_factory,
 )
 
 

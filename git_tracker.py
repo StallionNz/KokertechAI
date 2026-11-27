@@ -10,12 +10,11 @@ Provides:
 
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
-import json
-from datetime import datetime, timedelta
-from typing import Optional, List, Dict, Tuple, Any
+from typing import List, Tuple
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
@@ -24,6 +23,11 @@ WORKSPACE_DIR = os.path.dirname(os.path.abspath(__file__))
 from logging_config import get_logger
 
 logger = get_logger(name="GitTracker")
+
+# Resolve the git executable once so a poisoned PATH entry cannot hijack
+# the subprocess calls below (S607). Falls back to the bare name when git is
+# not installed; each caller already handles FileNotFoundError.
+GIT_EXECUTABLE = shutil.which("git") or "git"
 
 
 class FileChange:
@@ -144,12 +148,11 @@ class GitTracker(QObject):
         """Return recent commit history.  Returns an empty list when
         the workspace is not a git repository."""
         target = self.repo_path or WORKSPACE_DIR
-        git_dir = os.path.join(target, ".git")
-        if not os.path.isdir(git_dir):
+        if not self.is_git_repo():
             return []
         try:
-            result = subprocess.run(
-                ["git", "log", f"-{count}", "--format=%h %s"],
+            result = subprocess.run(  # noqa: S603 — fixed git argv list resolved from GIT_EXECUTABLE; no shell
+                [GIT_EXECUTABLE, "log", f"-{count}", "--format=%h %s"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=target,
                 timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
@@ -178,8 +181,8 @@ class GitTracker(QObject):
 
         try:
             # Single consolidated porcelain call with branch header (-b)
-            result = subprocess.run(
-                ["git", "status", "--porcelain", "-b"],
+            result = subprocess.run(  # noqa: S603 — static argv, no shell
+                [GIT_EXECUTABLE, "status", "--porcelain", "-b"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=target,
                 timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
@@ -219,7 +222,9 @@ class GitTracker(QObject):
                     fpath = line[3:].strip()
                     # Handle renaming: "R  old -> new"
                     if " -> " in fpath:
-                        fpath = fpath.split(" -> ")[-1]
+                        fpath = fpath.split(" -> ")[-1].strip()
+                    if len(fpath) >= 2 and fpath.startswith('"') and fpath.endswith('"'):
+                        fpath = fpath[1:-1].replace('\\"', '"').replace("\\\\", "\\")
 
                     if xy == "??":
                         status.untracked.append(fpath)
@@ -260,16 +265,16 @@ class GitTracker(QObject):
         """Return the git diff for a specific file."""
         target = self.repo_path or WORKSPACE_DIR
         try:
-            result = subprocess.run(
-                ["git", "diff", "--", filepath],
+            result = subprocess.run(  # noqa: S603 — fixed git argv list resolved from GIT_EXECUTABLE; no shell
+                [GIT_EXECUTABLE, "diff", "--", filepath],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=target,
                 timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if result.returncode == 0:
                 return result.stdout
             # Try staged diff
-            result = subprocess.run(
-                ["git", "diff", "--cached", "--", filepath],
+            result = subprocess.run(  # noqa: S603 — fixed git argv list resolved from GIT_EXECUTABLE; no shell
+                [GIT_EXECUTABLE, "diff", "--cached", "--", filepath],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=target,
                 timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
@@ -280,9 +285,9 @@ class GitTracker(QObject):
     def get_diff(self, staged: bool = False) -> str:
         """Return the full git diff, optionally for staged changes only."""
         target = self.repo_path or WORKSPACE_DIR
-        cmd = ["git", "diff", "--cached"] if staged else ["git", "diff"]
+        cmd = [GIT_EXECUTABLE, "diff", "--cached"] if staged else [GIT_EXECUTABLE, "diff"]
         try:
-            result = subprocess.run(
+            result = subprocess.run(  # noqa: S603 — fixed git argv list resolved from GIT_EXECUTABLE; no shell
                 cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=target,
                 timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
@@ -292,27 +297,49 @@ class GitTracker(QObject):
 
     def stage_file(self, filepath: str) -> bool:
         """Stage a file for commit."""
+        return self.stage_files([filepath])
+
+    def stage_files(self, filepaths: List[str], chunk_size: int = 100) -> bool:
+        """Stage multiple files in chunked git add subprocess calls."""
+        paths = [p for p in filepaths if p]
+        if not paths:
+            return True
         target = self.repo_path or WORKSPACE_DIR
         try:
-            result = subprocess.run(
-                ["git", "add", "--", filepath],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=target,
-                timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            return result.returncode == 0
+            for i in range(0, len(paths), max(1, chunk_size)):
+                chunk = paths[i:i + max(1, chunk_size)]
+                result = subprocess.run(  # noqa: S603
+                    [GIT_EXECUTABLE, "add", "--", *chunk],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=target,
+                    timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if result.returncode != 0:
+                    return False
+            return True
         except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
             return False
 
     def unstage_file(self, filepath: str) -> bool:
         """Unstage a file."""
+        return self.unstage_files([filepath])
+
+    def unstage_files(self, filepaths: List[str], chunk_size: int = 100) -> bool:
+        """Unstage multiple files in chunked git restore --staged subprocess calls."""
+        paths = [p for p in filepaths if p]
+        if not paths:
+            return True
         target = self.repo_path or WORKSPACE_DIR
         try:
-            result = subprocess.run(
-                ["git", "restore", "--staged", "--", filepath],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=target,
-                timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            return result.returncode == 0
+            for i in range(0, len(paths), max(1, chunk_size)):
+                chunk = paths[i:i + max(1, chunk_size)]
+                result = subprocess.run(  # noqa: S603
+                    [GIT_EXECUTABLE, "restore", "--staged", "--", *chunk],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=target,
+                    timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if result.returncode != 0:
+                    return False
+            return True
         except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
             return False
 
@@ -340,8 +367,8 @@ class GitTracker(QObject):
         """Execute a git commit with the given message."""
         target = self.repo_path or WORKSPACE_DIR
         try:
-            result = subprocess.run(
-                ["git", "commit", "-m", message],
+            result = subprocess.run(  # noqa: S603 — fixed git argv list resolved from GIT_EXECUTABLE; no shell
+                [GIT_EXECUTABLE, "commit", "-m", message],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=target,
                 timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )

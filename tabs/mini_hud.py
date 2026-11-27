@@ -59,7 +59,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from config import CONFIG, WORKSPACE_DIR
+from config import CONFIG, _resolve_bundled_dir
 from logging_config import get_logger
 
 logger = get_logger(name="MiniHUD")
@@ -359,7 +359,10 @@ class PluginWorker(QThread):
                 )
                 return
 
-            success = not (isinstance(res, str) and res.startswith("[ERROR]"))
+            from plugin_registry import result_indicates_failure
+            # Same predicate the registry uses for health scoring: ❌ refusals
+            # and [BLOCKED] denials are failures, not successes.
+            success = not result_indicates_failure(res)
             self.result_signal.emit(str(res), success)
         except (RuntimeError, ValueError, KeyError, OSError, TypeError, AttributeError, IndexError, ImportError) as e:
             self.error_signal.emit(f"Plugin error: {e}")
@@ -419,7 +422,7 @@ from tabs.neon_companion import NeonCompanionWidget  # [REW-4]
 
 
 class MiniHudDialog(QDialog):
-    """Desktop Mini-Jarvis HUD / Floating Command Palette overlay.
+    """Desktop Mini-HUD / Floating Command Palette overlay.
 
     Non-modal floating spotlight window for instantaneous AI prompts,
     quick shell commands, plugin triggering, and memory search without
@@ -454,6 +457,7 @@ class MiniHudDialog(QDialog):
         self._history: List[str] = []
         self._history_index: int = -1
         self._last_mode: str = self.MODE_AI
+        self._omnibar_action_explicitly_selected: bool = False
         self._start_time: float = 0.0
         self._initial_positioned = False
         self._drag_offset: Optional[QPoint] = None
@@ -555,7 +559,7 @@ class MiniHudDialog(QDialog):
         self.input_edit = QLineEdit()
         self.input_edit.setObjectName("hud_input")
         self.input_edit.setPlaceholderText(
-            "Ask Jarvis, >actions, !command, /plugin, ?search... (↵ Run, Esc Close, Ctrl+↵ Main)"
+            "Ask AI, >actions, !command, /plugin, ?search... (↵ Run, Esc Close, Ctrl+↵ Main)"
         )
         self.input_edit.setClearButtonEnabled(True)
         self.input_edit.textChanged.connect(self._on_input_text_changed)
@@ -638,7 +642,7 @@ class MiniHudDialog(QDialog):
         self.output_view.setOpenExternalLinks(False)
         self.output_view.setMinimumHeight(140)
         self.output_view.setMaximumHeight(360)
-        self.output_view.setPlaceholderText("Jarvis output and responses appear here...")
+        self.output_view.setPlaceholderText("AI output and responses appear here...")
         container_layout.addWidget(self.output_view)
 
         # ── 5. Footer & Status Bar ──
@@ -814,7 +818,7 @@ class MiniHudDialog(QDialog):
             if not self.companion.set_character_pack(pack_root):
                 self._companion_settings.remove("companion/pack_root")
         else:
-            default_pack = os.path.join(WORKSPACE_DIR, "assets", "mascot")
+            default_pack = os.path.join(_resolve_bundled_dir("assets"), "mascot")
             if os.path.isdir(default_pack):
                 self.companion.set_character_pack(default_pack)
         self.companion.set_roaming(
@@ -1094,30 +1098,39 @@ class MiniHudDialog(QDialog):
         return self.MODE_AI
 
     def _on_input_text_changed(self, text: str):
-        self._update_mode_indicator(text)
         mode = self._detect_mode(text)
         if mode == self.MODE_PALETTE:
+            self._omnibar_action_explicitly_selected = True
             query = text.strip()[1:].strip()
-            self._update_action_list(query)
+            self._update_action_list(query, select_first=True)
             self.action_list.show()
             self.output_view.hide()
         elif text.strip() and not text.strip().startswith(("!", "/", "?")):
+            self._omnibar_action_explicitly_selected = False
             matches = self.search_actions(text.strip())
             if matches and matches[0][1] >= 0.70:
-                self._update_action_list(text.strip())
+                self._update_action_list(text.strip(), select_first=False)
                 self.action_list.show()
                 self.output_view.hide()
             else:
                 self.action_list.hide()
                 self.output_view.show()
         else:
+            self._omnibar_action_explicitly_selected = False
             self.action_list.hide()
             self.output_view.show()
+        self._update_mode_indicator(text)
 
     def _update_mode_indicator(self, text: str):
         mode = self._detect_mode(text)
-        self._last_mode = mode
-        if mode == self.MODE_PALETTE:
+        action_exec_active = mode == self.MODE_PALETTE or (
+            getattr(self, "_omnibar_action_explicitly_selected", False)
+            and hasattr(self, "action_list")
+            and not self.action_list.isHidden()
+            and self.action_list.currentRow() >= 0
+        )
+        self._last_mode = self.MODE_PALETTE if action_exec_active else mode
+        if action_exec_active:
             self.mode_badge.setText("⚡ Omnibar / Actions")
             self.mode_badge.setStyleSheet(
                 "background-color: #312E81; border: 1px solid #818CF8; "
@@ -1366,7 +1379,7 @@ class MiniHudDialog(QDialog):
         results.sort(key=lambda x: x[1], reverse=True)
         return results
 
-    def _update_action_list(self, query: str):
+    def _update_action_list(self, query: str, select_first: bool = True):
         """Populate self.action_list with matching actions."""
         self.action_list.clear()
         matches = self.search_actions(query)
@@ -1378,7 +1391,7 @@ class MiniHudDialog(QDialog):
             item.setToolTip(f"{action.title}\n{action.description}\nCategory: {action.category}\nShortcut: {action.shortcut}")
             self.action_list.addItem(item)
         if self.action_list.count() > 0:
-            self.action_list.setCurrentRow(0)
+            self.action_list.setCurrentRow(0 if select_first else -1)
 
     def _on_action_item_clicked(self, item: QListWidgetItem):
         self._execute_selected_action(item)
@@ -1436,7 +1449,10 @@ class MiniHudDialog(QDialog):
             CONFIG[config_key] = new_val
             try:
                 from config import save_settings
-                save_settings()
+                if not save_settings():
+                    logger.warning(
+                        f"Failed to save setting {config_key}: config write failed"
+                    )
             except (RuntimeError, OSError, TypeError) as e:
                 logger.warning(f"Failed to save setting {config_key}: {e}")
         state_str = "ON" if new_val else "OFF"
@@ -1466,16 +1482,22 @@ class MiniHudDialog(QDialog):
 
     def _execute_clear_chat(self):
         """Clear the current conversational chat history in main window."""
-        if self._parent and hasattr(self._parent, "output_history"):
-            try:
-                self._parent.output_history.clear()
-                if hasattr(self._parent, "_code_blocks") and isinstance(self._parent._code_blocks, dict):
-                    self._parent._code_blocks.clear()
-                self.status_label.setText("🧹 Chat canvas cleared")
-                self.hide_hud()
-                return
-            except (RuntimeError, AttributeError) as exc:
-                logger.debug("Chat canvas clear ignored: %s", exc)
+        if self._parent:
+            target_canvas = getattr(self._parent, "chat_display", None)
+            if target_canvas is None:
+                target_canvas = getattr(self._parent, "output_history", None)
+            if target_canvas is not None and hasattr(target_canvas, "clear"):
+                try:
+                    target_canvas.clear()
+                    for reg_attr in ("_code_blocks", "code_registry"):
+                        reg_obj = getattr(self._parent, reg_attr, None)
+                        if isinstance(reg_obj, dict):
+                            reg_obj.clear()
+                    self.status_label.setText("🧹 Chat canvas cleared")
+                    self.hide_hud()
+                    return
+                except (RuntimeError, AttributeError) as exc:
+                    logger.debug("Chat canvas clear ignored: %s", exc)
         self.status_label.setText("Chat canvas not accessible")
 
     def _execute_open_global_search(self):
@@ -1502,23 +1524,34 @@ class MiniHudDialog(QDialog):
                     cur = self.action_list.currentRow()
                     nxt = (cur + 1) % self.action_list.count() if cur >= 0 else 0
                     self.action_list.setCurrentRow(nxt)
+                    self._omnibar_action_explicitly_selected = True
+                    self._update_mode_indicator(self.input_edit.text())
                     return True
             elif key == Qt.Key.Key_Up:
                 if not self.action_list.isHidden() and self.action_list.count() > 0:
                     cur = self.action_list.currentRow()
                     prv = (cur - 1 + self.action_list.count()) % self.action_list.count() if cur >= 0 else self.action_list.count() - 1
                     self.action_list.setCurrentRow(prv)
+                    self._omnibar_action_explicitly_selected = True
+                    self._update_mode_indicator(self.input_edit.text())
                     return True
             elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                if not self.action_list.isHidden() and self.action_list.currentRow() >= 0:
+                raw_text = self.input_edit.text().strip()
+                if (
+                    not self.action_list.isHidden()
+                    and self.action_list.currentRow() >= 0
+                    and (raw_text.startswith(">") or self._omnibar_action_explicitly_selected)
+                ):
                     self._execute_selected_action()
                     return True
             elif key == Qt.Key.Key_Escape:
                 if not self.action_list.isHidden():
                     if self.input_edit.text().strip().startswith(">"):
                         self.input_edit.clear()
+                    self._omnibar_action_explicitly_selected = False
                     self.action_list.hide()
                     self.output_view.show()
+                    self._update_mode_indicator(self.input_edit.text())
                     return True
 
         if watched in self._drag_widgets:
@@ -1560,11 +1593,20 @@ class MiniHudDialog(QDialog):
             self.btn_stop.hide()
             self._execute_selected_action()
             return
-        elif not self.action_list.isHidden() and self.action_list.currentRow() >= 0:
+        elif (
+            not self.action_list.isHidden()
+            and self.action_list.currentRow() >= 0
+            and self._omnibar_action_explicitly_selected
+        ):
             self.btn_run.show()
             self.btn_stop.hide()
             self._execute_selected_action()
             return
+
+        if not self.action_list.isHidden():
+            self.action_list.hide()
+            self.output_view.show()
+        self._omnibar_action_explicitly_selected = False
 
         self._state_reset_timer.stop()
         self._set_companion_state("working")

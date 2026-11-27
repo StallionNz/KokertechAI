@@ -1,7 +1,7 @@
 import itertools
 import os
 
-from config import WORKSPACE_DIR, is_within_workspace
+from config import WORKSPACE_DIR, is_secret_workspace_path, is_within_workspace
 
 PLUGIN_METADATA = {
     "name": "Read File",
@@ -21,6 +21,7 @@ SCHEMA = {
     "end_line": "<optional 1-based integer>",
 }
 CHAR_LIMIT = 3000
+MAX_FULL_READ_BYTES = 8 * 1024 * 1024  # 8 MB; larger files must be read by line range
 
 
 def execute(intent_json):
@@ -58,8 +59,26 @@ def execute(intent_json):
     if not is_within_workspace(full_path, WORKSPACE_DIR):
         return "❌ Security Exception: Target path is outside the strictly enforced workspace."
 
+    if is_secret_workspace_path(full_path, WORKSPACE_DIR):
+        return f"❌ Security Exception: Reading secret or sensitive configuration path '{raw_path}' is forbidden."
+
     if not os.path.exists(full_path):
         return f"❌ File not found: {full_path}"
+
+    # Never slurp an arbitrarily large file (e.g. a multi-GB model) into memory
+    # just to discard all but CHAR_LIMIT characters. Line slicing streams, so it
+    # stays available as the escape hatch for oversized files.
+    if start_line is None and end_line is None:
+        try:
+            size_bytes = os.path.getsize(full_path)
+        except OSError as e:
+            return f"❌ Read error: {str(e)}"
+        if size_bytes > MAX_FULL_READ_BYTES:
+            return (
+                f"❌ File too large to read in one pass: {full_path} "
+                f"({size_bytes / (1024 * 1024):.1f} MB > {MAX_FULL_READ_BYTES // (1024 * 1024)} MB). "
+                "Pass start_line/end_line to read a slice."
+            )
 
     try:
         if start_line is not None or end_line is not None:

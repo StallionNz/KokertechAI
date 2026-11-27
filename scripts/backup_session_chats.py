@@ -2,12 +2,13 @@
 # scripts/backup_session_chats.py
 #
 # Paired with scripts/restore_session_chats_backup.py -- produces the manifest.txt
-# format that helper parses (path | size | sha256). Default source = C:\KokertechAI,
-# default target = C:\KokertechAI\Backups. Snapshot label defaults to session_chats_<UTC>.
+# format that helper parses (path | size | sha256). Default source = repo root
+# (or KOKERTECH_WORKSPACE_DIR), default target = <PROJECT_ROOT>/Backups.
+# Snapshot label defaults to session_chats_<UTC>.
 #
 # CLI surface mirrors the restore helper:
-#   --source DIR         what to back up (default: C:\KokertechAI)
-#   --target DIR         where to put the snapshot (default: ...\Backups)
+#   --source DIR         what to back up (default: PROJECT_ROOT)
+#   --target DIR         where to put the snapshot (default: <PROJECT_ROOT>\Backups)
 #   --label NAME         snapshot folder name (default: session_chats_<UTC>)
 #   --only GLOB_OR_PATH  REPLACE default inventory with this glob/path (repeatable)
 #   --include GLOB       ADD this glob to the default inventory (repeatable)
@@ -32,12 +33,15 @@ snapshot include them explicitly:
 from __future__ import annotations
 
 import argparse
-import datetime
+import logging
 import os
 import shutil
 import sys
-import time
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # repo root for shared helpers
+from time_utils import local_stamp_str
+
+logger = logging.getLogger(__name__)
 
 
 # Reuse sha256_of + matches_any + PARTIAL_HASH_CHARS from the restore helper so the
@@ -48,7 +52,8 @@ if str(_HERE) not in sys.path:
 from restore_session_chats_backup import sha256_of, matches_any, PARTIAL_HASH_CHARS
 
 
-PROJECT_ROOT = Path(r"C:\KokertechAI")
+_ENV_WS = os.environ.get("KOKERTECH_WORKSPACE_DIR", "").strip()
+PROJECT_ROOT = Path(_ENV_WS) if _ENV_WS else Path(__file__).resolve().parent.parent
 DEFAULT_BACKUP_ROOT = PROJECT_ROOT / "Backups"
 
 # Same default-excludes as restore helper so a backed-up snapshot is symmetric.
@@ -145,12 +150,19 @@ def write_manifest(manifest_path, source_root, files, snapshot_ts):
     L("")
     for p in files:
         rel = str(p.relative_to(source_root)).replace("\\", "/")
-        size = p.stat().st_size
-        sha = sha256_of(p)
+        tgt = manifest_path.parent / rel
+        target_for_meta = tgt if tgt.exists() else p
+        size = target_for_meta.stat().st_size
+        sha = sha256_of(target_for_meta)
         L(rel.ljust(PATH_COL_WIDTH) + "  " + str(size) + "  " + sha)
     L("")
     L("## Summary")
-    total_bytes = sum(p.stat().st_size for p in files)
+    total_bytes = sum(
+        (manifest_path.parent / str(p.relative_to(source_root)).replace("\\", "/")).stat().st_size
+        if (manifest_path.parent / str(p.relative_to(source_root)).replace("\\", "/")).exists()
+        else p.stat().st_size
+        for p in files
+    )
     md_count = sum(1 for p in files if p.suffix.lower() == ".md" and "manifest" not in p.name.lower())
     sb_count = sum(1 for p in files if "settings_backups/" in str(p).replace("\\", "/"))
     L("Files copied: " + str(len(files)))
@@ -167,7 +179,7 @@ def write_manifest(manifest_path, source_root, files, snapshot_ts):
 # Post-copy verify (sha256 of dst files must match src)
 # --------------------------------------------------------------------------
 def verify_copied(snapshot_dir, source_root, files):
-    """Re-hash each copy in snapshot_dir; return list of (rel, err) failures."""
+    """Verify each copy in snapshot_dir; return list of (rel, err) failures."""
     failures = []
     for p in files:
         rel = str(p.relative_to(source_root)).replace("\\", "/")
@@ -175,10 +187,38 @@ def verify_copied(snapshot_dir, source_root, files):
         if not tgt.exists():
             failures.append((rel, "destination missing: " + str(tgt)))
             continue
+        if p.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
+            import sqlite3
+
+            try:
+                src_size = p.stat().st_size
+                tgt_size = tgt.stat().st_size
+                if src_size > 0 and tgt_size == 0:
+                    failures.append((rel, "sqlite backup produced empty 0-byte file"))
+                    continue
+            except OSError as e:
+                failures.append((rel, "sqlite stat failed: " + str(e)))
+                continue
+
+            conn = None
+            try:
+                db_uri = tgt.resolve().as_uri() + "?mode=ro"
+                conn = sqlite3.connect(db_uri, uri=True, timeout=15.0)
+                row = conn.execute("PRAGMA integrity_check").fetchone()
+                if not row or str(row[0]).lower() != "ok":
+                    failures.append((rel, "sqlite integrity_check failed: " + repr(row)))
+            except Exception as e:  # noqa: BLE001 — DR script: per-item failure is reported and reflected in the exit code
+                logger.debug(f"sqlite verify failed for {rel}: {e}")
+                failures.append((rel, "sqlite verify failed: " + str(e)))
+            finally:
+                if conn is not None:
+                    conn.close()
+            continue
         try:
             src_sha = sha256_of(p)
             tgt_sha = sha256_of(tgt)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — DR script: per-item failure is reported and reflected in the exit code
+            logger.debug(f"hash failed for {rel}: {e}")
             failures.append((rel, "hash failed: " + str(e)))
             continue
         if src_sha != tgt_sha:
@@ -219,7 +259,13 @@ def apply_copy(snapshot_dir, source_root, files, verbose):
                 shutil.copy2(str(p), str(tgt))
             if verbose:
                 print("  OK   " + rel)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — DR script: per-item failure is reported and reflected in the exit code
+            if tgt.exists():
+                try:
+                    tgt.unlink()
+                except OSError:
+                    # best-effort cleanup of partial target file
+                    pass
             failures.append((rel, str(e)))
             if verbose:
                 print("  FAIL " + rel + ": " + str(e))
@@ -283,7 +329,7 @@ def build_argparser():
 # Timestamp formatter (matches the format the existing 20260620 backup used)
 # --------------------------------------------------------------------------
 def now_label():
-    return datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    return local_stamp_str("%Y%m%d_%H%M%S")
 
 
 # --------------------------------------------------------------------------
@@ -368,15 +414,18 @@ def main(argv=None):
         print("Backup manifest NOT written due to verify failures. Delete " + str(snapshot_dir) + " and retry.")
         return 1
 
-    # Write manifest last (so it reflects only fully-verified backups).
-    write_manifest(manifest_path, args.source, files, ts_str)
-    print("Manifest written: " + str(manifest_path))
     if failures:
         print()
         print("=== COPY FAILURES (" + str(len(failures)) + ") ===")
         for rel, err in failures:
             print("  FAIL " + rel + ": " + err)
+        print()
+        print("Backup manifest NOT written due to copy failures. Delete " + str(snapshot_dir) + " and retry.")
         return 1
+
+    # Write manifest last (so it reflects only fully-verified backups).
+    write_manifest(manifest_path, args.source, files, ts_str)
+    print("Manifest written: " + str(manifest_path))
 
     if args.prune:
         pruned = prune_old_backups(args.target, max(args.prune, 1))

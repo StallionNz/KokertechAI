@@ -13,12 +13,12 @@ worker (AuditorWorker) and is non-blocking.
 import json
 import os
 import sqlite3
-from datetime import datetime
 
 from config import CONFIG
 import re
 
 from ai_base import get_provider
+from time_utils import local_stamp
 
 
 # Pre-compiled regex for extracting JSON from code fences
@@ -120,7 +120,7 @@ def ensure_agency_tables():
         finally:
             if hasattr(conn, "close"):
                 conn.close()
-    except sqlite3.OperationalError as exc:
+    except sqlite3.Error as exc:
         logger.debug(f"Agency tables already exist or creation failed: {exc}")
 
 
@@ -189,7 +189,7 @@ def audit_interaction(
 
         _process_audit_result(content, log_callback)
 
-    except (RuntimeError, OSError, sqlite3.OperationalError) as exc:
+    except (RuntimeError, OSError, sqlite3.Error, TypeError, ValueError) as exc:
         log_callback(f"⚠️ Auditor failed: {exc}")
 
 
@@ -210,12 +210,14 @@ def _process_audit_result(content: str, log_callback) -> None:
         log_callback: Callable for logging status messages.
     """
     data = _try_parse_json(content)
-    if data is None:
+    if not isinstance(data, dict):
         log_callback("ℹ️ Auditor: No actionable data in response")
         return
 
-    biases = data.get("biases", [])
-    growths = data.get("growths", [])
+    raw_biases = data.get("biases", [])
+    raw_growths = data.get("growths", [])
+    biases = [b for b in raw_biases if isinstance(b, dict)] if isinstance(raw_biases, list) else []
+    growths = [g for g in raw_growths if isinstance(g, dict)] if isinstance(raw_growths, list) else []
 
     if not biases and not growths:
         log_callback("ℹ️ Auditor: No actionable data (empty arrays)")
@@ -235,7 +237,7 @@ def _process_audit_result(content: str, log_callback) -> None:
             f"✅ Auditor: {len(biases)} bias(es), "
             f"{len(growths)} growth event(s) logged"
         )
-    except (RuntimeError, sqlite3.OperationalError, ValueError) as exc:
+    except (RuntimeError, sqlite3.Error, ValueError, TypeError) as exc:
         log_callback(f"⚠️ Auditor DB write failed: {exc}")
 
 
@@ -279,10 +281,12 @@ def _insert_biases(conn, biases: list) -> None:
     ``timestamp, agent_id, bias_type, confidence_score, description``
     (created_at never existed in the live table; 2026-09 fix).
     """
-    now = datetime.now().isoformat()
+    now = local_stamp().isoformat()
     cur = conn.cursor()
     for bias in biases:
-        score = int(bias.get("confidence_score", 0))
+        if not isinstance(bias, dict):
+            continue
+        score = int(float(bias.get("confidence_score", 0)))
         if score < 80:
             continue
         cur.execute(
@@ -306,9 +310,11 @@ def _insert_growths(conn, growths: list) -> None:
     ``timestamp, agent_id, event_description, energy_shift``
     (created_at never existed in the live table; 2026-09 fix).
     """
-    now = datetime.now().isoformat()
+    now = local_stamp().isoformat()
     cur = conn.cursor()
     for event in growths:
+        if not isinstance(event, dict):
+            continue
         cur.execute(
             "INSERT INTO growth_arcs "
             "(timestamp, agent_id, event_description, energy_shift) "

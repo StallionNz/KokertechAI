@@ -1,6 +1,5 @@
 # plugins/capture_screen.py
 import os
-import json
 import logging
 
 logger = logging.getLogger(__name__)
@@ -26,10 +25,26 @@ SCHEMA = {
 }
 
 
+def _as_bool(val, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return default
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("true", "1", "yes", "y", "on"):
+            return True
+        if s in ("false", "0", "no", "n", "off", ""):
+            return False
+    return default
+
+
 def execute(intent_json):
     monitor = intent_json.get("monitor", 1)
-    analyze = intent_json.get("analyze", False)
-    query = intent_json.get("query", "")
+    analyze = _as_bool(intent_json.get("analyze"), default=False)
+    query = str(intent_json.get("query") or "").strip()
 
     try:
         from copilot_features import ScreenCapture, VisionAnalyzer
@@ -72,6 +87,8 @@ def execute(intent_json):
             from config import CONFIG
             vision = VisionAnalyzer(provider_name=CONFIG.get("active_provider", "local_llm"), model_name=CONFIG.get("model_name", ""))
             context = f"Active window: {active_window}"
+            if query:
+                context = f"{context}\nUser question: {query}"
             vision_model = CONFIG.get("vision_model", "")
             model_info = f" (model: {vision_model})" if vision_model else ""
             result_parts.append(f"\n🔍 Analyzing{model_info}...")

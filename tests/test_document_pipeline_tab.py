@@ -2,7 +2,6 @@
 import unittest
 from unittest.mock import patch, MagicMock
 import os
-import sys
 
 
 class TestClassifyFilePreview(unittest.TestCase):
@@ -77,8 +76,8 @@ class TestClassifyAndLabel(unittest.TestCase):
         self.mixin = dp.DocumentPipelineTabMixin()
 
     def test_returns_label_and_type(self):
-        with patch('tabs.document_pipeline_tab._classify_file_preview', return_value='pdf') as m_cf:
-            with patch('tabs.document_pipeline_tab._get_file_size_str', return_value='1MB') as m_fs:
+        with patch('tabs.document_pipeline_tab._classify_file_preview', return_value='pdf'):
+            with patch('tabs.document_pipeline_tab._get_file_size_str', return_value='1MB'):
                 with patch('os.path.basename', return_value='doc.pdf'):
                     label, ftype = self.mixin._classify_and_label("/path/doc.pdf")
         self.assertIn("doc.pdf", label)
@@ -356,6 +355,44 @@ class TestPipelineFileListWidget(unittest.TestCase):
             widget.dropEvent(event)
 
         callback.assert_called_once_with(["C:/docs/report.pdf"])
+
+
+class TestDropCollectionCap(unittest.TestCase):
+    """ANTI-FRAGILITY: dropping a folder must not enqueue an unbounded file list.
+
+    Both drop targets used to os.walk the dropped directory with no cap, so a
+    drive root or a venv produced tens of thousands of paths and froze the GUI
+    while a list item was created for each one.
+    """
+
+    def test_directory_drop_is_capped_and_skips_package_dirs(self):
+        import tempfile
+        from tabs.document_pipeline_tab import _collect_dropped_paths
+
+        with tempfile.TemporaryDirectory() as td:
+            for i in range(8):
+                with open(os.path.join(td, f"doc{i}.txt"), "w", encoding="utf-8") as fh:
+                    fh.write("x")
+            pkg = os.path.join(td, "__pycache__")
+            os.makedirs(pkg)
+            with open(os.path.join(pkg, "junk.txt"), "w", encoding="utf-8") as fh:
+                fh.write("x")
+            url = MagicMock()
+            url.toLocalFile.return_value = td
+            paths = _collect_dropped_paths([url], cap=5)
+
+        self.assertLessEqual(len(paths), 5)
+        self.assertFalse(any("__pycache__" in p for p in paths))
+
+    def test_direct_file_drop_is_not_filtered_by_cap(self):
+        import tempfile
+        from tabs.document_pipeline_tab import _collect_dropped_paths
+
+        with tempfile.TemporaryDirectory() as td:
+            fp = os.path.join(td, "note.txt")
+            with open(fp, "w", encoding="utf-8") as fh:
+                fh.write("x")
+            self.assertEqual(_collect_dropped_paths([fp], cap=1), [fp])
 
 
 if __name__ == "__main__":

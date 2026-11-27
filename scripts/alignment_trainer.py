@@ -1,12 +1,23 @@
 import sys
+import os
 import sqlite3
-from datetime import datetime
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
                              QHBoxLayout, QListWidget, QTextEdit, QPushButton, 
                              QLabel, QLineEdit, QSplitter, QMessageBox, QComboBox)
 from PyQt6.QtCore import Qt
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # repo root for shared helpers
+from time_utils import local_stamp_str
 
-DB_PATH = r"C:\KokertechAI\kokertech_vault.db"
+DB_PATH = os.environ.get(
+    "KOKERTECH_VAULT_DB",
+    os.path.join(
+        os.environ.get(
+            "KOKERTECH_WORKSPACE_DIR",
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        ),
+        "kokertech_vault.db",
+    ),
+)
 
 class AlignmentTrainer(QMainWindow):
     def __init__(self):
@@ -81,13 +92,14 @@ class AlignmentTrainer(QMainWindow):
                 
                 for mem_id, content in interactions:
                     # Strip newlines for a clean preview in the list
+                    content = str(content or "")
                     preview = content.replace('\n', ' ')[:45] + "..."
                     self.interaction_list.addItem(f"ID {mem_id}: {preview}")
                     # Hide the full raw content inside the list item's data payload
                     self.interaction_list.item(self.interaction_list.count() - 1).setData(Qt.ItemDataRole.UserRole, content)
             finally:
                 conn.close()
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — script entrypoint: errors are reported via the exit code
             QMessageBox.critical(self, "DB Error", str(e))
 
     def load_interaction(self):
@@ -101,7 +113,7 @@ class AlignmentTrainer(QMainWindow):
         if not correction: return
         
         ctype = self.correction_type.currentText()
-        ts = datetime.now().strftime('%H:%M:%S')
+        ts = local_stamp_str('%H:%M:%S')
         
         try:
             conn = sqlite3.connect(DB_PATH, timeout=15.0)
@@ -119,7 +131,7 @@ class AlignmentTrainer(QMainWindow):
             
             QMessageBox.information(self, "Directive Enforced", "Cognitive alignment directive saved. The Executive Core will adapt to this rule on the next inference cycle.")
             self.correction_input.clear()
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — script entrypoint: errors are reported via the exit code
             QMessageBox.critical(self, "Write Error", str(e))
 
 if __name__ == "__main__":

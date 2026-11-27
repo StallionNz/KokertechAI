@@ -28,9 +28,13 @@ class TestKokertechBridge(unittest.TestCase):
         mock_file.assert_called_once()
         mock_file().write.assert_called_once_with("print('hello')")
 
+    # READ_FILE's full-read size guard stats the file first; without a getsize
+    # stub this mocked-exists file does not exist on disk and the guard's
+    # OSError surfaces instead of the content.
+    @patch('os.path.getsize', return_value=16)
     @patch('os.path.exists', return_value=True)
     @patch('builtins.open', new_callable=mock_open, read_data="File content here")
-    def test_read_file_success(self, mock_file, mock_exists):
+    def test_read_file_success(self, mock_file, mock_exists, mock_getsize):
         intent = {"action": "READ_FILE", "filename": "test_doc.txt"}
         result = kokertech_bridge.handle_ai_intent(intent)
         self.assertIn("Read", result)
@@ -46,10 +50,19 @@ class TestKokertechBridge(unittest.TestCase):
     @patch('os.path.isdir', return_value=False)
     @patch('os.path.exists', return_value=True)
     def test_delete_file_success(self, mock_exists, mock_isdir, mock_remove):
-        intent = {"action": "DELETE_FILE", "path": "old_file.txt"}
+        intent = {"action": "DELETE_FILE", "path": "old_file.txt", "confirmed": True}
         result = kokertech_bridge.handle_ai_intent(intent)
         self.assertIn("Successfully deleted", result)
         mock_remove.assert_called_once()
+
+    @patch('os.remove')
+    @patch('os.path.isdir', return_value=False)
+    @patch('os.path.exists', return_value=True)
+    def test_delete_file_requires_confirmation(self, mock_exists, mock_isdir, mock_remove):
+        intent = {"action": "DELETE_FILE", "path": "old_file.txt"}
+        result = kokertech_bridge.handle_ai_intent(intent)
+        self.assertIn("requires explicit user confirmation", result)
+        mock_remove.assert_not_called()
 
     def test_create_folder_outside_workspace_blocked(self):
         intent = {"action": "CREATE_FOLDER", "path": "C:\\Windows\\System32\\blocked_dir"}

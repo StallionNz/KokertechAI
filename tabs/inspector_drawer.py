@@ -111,6 +111,9 @@ class InspectorDrawerWidget(QWidget):
         self.audit_display = QTextEdit()
         self.audit_display.setReadOnly(True)
         self.audit_display.setObjectName("InspectorAuditLog")
+        doc = self.audit_display.document()
+        if doc is not None:
+            doc.setMaximumBlockCount(500)
         self.audit_display.setStyleSheet(
             "QTextEdit#InspectorAuditLog {"
             "  background-color: rgba(0, 0, 0, 0.25);"

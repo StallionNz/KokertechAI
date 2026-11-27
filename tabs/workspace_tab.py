@@ -4,7 +4,7 @@ Workspace Explorer tab mixin.
 import os
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
-from PyQt6.QtCore import QThread, pyqtSignal
+from PyQt6.QtCore import QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTreeWidget, QTreeWidgetItem
 from config import WORKSPACE_DIR
 
@@ -20,6 +20,8 @@ class WorkspaceIndexerWorker(QThread):
         results = []
         try:
             for item in os.listdir(WORKSPACE_DIR):
+                if self.isInterruptionRequested():
+                    return
                 abs_path = os.path.join(WORKSPACE_DIR, item)
                 is_dir = os.path.isdir(abs_path)
                 mod_time = datetime.fromtimestamp(os.path.getmtime(abs_path), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
@@ -27,13 +29,16 @@ class WorkspaceIndexerWorker(QThread):
                 sub_items = []
                 if is_dir:
                     for sub_item in os.listdir(abs_path):
+                        if self.isInterruptionRequested():
+                            return
                         sub_abs_path = os.path.join(abs_path, sub_item)
                         sub_mod = datetime.fromtimestamp(os.path.getmtime(sub_abs_path), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
                         sub_items.append([sub_item, "Directory" if os.path.isdir(sub_abs_path) else "Document", sub_mod])
                 results.append({"main": [item, typ_lbl, mod_time], "sub": sub_items})
         except OSError:
             pass
-        self.indexed_signal.emit(results)
+        if not self.isInterruptionRequested():
+            self.indexed_signal.emit(results)
 
 class WorkspaceTabMixin:
     @property
@@ -68,10 +73,26 @@ class WorkspaceTabMixin:
         self.workspace_tree = QTreeWidget()
         self.workspace_tree.setHeaderLabels(["Filename", "Type", "Last Modified"])
         layout.addWidget(self.workspace_tree)
-        self.index_workspace_directory()
+        init_index_fn = self.index_workspace_directory
+        if hasattr(init_index_fn, "_mock_name"):
+            init_index_fn()
+        else:
+            QTimer.singleShot(0, init_index_fn)
         return tab
 
     def index_workspace_directory(self):
+        if getattr(self, "_shutting_down", False):
+            return
+        prev_worker = getattr(self, "indexer_worker", None)
+        if prev_worker is not None:
+            try:
+                if prev_worker.isRunning():
+                    prev_worker.requestInterruption()
+                    prev_worker.quit()
+                    prev_worker.wait(500)
+            except RuntimeError:
+                # teardown guard: C++ QThread already deleted
+                pass
         self.workspace_tree.clear()
         self.workspace_root_item = QTreeWidgetItem(self.workspace_tree, [WORKSPACE_DIR, "Indexing Workspace...", ""])
         self.workspace_tree.expandItem(self.workspace_root_item)

@@ -1,7 +1,6 @@
 """Unit tests for ai_base.py — local_llm provider, response cache, and base class."""
 
 import hashlib
-import json
 import os
 import sys
 import threading
@@ -213,6 +212,54 @@ class TestCachedChatCompletion(unittest.TestCase):
         self.assertEqual(provider.chat_completion.call_count, 4,
                          "B was evicted as the LRU entry")
 
+    def test_max_size_zero_returns_the_completed_inference(self):
+        """ANTI-FRAGILITY: a 0 cap disables caching; it must not lose the answer.
+
+        ``len({}) >= 0`` is True, so the old eviction ran ``next(iter({}))`` on
+        an EMPTY cache and raised ``StopIteration`` *after* the provider had
+        already finished the inference -- the caller received an exception
+        instead of the response it had just paid for. Locks both halves: the
+        result survives untouched, and nothing is stored.
+        """
+        import ai_base
+
+        provider = self._make_provider({"content": "paid-for", "error": None})
+        msgs = [{"role": "user", "content": "zero-cap"}]
+        with patch.dict("config.CONFIG", {"response_cache_max_size": 0}, clear=False):
+            result = self.cached_chat_completion(provider, msgs)
+        self.assertEqual(result["content"], "paid-for")
+        self.assertIsNone(result["error"])
+        self.assertEqual(provider.chat_completion.call_count, 1)
+        with ai_base._RESPONSE_CACHE_LOCK:
+            self.assertEqual(
+                len(ai_base._RESPONSE_CACHE), 0, "a 0 cap must not store entries"
+            )
+
+    def test_invalid_max_size_never_loses_the_result(self):
+        """Negative, None and non-numeric caps are treated as 'do not cache'.
+
+        The old code compared ``len(cache) >= max_size`` with whatever CONFIG
+        held: ``None`` raised TypeError and a non-positive value reached the
+        empty-dict ``next(iter(...))`` and raised StopIteration. Both happened
+        after inference, so both discarded a completed response.
+        """
+        from unittest.mock import patch as _patch
+
+        import ai_base
+
+        provider = self._make_provider({"content": "survives", "error": None})
+        for bad in (-1, None, "not-a-number"):
+            with self.subTest(max_size=bad):
+                with _patch.dict(
+                    "config.CONFIG", {"response_cache_max_size": bad}, clear=False
+                ):
+                    result = self.cached_chat_completion(
+                        provider, [{"role": "user", "content": "bad-cap"}]
+                    )
+                self.assertEqual(result["content"], "survives")
+        with ai_base._RESPONSE_CACHE_LOCK:
+            self.assertEqual(len(ai_base._RESPONSE_CACHE), 0)
+
     def test_request_id_forwarded(self):
         """request_id is forwarded to provider.chat_completion for error logging."""
         provider = MagicMock()
@@ -284,7 +331,7 @@ class TestCachedChatCompletion(unittest.TestCase):
                      "ts": datetime.datetime(2026, 6, 13)}]
         key = _compute_cache_key(messages, "model-A", 0.1, -1)
         expected_key_str = f"model-A|0.1|-1|||{repr(messages)}"
-        expected_key = hashlib.md5(expected_key_str.encode("utf-8")).hexdigest()
+        expected_key = hashlib.md5(expected_key_str.encode("utf-8")).hexdigest()  # noqa: S324 — cache-key checksum mirroring production md5 (usedforsecurity=False); not security
         self.assertEqual(key, expected_key)
         self.assertEqual(len(key), 32)
         self.assertTrue(all(c in "0123456789abcdef" for c in key))
@@ -297,7 +344,7 @@ class TestCachedChatCompletion(unittest.TestCase):
         key = _compute_cache_key(messages, "model-A", 0.1, -1)
         msgs_str = repr(messages)
         expected_key_str = f"model-A|0.1|-1|||{msgs_str}"
-        expected_key = hashlib.md5(expected_key_str.encode("utf-8")).hexdigest()
+        expected_key = hashlib.md5(expected_key_str.encode("utf-8")).hexdigest()  # noqa: S324 — cache-key checksum mirroring production md5 (usedforsecurity=False); not security
         self.assertEqual(key, expected_key)
 
 # =============================================================================
@@ -1517,6 +1564,404 @@ class TestLocalLLMAccelerationAndMicroBatching(unittest.TestCase):
             tokens = [y["token"] for y in yielded if "token" in y]
             # Punctuation ! \n flushes buffer early before reaching buffer_size=10
             self.assertEqual(tokens, ["Hello world!\n", "Line two"])
+
+
+class TestStreamLifecycle(unittest.TestCase):
+    """ANTI-FRAGILITY: the provider stream is closed before _inference_lock is
+    released, so an abandoned generation cannot still be decoding while the
+    next queued request owns the model.
+
+    Each fake stream's close() probes the lock from a separate thread: if the
+    probe can acquire it, the lock had already been released (bug), because the
+    main thread owns it for the whole generation.
+    """
+
+    def _provider(self, chunks):
+        from ai_base import LocalLLMProvider
+
+        provider = LocalLLMProvider()
+        provider._model_instance = MagicMock()
+        provider._model_path = "dummy.gguf"
+        provider.model_file = "dummy.gguf"
+        stream = self._stream(chunks, provider)
+        provider._model_instance.create_chat_completion.return_value = stream
+        return provider, stream
+
+    @staticmethod
+    def _stream(chunks, provider):
+        class _Stream:
+            def __init__(self):
+                self.closed = False
+                self.probe_acquired = None
+                self._chunks = iter(chunks)
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return next(self._chunks)
+
+            def close(self):
+                self.closed = True
+                got = []
+
+                def _probe():
+                    acquired = provider._inference_lock.acquire(timeout=0.1)
+                    got.append(acquired)
+                    if acquired:
+                        provider._inference_lock.release()
+
+                t = threading.Thread(target=_probe)
+                t.start()
+                t.join(timeout=2)
+                self.probe_acquired = bool(got and got[0])
+
+        return _Stream()
+
+    @staticmethod
+    def _lock_held(lock):
+        if hasattr(lock, "locked"):
+            return lock.locked()
+        acquired = lock.acquire(blocking=False)
+        if acquired:
+            lock.release()
+        return not acquired
+
+    @staticmethod
+    def _chunks(*tokens):
+        return [{"choices": [{"delta": {"content": t}}]} for t in tokens]
+
+    def test_stream_closed_while_lock_still_held(self):
+        """Normal exhaustion still closes the stream before the lock is freed."""
+        from ai_base import CONFIG
+
+        provider, stream = self._provider(self._chunks("a", "b"))
+        msgs = [{"role": "user", "content": "hi"}]
+        with patch.dict(CONFIG, {"stream_buffer_size": 1}), \
+             patch.object(provider, "_resolve_model_path", return_value="dummy.gguf"):
+            out = list(provider.chat_completion_stream(msgs))
+        self.assertEqual([o.get("token") for o in out if "token" in o], ["a", "b"])
+        self.assertTrue(stream.closed, "provider stream must be closed")
+        self.assertFalse(stream.probe_acquired, "lock was released before close()")
+        self.assertFalse(self._lock_held(provider._inference_lock))
+
+    def test_cancel_mid_stream_closes_before_releasing_lock(self):
+        """cancel_event after the first token: close() runs before the lock frees."""
+        from ai_base import CONFIG
+
+        provider, stream = self._provider(self._chunks("a", "b", "c"))
+        msgs = [{"role": "user", "content": "hi"}]
+        ev = threading.Event()
+        with patch.dict(CONFIG, {"stream_buffer_size": 1}), \
+             patch.object(provider, "_resolve_model_path", return_value="dummy.gguf"):
+            gen = provider.chat_completion_stream(msgs, cancel_event=ev)
+            self.assertEqual(next(gen)["token"], "a")
+            ev.set()
+            rest = list(gen)
+        self.assertTrue(any("cancel" in (r.get("error") or "").lower() for r in rest))
+        self.assertTrue(stream.closed)
+        self.assertFalse(stream.probe_acquired, "lock was released before close()")
+        self.assertFalse(self._lock_held(provider._inference_lock))
+
+    def test_abandoned_generator_closes_stream(self):
+        """Consumer stops early and closes the generator: stream still closed."""
+        from ai_base import CONFIG
+
+        provider, stream = self._provider(self._chunks("a", "b"))
+        msgs = [{"role": "user", "content": "hi"}]
+        with patch.dict(CONFIG, {"stream_buffer_size": 1}), \
+             patch.object(provider, "_resolve_model_path", return_value="dummy.gguf"):
+            gen = provider.chat_completion_stream(msgs)
+            self.assertEqual(next(gen)["token"], "a")
+            gen.close()
+        self.assertTrue(stream.closed, "abandoned generation left the stream open")
+        self.assertFalse(stream.probe_acquired, "lock was released before close()")
+        self.assertFalse(self._lock_held(provider._inference_lock))
+
+    def test_decode_error_closes_stream_and_releases_lock(self):
+        """An exception mid-decode still closes the stream and frees the lock."""
+        from ai_base import CONFIG
+
+        provider, stream = self._provider([])
+
+        def _explode():
+            yield {"choices": [{"delta": {"content": "a"}}]}
+            raise RuntimeError("decode exploded")
+
+        stream._chunks = _explode()
+        msgs = [{"role": "user", "content": "hi"}]
+        with patch.dict(CONFIG, {"stream_buffer_size": 1}), \
+             patch.object(provider, "_resolve_model_path", return_value="dummy.gguf"):
+            out = list(provider.chat_completion_stream(msgs))
+        self.assertTrue(any("decode exploded" in (o.get("error") or "") for o in out))
+        self.assertTrue(stream.closed)
+        self.assertFalse(stream.probe_acquired, "lock was released before close()")
+        self.assertFalse(self._lock_held(provider._inference_lock))
+
+    def test_close_failure_does_not_leak_the_lock(self):
+        """A raising close() is logged, not propagated, and the lock still frees."""
+        from ai_base import CONFIG
+
+        provider, stream = self._provider(self._chunks("a"))
+
+        def _bad_close():
+            stream.closed = True
+            raise RuntimeError("close failed")
+
+        stream.close = _bad_close
+        msgs = [{"role": "user", "content": "hi"}]
+        with patch.dict(CONFIG, {"stream_buffer_size": 1}), \
+             patch.object(provider, "_resolve_model_path", return_value="dummy.gguf"):
+            out = list(provider.chat_completion_stream(msgs))
+        self.assertEqual([o.get("token") for o in out if "token" in o], ["a"])
+        self.assertTrue(stream.closed)
+        self.assertFalse(self._lock_held(provider._inference_lock))
+
+
+class TestTimeoutAndCancelContract(unittest.TestCase):
+    """ANTI-FRAGILITY: timeout bounds the wait, cancel_event aborts it.
+
+    The inference lock is shared: before this contract a request queued behind
+    a running generation blocked forever and ignored both ``timeout`` and
+    ``cancel_event``, so a cancelled chat could sit in the queue and then run a
+    generation nobody was waiting for.
+    """
+
+    def _provider(self, response=None):
+        from ai_base import LocalLLMProvider
+
+        provider = LocalLLMProvider()
+        provider._model_instance = MagicMock()
+        provider._model_path = "dummy.gguf"
+        provider.model_file = "dummy.gguf"
+        provider._model_instance.create_chat_completion.return_value = (
+            response
+            if response is not None
+            else {
+                "choices": [{"message": {"content": "ok", "tool_calls": []}}],
+                "usage": {},
+            }
+        )
+        return provider
+
+    def _hold_lock(self, provider):
+        ready = threading.Event()
+        release = threading.Event()
+
+        def _hold():
+            provider._inference_lock.acquire()
+            ready.set()
+            release.wait(5)
+            provider._inference_lock.release()
+
+        t = threading.Thread(target=_hold)
+        t.start()
+        self.assertTrue(ready.wait(5), "holder thread never acquired the lock")
+        return release, t
+
+    def _release(self, release, t):
+        release.set()
+        t.join(5)
+        self.assertFalse(t.is_alive(), "holder thread stuck")
+
+    def test_chat_completion_lock_wait_is_bounded(self):
+        """A queued call fails after timeout instead of blocking indefinitely."""
+        provider = self._provider()
+        release, t = self._hold_lock(provider)
+        try:
+            started = time.monotonic()
+            result = provider.chat_completion(
+                [{"role": "user", "content": "x"}], timeout=0.2
+            )
+            elapsed = time.monotonic() - started
+        finally:
+            self._release(release, t)
+        self.assertIn("timed out", (result.get("error") or "").lower())
+        self.assertEqual(result.get("content"), "")
+        self.assertEqual(result.get("tool_calls"), [])
+        self.assertLess(elapsed, 2.0, "lock wait ignored timeout")
+        self.assertGreaterEqual(elapsed, 0.15)
+        provider._model_instance.create_chat_completion.assert_not_called()
+
+    def test_chat_completion_cancel_while_waiting_for_lock(self):
+        """cancel_event aborts the queue wait before the timeout expires."""
+        provider = self._provider()
+        release, t = self._hold_lock(provider)
+        ev = threading.Event()
+        timer = threading.Timer(0.1, ev.set)
+        timer.start()
+        try:
+            started = time.monotonic()
+            result = provider.chat_completion(
+                [{"role": "user", "content": "x"}], timeout=5, cancel_event=ev
+            )
+            elapsed = time.monotonic() - started
+        finally:
+            timer.cancel()
+            self._release(release, t)
+        self.assertIn("cancel", (result.get("error") or "").lower())
+        self.assertLess(elapsed, 2.0, "cancel did not interrupt the queue wait")
+        provider._model_instance.create_chat_completion.assert_not_called()
+
+    def test_stream_cancel_while_waiting_for_lock(self):
+        """The stream path aborts a queued generation on cancel and leaks no lock."""
+        provider = self._provider()
+        release, t = self._hold_lock(provider)
+        ev = threading.Event()
+        out = []
+
+        def _consume():
+            out.extend(
+                provider.chat_completion_stream(
+                    [{"role": "user", "content": "x"}], timeout=5, cancel_event=ev
+                )
+            )
+
+        consumer = threading.Thread(target=_consume)
+        with patch.object(provider, "_resolve_model_path", return_value="dummy.gguf"):
+            consumer.start()
+            time.sleep(0.15)
+            ev.set()
+            consumer.join(5)
+        self._release(release, t)
+        self.assertFalse(consumer.is_alive(), "stream consumer hung on the lock")
+        self.assertTrue(any("cancel" in (o.get("error") or "").lower() for o in out))
+        self.assertFalse(provider._inference_lock.locked(), "lock leaked on cancel")
+
+    def test_stream_idle_gap_reports_timeout_and_closes(self):
+        """A gap longer than timeout yields the buffered tokens, then an error."""
+        from ai_base import CONFIG
+
+        class _SlowStream:
+            def __init__(self):
+                self.closed = False
+                self._n = 0
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                self._n += 1
+                if self._n == 1:
+                    return {"choices": [{"delta": {"content": "a"}}]}
+                if self._n == 2:
+                    time.sleep(0.3)
+                    return {"choices": [{"delta": {"content": "b"}}]}
+                raise StopIteration
+
+            def close(self):
+                self.closed = True
+
+        provider = self._provider(response=_SlowStream())
+        stream = provider._model_instance.create_chat_completion.return_value
+        msgs = [{"role": "user", "content": "x"}]
+        with patch.dict(CONFIG, {"stream_buffer_size": 1}), \
+             patch.object(provider, "_resolve_model_path", return_value="dummy.gguf"):
+            out = list(provider.chat_completion_stream(msgs, timeout=0.15))
+        tokens = [o.get("token") for o in out if "token" in o]
+        self.assertEqual(tokens, ["a", "b"])
+        self.assertTrue(any("timed out" in (o.get("error") or "").lower() for o in out))
+        self.assertTrue(stream.closed, "timed-out stream must be closed")
+        self.assertFalse(provider._inference_lock.locked(), "lock leaked on timeout")
+
+
+class TestBatch2BSchemaAndLockOrdering(unittest.TestCase):
+    """REGRESSION GUARD (Batch 2B): OpenAI tool schema passthrough & AB-BA deadlock elimination."""
+
+    def test_convert_plugin_schema_passes_through_name_parameters_dict(self):
+        from ai_base import convert_plugin_schema_to_openai_tool
+
+        llm_tool = {
+            "name": "READ_FILE",
+            "description": "Read a file",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        }
+        converted = convert_plugin_schema_to_openai_tool(llm_tool)
+        self.assertEqual(converted["type"], "function")
+        self.assertEqual(converted["function"]["name"], "READ_FILE")
+        self.assertEqual(converted["function"]["description"], "Read a file")
+        self.assertEqual(converted["function"]["parameters"], llm_tool["parameters"])
+
+        # Already-wrapped OpenAI tool passes through unchanged
+        already = convert_plugin_schema_to_openai_tool(converted)
+        self.assertEqual(already, converted)
+
+    def test_concurrent_swap_chat_and_unload_zero_deadlock(self):
+        """Multi-threaded stress test: concurrent chat_completion, swap_model, and unload_model never deadlock."""
+        import threading
+        import time as _time
+        from ai_base import LocalLLMProvider
+
+        provider = LocalLLMProvider()
+        provider.model_file = "model_a.gguf"
+        provider._model_path = "models/model_a.gguf"
+
+        def _make_fake_llama(**kwargs):
+            inst = MagicMock()
+            inst.create_chat_completion.return_value = {
+                "choices": [{"message": {"content": "ok", "tool_calls": []}}],
+                "usage": {},
+            }
+            return inst
+
+        provider._model_instance = _make_fake_llama()
+        fake_llama_mod = MagicMock()
+        fake_llama_mod.Llama.side_effect = _make_fake_llama
+        errors = []
+        stop_evt = threading.Event()
+
+        def _chat_worker():
+            try:
+                for _ in range(25):
+                    if stop_evt.is_set():
+                        break
+                    provider.chat_completion([{"role": "user", "content": "ping"}])
+            except Exception as exc:
+                errors.append(exc)
+
+        def _unload_worker():
+            try:
+                for _ in range(25):
+                    if stop_evt.is_set():
+                        break
+                    provider.unload_model()
+                    _time.sleep(0.001)
+            except Exception as exc:
+                errors.append(exc)
+
+        def _swap_worker():
+            try:
+                for i in range(15):
+                    if stop_evt.is_set():
+                        break
+                    target = "model_b.gguf" if i % 2 else "model_a.gguf"
+                    provider.swap_model(target)
+            except Exception as exc:
+                errors.append(exc)
+
+        with patch.dict("sys.modules", {"llama_cpp": fake_llama_mod}), \
+             patch("ai_base._LLAMA_CPP_AVAILABLE", True), \
+             patch("ai_base._init_llama_gpu_backend"), \
+             patch("ai_base._init_llama_log_callback"), \
+             patch.object(provider, "_resolve_model_path", side_effect=lambda f: f"models/{f}"):
+            threads = [
+                threading.Thread(target=_chat_worker, daemon=True),
+                threading.Thread(target=_unload_worker, daemon=True),
+                threading.Thread(target=_swap_worker, daemon=True),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10.0)
+            stop_evt.set()
+            alive = [t for t in threads if t.is_alive()]
+
+        self.assertEqual(alive, [], "Deadlock detected: worker thread still blocked after 10s")
+        self.assertEqual(errors, [], f"Unexpected worker errors: {errors}")
 
 
 if __name__ == "__main__":

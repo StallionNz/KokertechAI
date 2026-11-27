@@ -29,7 +29,10 @@ Design:
 from __future__ import annotations
 
 import os
+import shlex
+import shutil
 import subprocess
+import sys
 import threading
 from typing import Optional, List, Union
 
@@ -45,6 +48,23 @@ except ImportError:
 
 _MEMORY_POLL_INTERVAL_S = 0.5
 _PROCESS_TREE_KILL_TIMEOUT_S = 3.0
+
+_BLOCKED_SHELL_EXECUTABLES = frozenset({
+    "cmd", "cmd.exe", "command.com",
+    "powershell", "powershell.exe", "pwsh", "pwsh.exe",
+    "sh", "bash", "zsh", "dash", "csh", "ksh", "fish",
+    "wscript", "wscript.exe", "cscript", "cscript.exe",
+    "mshta", "mshta.exe",
+})
+
+_ALLOWED_STRING_EXECUTABLES = frozenset({
+    "python", "python.exe", "python3", "python3.exe", "pythonw", "pythonw.exe",
+    "pytest", "pytest.exe", "ruff", "ruff.exe",
+    "git", "git.exe",
+    "echo", "echo.exe",
+    "where", "where.exe", "whoami", "whoami.exe", "hostname", "hostname.exe",
+    "docker", "docker.exe",
+})
 
 
 # ---------------------------------------------------------------------------
@@ -154,20 +174,86 @@ def _monitor_memory_worker(pid: int, memory_mb: float, stop_event: threading.Eve
 
 
 # ---------------------------------------------------------------------------
-# Main API
+# Command validation & argv splitting (never executes via OS shell)
 # ---------------------------------------------------------------------------
 
+def _validate_no_shell_metachars(cmd: str) -> None:
+    """Reject control characters and unquoted shell metacharacters."""
+    if "\x00" in cmd or "\n" in cmd or "\r" in cmd:
+        raise ValueError("Command string contains forbidden control characters")
+
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "'" and not in_double:
+            in_single = not in_single
+        elif not in_single and not in_double:
+            if ch in ("&", "|", ";", ">", "<", "`", "^"):
+                raise ValueError(f"Unsafe shell metacharacter in command: {ch!r}")
+            if ch == "$" and i + 1 < n and cmd[i + 1] in ("(", "{"):
+                raise ValueError("Unsafe shell subshell expansion in command")
+        i += 1
+
+    if in_single or in_double:
+        raise ValueError("Unterminated quote in command string")
+
+
+def _split_command_argv(cmd: str) -> List[str]:
+    """Split a validated command string into a safe argv list."""
+    cleaned = cmd.strip()
+    if not cleaned:
+        raise ValueError("Command string cannot be empty")
+    _validate_no_shell_metachars(cleaned)
+
+    raw_tokens = shlex.split(cleaned, posix=(os.name != "nt"))
+    argv: List[str] = []
+    for tok in raw_tokens:
+        if len(tok) >= 2 and ((tok[0] == '"' and tok[-1] == '"') or (tok[0] == "'" and tok[-1] == "'")):
+            tok = tok[1:-1]
+        argv.append(tok)
+
+    if not argv:
+        raise ValueError("Command string produced empty argv")
+
+    exe_name = os.path.basename(argv[0]).lower()
+    if exe_name in _BLOCKED_SHELL_EXECUTABLES:
+        raise ValueError(f"Direct shell interpreter invocation is prohibited: {exe_name!r}")
+
+    current_exe = os.path.normcase(os.path.abspath(sys.executable))
+    candidate_exe = os.path.normcase(os.path.abspath(argv[0])) if os.path.sep in argv[0] or "/" in argv[0] else ""
+    if (
+        exe_name not in _ALLOWED_STRING_EXECUTABLES
+        and candidate_exe != current_exe
+        and not exe_name.startswith("python")
+    ):
+        raise ValueError(f"Executable {exe_name!r} is not in the safe_subprocess allowlist")
+    return argv
+
+
 def sanitize_shell_command(cmd: Union[str, List[str]]) -> str:
-    """Convert and sanitize a command for shell execution [ENH-49].
+    """Validate and format a command without allowing shell injection [ENH-49].
 
     If cmd is a sequence of tokens, uses ``subprocess.list2cmdline`` to properly
-    quote arguments containing spaces or metacharacters. If cmd is a string,
-    strips dangerous leading/trailing control characters.
+    quote arguments. If cmd is a string, rejects control characters, unquoted
+    shell metacharacters (``&&``, ``||``, ``;``, ``|``, ``>``, ``<``, backticks,
+    subshells), and returns the stripped command string.
     """
     if isinstance(cmd, (list, tuple)):
-        return subprocess.list2cmdline(list(cmd))
+        tokens = [str(tok) for tok in cmd]
+        if not tokens:
+            raise ValueError("Command sequence cannot be empty")
+        return subprocess.list2cmdline(tokens)
     if isinstance(cmd, str):
-        return cmd.strip()
+        cleaned = cmd.strip()
+        if not cleaned:
+            raise ValueError("Command string cannot be empty")
+        _validate_no_shell_metachars(cleaned)
+        return cleaned
     raise TypeError(f"cmd must be str or list of str, got {type(cmd).__name__}")
 
 
@@ -186,31 +272,28 @@ def run_with_limits(
 ) -> subprocess.CompletedProcess:
     """Run a subprocess with strict timeout and memory ceiling enforcement.
 
+    Never executes commands via ``shell=True``. Sequence commands run directly
+    as ``argv``; string commands are validated against shell metacharacters and
+    the executable allowlist, then tokenized into ``argv``.
+
     On timeout or memory limit exceeded, the ENTIRE process tree is killed
     before the exception is raised (no orphaned children).
-
-    Args:
-        cmd: Command to execute (str or list, same as subprocess.run).
-        timeout: Hard timeout in seconds. None = no limit.
-        memory_mb: Memory ceiling in MB (RSS). None = no limit.
-                   Requires psutil; silently ignored if psutil is not installed.
-        cwd: Working directory.
-        env: Environment variables dict.
-        capture_output: Capture stdout/stderr (default True).
-        text: Return str instead of bytes (default True).
-        check: Raise CalledProcessError on non-zero exit.
-        creationflags: Platform-specific creation flags (e.g. 0x08000000 for
-                       CREATE_NO_WINDOW on Windows).
-        shell: Whether to execute command through the system shell.
-
-    Returns:
-        subprocess.CompletedProcess with .returncode, .stdout, .stderr.
-
-    Raises:
-        subprocess.TimeoutExpired: If the process exceeds the timeout.
-        MemoryLimitExceeded: If the process exceeds the memory ceiling.
-        subprocess.CalledProcessError: If check=True and returncode != 0.
     """
+    if isinstance(cmd, (list, tuple)):
+        if not cmd:
+            raise ValueError("Command list cannot be empty")
+        argv = [str(tok) for tok in cmd]
+        if any("\x00" in tok for tok in argv):
+            raise ValueError("Command token contains NUL byte")
+        if shell and os.path.basename(argv[0]).lower() in _BLOCKED_SHELL_EXECUTABLES:
+            raise ValueError(f"Direct shell interpreter invocation is prohibited: {argv[0]!r}")
+    elif isinstance(cmd, str):
+        argv = _split_command_argv(cmd)
+        if os.path.basename(argv[0]).lower() in ("echo", "echo.exe") and shutil.which(argv[0]) is None:
+            argv = [sys.executable, "-c", "import sys; print(' '.join(sys.argv[1:]))", *argv[1:]]
+    else:
+        raise TypeError(f"cmd must be str or list of str, got {type(cmd).__name__}")
+
     kwargs = {}
     if capture_output:
         kwargs["stdout"] = subprocess.PIPE
@@ -223,12 +306,9 @@ def run_with_limits(
         kwargs["env"] = env
     if creationflags:
         kwargs["creationflags"] = creationflags
-    if shell:
-        kwargs["shell"] = True
-        cmd = sanitize_shell_command(cmd)
 
-    # Launch the process
-    proc = subprocess.Popen(cmd, **kwargs)
+    # Launch the process directly without shell=True
+    proc = subprocess.Popen(argv, **kwargs)  # noqa: S603
 
     # Set up memory monitoring if requested AND psutil is available
     stop_event = threading.Event()
@@ -291,7 +371,7 @@ def run_with_limits(
 
     # Build result
     result = subprocess.CompletedProcess(
-        args=cmd,
+        args=argv,
         returncode=proc.returncode,
         stdout=stdout if capture_output else None,
         stderr=stderr if capture_output else None,

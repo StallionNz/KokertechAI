@@ -481,7 +481,7 @@ class TestHealthTabMixin(unittest.TestCase):
 
         Covers lines 506-533: the entire method.
         """
-        from tabs.health_tab import HealthTabMixin, HistorySparkline
+        from tabs.health_tab import HealthTabMixin
         obj = HealthTabMixin()
         self._mk(obj)
 
@@ -615,8 +615,6 @@ class TestHealthTabMixin(unittest.TestCase):
         from tabs.health_tab import HealthTabMixin
         obj = HealthTabMixin()
         self._mk(obj)
-        from PyQt6.QtCore import Qt
-        from PyQt6.QtWidgets import QTableWidgetItem
 
         now = datetime.now()
         obj._health_events = [

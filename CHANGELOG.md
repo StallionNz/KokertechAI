@@ -1,12 +1,27 @@
 # Changelog
 
-For the complete historical changelog spanning all prior releases, see [docs/CHANGELOG.md](docs/CHANGELOG.md).
+Historical pre-git release notes live in the local-only `docs/` archive (not distributed in this public tree; see [README.md](README.md)).
 
 ---
 
 ## [Unreleased]
 
-- **Gate 9 silent-catch paydown (separable slice)**: Added diagnostic breadcrumbs to 11 previously silent handlers (`cli/session.py`, `cli/project_context.py`, `auto_linker.py`, `git_tracker.py`, `workflow_engine.py`, `memory_vault.py`, `vault/db.py`, `vault/sessions.py`, `scripts/ci_tabs_regression.py`, `scripts/assert_known_anchors.py`) and marked 16 deliberate no-log guards in log-write, stream-flush, console-reconfigure and teardown paths with `silent-catch audit: intentional`. `scripts/silent_catch_baseline.json` is re-derived for this tree: 144 → 113 entries, Gate 9 CLEAN with 0 new sites. The remaining 109 keys (12 `Exception` handlers among them) are the sites whose fixes ride in the pending UI/CLI/vault hardening work, which brings the baseline to 97 when it lands.
+- **Gate 9 silent-catch paydown complete**: Drove `scripts/silent_catch_baseline.json` from 228 to 97 entries and eliminated every bare `except Exception` handler from the baseline. All previously silent catch-alls now either log a breadcrumb (with `exc_info` where the traceback is safe), carry a `silent-catch audit: intentional` marker for log-failure and teardown guards, or were resolved by narrowing to specific exception types. The final audit of the 124 specific-exception entries added 14 breadcrumbs, marked 13 legitimate no-log guards, and retained 97 documented best-effort guards.
+
+---
+
+## [0.42.0] - 2026-11-18
+
+- **Sprint 29: MCP Resilience, CLI Hardening & UI Polish**:
+  - Hardened `MCPServerConnection` (`mcp_client.py`) with `ipaddress`-based link-local, unspecified, and cloud-metadata SSRF filtering (`_validate_mcp_url`), persistent `requests.Session` connection pooling with `close()`, `allow_redirects=False` with `3xx` redirect blocking, and thread-safe monotonic JSON-RPC request IDs.
+  - Synchronized `MCPClientManager` (`mcp_client.py`, `plugins/mcp_client.py`) with `threading.RLock()` across registry/manager accessors and mutators, added `connect_server()`, rebound synced `MCP_*` closures on server replacement in `sync_to_registry`, and surfaced `conn.error` failures in `MCP_CONNECT`.
+  - Escaped dynamic strings with `rich.markup.escape` in `print_system`, `print_error`, `print_success` (with opt-in `markup=True`), and `print_user` (`cli/formatting.py`), persisted `context["last_audit_report"] = report` in `cmd_audit` (`cli/handlers/audit_handlers.py`), and added 21 unit tests in `tests/test_cli_handlers_and_formatting.py`.
+  - Capped `self._progress_log_display.document().setMaximumBlockCount(500)` (`app_ui.py`) and extracted luminance-aware `_card_text_color()` for user, assistant, and error chat cards across dark and light themes (`app_ui.py`, `tests/test_app_ui.py`).
+
+- **Universal Audit & Pre-Release Hardening (Release, CI, Packaging, DR & Docs)**:
+  - Hardened CI/CD workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `tox.ini`, `install.bat`, `kokertechai.cmd`) to install from SHA-256 hash-verified `requirements.lock`, enforce `--ci --strict` pre-flight gates, verify release tag parity against `get_project_version()`, isolate `contents: write` into a draft-release publish job, and run frozen-EXE smoke tests before packaging.
+  - Updated `scripts/build_exe.py` to stage clean data without `__pycache__`/`*.pyc` or dev graph artifacts, use `os.pathsep`, fix `--onefile` `dist_dir`, bundle dynamic plugin dependencies (`bs4`, `docx`, `openpyxl`, `pandas`, `pypdf`, `send2trash`, `joblib`, `duckduckgo_search`, `flask`, `fastapi`, `uvicorn`, `starlette`, `networkx`, conditional `pyarrow`), and collect `PyQt6.QtWebEngineCore`/`Widgets` properly.
+  - Hardened `scripts/safe_subprocess.py` (no `shell=True` to `Popen`, metacharacter rejection, validated `argv` allowlist), `utils/gpu.py` (`timeout=5`), `scripts/download_starter_model.py` (exact SHA-256 + byte-length verification), and DR scripts (`backup_session_chats.py`, `restore_session_chats_backup.py`, `verify_snapshot_roundtrip.py`, `cron_nightly_dr_smoke.*`) with dynamic workspace paths and SQLite `-wal`/`-shm` sidecar cleanup.
 
 - **Universal Audit & Pre-Release Hardening**:
   - Hardened CI/CD pipelines (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) with SHA-pinned actions, explicit permissions, dependency installation, pre-release quality gates, and SHA-256 artifact checksums.

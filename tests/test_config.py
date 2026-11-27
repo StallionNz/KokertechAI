@@ -1,9 +1,9 @@
 """Unit tests for config.py."""
 
-import json, os, sys, tempfile, unittest, zipfile
-from unittest.mock import patch, MagicMock, call
+import json, os, tempfile, unittest, zipfile
+from unittest.mock import patch, call
 import config
-from config import _is_valid_json, _write_save_marker, check_last_save_integrity, save_settings, save_identity, _load_dotenv, _load_settings, _load_identity, _load_personas, reload, _snapshot_backups, list_backups, restore_backup, export_backup, import_backup, CONFIG, IDENTITY_CONFIG, SETTINGS_PATH, IDENTITY_PATH, SETTINGS_BACKUP_DIR, LOG_DIR, SAVE_MARKER_PATH, DEFAULT_SYSTEM_PERSONAS, validate_and_sanitize_personas, quarantine_corrupt_personas, seed_default_personas
+from config import _is_valid_json, _write_save_marker, check_last_save_integrity, save_settings, save_identity, _load_dotenv, _load_settings, _load_identity, _load_personas, reload, _snapshot_backups, _backup_timestamp, list_backups, list_backups_with_error, restore_backup, export_backup, import_backup, CONFIG, IDENTITY_CONFIG, DEFAULT_SYSTEM_PERSONAS, validate_and_sanitize_personas, quarantine_corrupt_personas, seed_default_personas, integrity_issue_messages
 
 class TestIsValidJson(unittest.TestCase):
     def setUp(self):
@@ -124,6 +124,53 @@ class TestCheckLastSaveIntegrity(unittest.TestCase):
         self.assertFalse(r["ok"])
         self.assertFalse(r["settings_valid"])
         self.assertTrue(r["identity_valid"])
+    def test_non_object_settings_json_is_reported_invalid(self):
+        """A JSON array parses but is discarded by _load_settings.
+
+        Reporting it as valid said "everything is fine" while the app ran on
+        defaults -- the exact masking this check exists to prevent.
+        """
+        self._w(self.sp, '[1, 2, 3]')
+        self._w(self.ip, '{"n":"t"}')
+        r = self._run()
+        self.assertFalse(r["ok"])
+        self.assertFalse(r["settings_valid"])
+        self.assertTrue(r["identity_valid"])
+    def test_recorded_load_failure_makes_settings_invalid(self):
+        """A read error at load time leaves CONFIG on defaults even though the
+        file parses perfectly when the integrity check later looks at it."""
+        self._w(self.sp, '{"k":"v"}')
+        self._w(self.ip, '{"n":"t"}')
+        with patch("config._settings_load_error", (self.sp, "PermissionError: locked")):
+            r = self._run()
+        self.assertFalse(r["ok"])
+        self.assertFalse(r["settings_valid"])
+    def test_load_failure_for_another_path_does_not_taint_this_one(self):
+        self._w(self.sp, '{"k":"v"}')
+        self._w(self.ip, '{"n":"t"}')
+        with patch("config._settings_load_error", (self.sp + ".other", "OSError: boom")):
+            r = self._run()
+        self.assertTrue(r["ok"])
+        self.assertTrue(r["settings_valid"])
+
+    def test_recorded_identity_load_failure_makes_identity_invalid(self):
+        """The identity loader keeps the last values on a failed read, so the
+        file must not be reported healthy just because it parses now."""
+        self._w(self.sp, '{"k":"v"}')
+        self._w(self.ip, '{"n":"t"}')
+        with patch("config._identity_load_error", (self.ip, "PermissionError: locked")):
+            r = self._run()
+        self.assertFalse(r["ok"])
+        self.assertFalse(r["identity_valid"])
+        self.assertTrue(r["settings_valid"])
+
+    def test_identity_load_failure_for_another_path_does_not_taint_this_one(self):
+        self._w(self.sp, '{"k":"v"}')
+        self._w(self.ip, '{"n":"t"}')
+        with patch("config._identity_load_error", (self.ip + ".other", "OSError: boom")):
+            r = self._run()
+        self.assertTrue(r["ok"])
+        self.assertTrue(r["identity_valid"])
     def test_identity_corrupt(self):
         self._w(self.sp, '{"k":"v"}')
         self._w(self.ip, 'bad')
@@ -164,6 +211,23 @@ class TestCheckLastSaveIntegrity(unittest.TestCase):
         self.assertFalse(self._run()["marker_exists"])
         self._w(self.mk, 'ts')
         self.assertTrue(self._run()["marker_exists"])
+    def test_corrupt_newest_backup_falls_back_to_a_good_one(self):
+        """The recovery prompt is never pointed at a backup restore would refuse."""
+        self._w(self.sp, 'bad')
+        self._w(self.ip, '{"n":"t"}')
+        self._add_bu("20241201_000000")
+        self._w(os.path.join(self.bu, 'app_settings_20250115_120000.json'), '{"trunc": ')
+        r = self._run()
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["backups_available"])
+        self.assertEqual(r["latest_backup_ts"], "20241201_000000")
+    def test_only_corrupt_backups_are_not_offered(self):
+        self._w(self.sp, 'bad')
+        self._w(self.ip, '{"n":"t"}')
+        self._w(os.path.join(self.bu, 'app_settings_20250115_120000.json'), 'nope')
+        r = self._run()
+        self.assertFalse(r["backups_available"])
+        self.assertIsNone(r["latest_backup_ts"])
     def test_paths(self):
         self._w(self.sp, '{"k":"v"}')
         self._w(self.ip, '{"n":"t"}')
@@ -171,6 +235,40 @@ class TestCheckLastSaveIntegrity(unittest.TestCase):
         r = self._run()
         self.assertEqual(r["settings_path"], self.sp)
         self.assertEqual(r["identity_path"], self.ip)
+    def test_backup_listing_failure_is_logged_as_an_error(self):
+        """The result can only say False, so the reason must reach the log."""
+        self._w(self.sp, '{"k":"v"}')
+        self._w(self.ip, '{"n":"t"}')
+        with self.assertLogs("Config", level="ERROR") as cm:
+            with patch('config.os.listdir', side_effect=OSError("denied")):
+                r = self._run()
+        self.assertFalse(r["backups_available"])
+        self.assertIn("denied", "\n".join(cm.output))
+
+class TestIntegrityIssueMessages(unittest.TestCase):
+    """integrity_issue_messages() distinguishes a failed load from corruption."""
+
+    def test_recorded_settings_load_failure_is_not_called_corruption(self):
+        with patch("config._settings_load_error",
+                   (config.SETTINGS_PATH, "PermissionError: locked")):
+            messages = integrity_issue_messages(
+                {"settings_valid": False, "identity_valid": True})
+        self.assertEqual(len(messages), 1)
+        self.assertIn("could not be loaded", messages[0])
+        self.assertIn("PermissionError", messages[0])
+        self.assertNotIn("corrupted", messages[0])
+
+    def test_corruption_without_a_load_failure_is_still_called_corruption(self):
+        with patch("config._identity_load_error", None):
+            messages = integrity_issue_messages(
+                {"settings_valid": True, "identity_valid": False})
+        self.assertEqual(len(messages), 1)
+        self.assertIn("user_identity.json is corrupted", messages[0])
+
+    def test_healthy_check_has_no_messages(self):
+        self.assertEqual(integrity_issue_messages(
+            {"settings_valid": True, "identity_valid": True}), [])
+
 
 class TestSaveSettings(unittest.TestCase):
     """save_settings tests."""
@@ -273,6 +371,15 @@ class TestSaveSettings(unittest.TestCase):
             msg="Atomic write failed: original settings file was mutated or truncated during failed save",
         )
 
+    def test_success_clears_a_recorded_load_failure(self):
+        """The written file IS the live CONFIG, so the earlier "running on
+        defaults" state is over; integrity must stop repeating it."""
+        with self._patch_all():
+            with patch("config._settings_load_error",
+                       (self.sp, "PermissionError: locked")):
+                self.assertTrue(save_settings())
+                self.assertIsNone(config._settings_load_error)
+
 class TestSaveIdentity(unittest.TestCase):
     """save_identity tests."""
 
@@ -353,6 +460,13 @@ class TestSaveIdentity(unittest.TestCase):
             self.assertFalse(
                 os.path.exists(tmp_path),
                 msg="REGRESSION: temp file should be removed after failed save_identity")
+
+    def test_success_clears_a_recorded_load_failure(self):
+        with self._patch_all():
+            with patch("config._identity_load_error",
+                       (self.ip, "PermissionError: locked")):
+                self.assertTrue(save_identity())
+                self.assertIsNone(config._identity_load_error)
 
 class TestSnapshotBackups(unittest.TestCase):
     """_snapshot_backups tests."""
@@ -497,6 +611,34 @@ class TestSnapshotBackups(unittest.TestCase):
         self.assertTrue(any('odd_file.json' in f for f in entries))
         self.assertTrue(any('my_custom_backup' in f for f in entries))
 
+    def test_retention_counts_full_timestamps_not_time_of_day(self):
+        """Backups from different days that share a time-of-day must each get
+        their own retention slot; otherwise nothing is ever pruned and a prune
+        removes files from unrelated days."""
+        self._write(self.sp)
+        self._write(self.ip)
+        os.makedirs(self.bu, exist_ok=True)
+        for day in range(1, 6):
+            ts = f"202501{day:02d}_120000"
+            with open(os.path.join(self.bu, f'app_settings_{ts}.json'), 'w') as f:
+                f.write('{}')
+            with open(os.path.join(self.bu, f'user_identity_{ts}.json'), 'w') as f:
+                f.write('{}')
+        with patch.multiple('config',
+                            SETTINGS_PATH=self.sp,
+                            IDENTITY_PATH=self.ip,
+                            SETTINGS_BACKUP_DIR=self.bu,
+                            MAX_BACKUPS=3):
+            _snapshot_backups()
+        stamps = {
+            _backup_timestamp(f) for f in os.listdir(self.bu)
+        } - {None}
+        self.assertEqual(len(stamps), 3, stamps)
+        entries = os.listdir(self.bu)
+        for pruned in ('20250101', '20250102', '20250103'):
+            self.assertFalse(any(pruned in f for f in entries), pruned)
+        self.assertTrue(any('20250105' in f for f in entries))
+
 class TestListBackups(unittest.TestCase):
     """list_backups tests."""
 
@@ -511,6 +653,10 @@ class TestListBackups(unittest.TestCase):
     def _call(self):
         with patch('config.SETTINGS_BACKUP_DIR', self.bu):
             return list_backups()
+
+    def _call_with_error(self):
+        with patch('config.SETTINGS_BACKUP_DIR', self.bu):
+            return list_backups_with_error()
 
     def _add(self, ts, has_settings=True, has_identity=True):
         os.makedirs(self.bu, exist_ok=True)
@@ -597,6 +743,35 @@ class TestListBackups(unittest.TestCase):
         self.assertIsNotNone(entry['settings_path'])
         self.assertIsNotNone(entry['identity_path'])
 
+    def test_corrupt_backup_is_listed_but_flagged_unusable(self):
+        """A corrupt entry stays visible (so it can be deleted) but is not offered.
+
+        restore_backup() refuses a corrupt source; a listing that did not say so
+        would send the UI and the integrity prompt into a restore that can only
+        fail.
+        """
+        self._add('20250101_120000')
+        with open(os.path.join(self.bu, 'app_settings_20250201_120000.json'), 'w') as f:
+            f.write('{"truncated": ')
+        r = self._call()
+        self.assertEqual(len(r), 2)
+        self.assertEqual(r[0]['ts'], '20250201_120000')
+        self.assertFalse(r[0]['usable'])
+        self.assertFalse(r[0]['settings_valid'])
+        self.assertIn('corrupt', r[0]['label'])
+        self.assertTrue(r[1]['usable'])
+        self.assertTrue(r[1]['settings_valid'])
+
+    def test_usable_requires_every_present_half_to_be_readable(self):
+        """Mirrors restore_backup(): a good half beside a corrupt half is not usable."""
+        self._add('20250101_120000')
+        with open(os.path.join(self.bu, 'user_identity_20250101_120000.json'), 'w') as f:
+            f.write('[1, 2]')
+        r = self._call()
+        self.assertTrue(r[0]['settings_valid'])
+        self.assertFalse(r[0]['identity_valid'])
+        self.assertFalse(r[0]['usable'])
+
     def test_returns_empty_when_listdir_raises(self):
         """When os.listdir raises inside try block, outer except returns []."""
         os.makedirs(self.bu)
@@ -604,6 +779,100 @@ class TestListBackups(unittest.TestCase):
              patch('config.os.listdir', side_effect=OSError("listdir fail")):
             r = list_backups()
         self.assertEqual(r, [])
+
+    def test_with_error_is_clean_when_there_are_no_backups(self):
+        """No backups is a success: error must stay None."""
+        entries, error = self._call_with_error()
+        self.assertEqual(entries, [])
+        self.assertIsNone(error)
+
+    def test_with_error_reports_a_listdir_failure(self):
+        """An unreadable folder must be distinguishable from an empty one.
+
+        Both cases yield [], so the UI and the startup integrity prompt used to
+        tell a user with permission problems that they had no backups at all.
+        """
+        os.makedirs(self.bu)
+        with patch('config.SETTINGS_BACKUP_DIR', self.bu), \
+             patch('config.os.listdir', side_effect=OSError("denied")):
+            entries, error = list_backups_with_error()
+        self.assertEqual(entries, [])
+        self.assertIn("denied", error)
+
+    def test_entries_are_returned_alongside_no_error(self):
+        self._add('20250101_120000')
+        entries, error = self._call_with_error()
+        self.assertIsNone(error)
+        self.assertEqual(len(entries), 1)
+        self.assertIsInstance(list_backups(), list)  # plain-list API is unchanged
+
+class TestSaveReportsFailure(unittest.TestCase):
+    """save_settings()/save_identity() must tell the caller whether the write landed.
+
+    Both used to log the error and return None on every path, so a failed save
+    was indistinguishable from a successful one at every call site -- a settings
+    UI could confirm "saved" while nothing reached disk.
+    """
+
+    def setUp(self):
+        self.td = tempfile.mkdtemp()
+        self.sp = os.path.join(self.td, 'settings.json')
+        self.ip = os.path.join(self.td, 'identity.json')
+        self.bu = os.path.join(self.td, 'bu')
+        self.lg = os.path.join(self.td, 'logs')
+        self.mk = os.path.join(self.lg, '.save_complete')
+        os.makedirs(self.lg)
+        os.makedirs(self.bu)
+        with open(self.sp, 'w') as f:
+            json.dump({'model_name': 'old'}, f)
+        with open(self.ip, 'w') as f:
+            json.dump({'name': 'old'}, f)
+        self._saved_config = dict(CONFIG)
+        self._saved_identity = dict(IDENTITY_CONFIG)
+
+    def tearDown(self):
+        CONFIG.clear()
+        CONFIG.update(self._saved_config)
+        IDENTITY_CONFIG.clear()
+        IDENTITY_CONFIG.update(self._saved_identity)
+        import shutil
+        shutil.rmtree(self.td, ignore_errors=True)
+
+    def _patch_all(self):
+        return patch.multiple(
+            'config',
+            SETTINGS_PATH=self.sp,
+            IDENTITY_PATH=self.ip,
+            SETTINGS_BACKUP_DIR=self.bu,
+            LOG_DIR=self.lg,
+            SAVE_MARKER_PATH=self.mk,
+        )
+
+    def test_save_settings_returns_true_on_success(self):
+        with self._patch_all():
+            self.assertTrue(save_settings())
+
+    def test_save_settings_returns_false_when_the_rename_fails(self):
+        with open(self.sp, 'rb') as f:
+            before = f.read()
+        with self._patch_all(), patch('config.os.replace', side_effect=OSError('disk full')):
+            self.assertFalse(save_settings())
+        with open(self.sp, 'rb') as f:
+            self.assertEqual(f.read(), before)
+        self.assertFalse(os.path.exists(self.sp + '.tmp'))
+
+    def test_save_identity_returns_true_on_success(self):
+        with self._patch_all():
+            self.assertTrue(save_identity())
+
+    def test_save_identity_returns_false_when_the_rename_fails(self):
+        with open(self.ip, 'rb') as f:
+            before = f.read()
+        with self._patch_all(), patch('config.os.replace', side_effect=OSError('disk full')):
+            self.assertFalse(save_identity())
+        with open(self.ip, 'rb') as f:
+            self.assertEqual(f.read(), before)
+        self.assertFalse(os.path.exists(self.ip + '.tmp'))
 
 class TestRestoreBackup(unittest.TestCase):
     """restore_backup tests."""
@@ -680,6 +949,30 @@ class TestRestoreBackup(unittest.TestCase):
         r = self._patched_call('20991231_120000')
         self.assertFalse(r)
 
+    def test_snapshot_preserves_the_pre_restore_state(self):
+        """Restoring must be undoable: the live state is captured first.
+
+        Without this, restoring a wrong or corrupt backup destroys the only
+        good copy. The source bytes are read before the snapshot, so the
+        snapshot can never overwrite the backup being restored either.
+        """
+        self._add_backup('20250101_120000')
+        self._patched_call('20250101_120000')
+
+        with open(self.sp) as f:
+            self.assertIn('"restored"', f.read())
+
+        snapshots = sorted(
+            name for name in os.listdir(self.bu) if name.startswith('app_settings_')
+        )
+        self.assertEqual(len(snapshots), 2, snapshots)
+        preserved = [n for n in snapshots if n != 'app_settings_20250101_120000.json']
+        with open(os.path.join(self.bu, preserved[0])) as f:
+            self.assertIn('"original"', f.read())
+        # The restored-from file is still the backup, not a copy of live state.
+        with open(os.path.join(self.bu, 'app_settings_20250101_120000.json')) as f:
+            self.assertIn('"restored"', f.read())
+
     def test_reload_called_on_success(self):
         self._add_backup('20250101_120000')
         with patch('config.SETTINGS_PATH', self.sp), \
@@ -707,6 +1000,79 @@ class TestRestoreBackup(unittest.TestCase):
             r = restore_backup('20250101_120000')
         self.assertFalse(r)
 
+    def _live_contents(self):
+        with open(self.sp) as f:
+            settings = f.read()
+        with open(self.ip) as f:
+            identity = f.read()
+        return settings, identity
+
+    def test_refuses_a_backup_that_is_not_json(self):
+        """A corrupt backup must not be installed as if it were a good one.
+
+        Accepting it reports success, overwrites the good live files, and only
+        surfaces later as "my settings reset themselves" when reload() cannot
+        parse them and falls back to defaults.
+        """
+        ts = '20250101_120000'
+        self._add_backup(ts)
+        with open(os.path.join(self.bu, f'app_settings_{ts}.json'), 'w') as f:
+            f.write('{"truncated": ')
+
+        with patch('config.reload') as mock_reload:
+            r = self._patched_call(ts)
+
+        self.assertFalse(r)
+        mock_reload.assert_not_called()
+        self.assertEqual(self._live_contents(), ('{"original":true}', '{"original":true}'))
+
+    def test_refuses_a_backup_that_is_not_an_object(self):
+        ts = '20250101_120000'
+        self._add_backup(ts)
+        with open(os.path.join(self.bu, f'user_identity_{ts}.json'), 'w') as f:
+            f.write('[1, 2, 3]')
+        self.assertFalse(self._patched_call(ts))
+        self.assertEqual(self._live_contents(), ('{"original":true}', '{"original":true}'))
+
+    def test_refuses_the_pair_when_only_one_half_is_corrupt(self):
+        """Restoring half a pair would leave settings and identity out of step."""
+        ts = '20250101_120000'
+        self._add_backup(ts)
+        with open(os.path.join(self.bu, f'user_identity_{ts}.json'), 'w') as f:
+            f.write('not json')
+        self.assertFalse(self._patched_call(ts))
+        self.assertEqual(self._live_contents(), ('{"original":true}', '{"original":true}'))
+
+    def test_write_failure_leaves_both_live_files_untouched(self):
+        """Staging both payloads before any rename means an error on the
+        second file cannot leave settings replaced and identity old."""
+        self._add_backup('20250101_120000')
+        real_open = open
+
+        def fake_open(path, *args, **kwargs):
+            name = str(path)
+            if name.endswith('.restore.tmp') and 'identity' in name:
+                raise OSError('disk full')
+            return real_open(path, *args, **kwargs)
+
+        with patch('config.SETTINGS_PATH', self.sp), \
+             patch('config.IDENTITY_PATH', self.ip), \
+             patch('config.SETTINGS_BACKUP_DIR', self.bu), \
+             patch('config._snapshot_backups'), \
+             patch('builtins.open', side_effect=fake_open):
+            r = restore_backup('20250101_120000')
+
+        self.assertFalse(r)
+        self.assertEqual(self._live_contents(), ('{"original":true}', '{"original":true}'))
+        self.assertEqual(
+            [n for n in os.listdir(self.td) if n.endswith('.restore.tmp')], [])
+
+    def test_successful_restore_leaves_no_temp_files(self):
+        self._add_backup('20250101_120000')
+        self.assertTrue(self._patched_call('20250101_120000'))
+        self.assertEqual(
+            [n for n in os.listdir(self.td) if n.endswith('.restore.tmp')], [])
+
 class TestExportBackup(unittest.TestCase):
     """export_backup tests."""
 
@@ -731,6 +1097,27 @@ class TestExportBackup(unittest.TestCase):
     def _call(self, ts):
         with patch('config.SETTINGS_BACKUP_DIR', self.bu):
             return export_backup(ts, self.zp)
+
+    def test_failed_rename_leaves_no_archive(self):
+        """A half-written .zip must never survive at the destination.
+
+        It would look like a real backup to the user, and import_backup() would
+        then reject it entry by entry.
+        """
+        self._add_backup('20250101_120000')
+        with patch('config.os.replace', side_effect=OSError('disk full')):
+            r = self._call('20250101_120000')
+        self.assertFalse(r)
+        self.assertFalse(os.path.exists(self.zp))
+        self.assertFalse(os.path.exists(self.zp + '.tmp'))
+
+    def test_failure_inside_the_archive_write_leaves_no_archive(self):
+        self._add_backup('20250101_120000')
+        with patch('config.zipfile.ZipFile', side_effect=OSError('boom')):
+            r = self._call('20250101_120000')
+        self.assertFalse(r)
+        self.assertFalse(os.path.exists(self.zp))
+        self.assertFalse(os.path.exists(self.zp + '.tmp'))
 
     def test_exports_both_files(self):
         self._add_backup('20250101_120000')
@@ -803,6 +1190,36 @@ class TestImportBackup(unittest.TestCase):
     def _call(self):
         with patch('config.SETTINGS_BACKUP_DIR', self.bu):
             return import_backup(self.zip_path)
+
+    def test_rejects_an_entry_that_is_not_json(self):
+        self._make_zip([('app_settings_20250101_120000.json', 'not json')])
+        self.assertIsNone(self._call())
+        self.assertEqual(os.listdir(self.bu), [])
+
+    def test_rejects_json_that_is_not_an_object(self):
+        self._make_zip([('app_settings_20250101_120000.json', '[1, 2]')])
+        self.assertIsNone(self._call())
+        self.assertEqual(os.listdir(self.bu), [])
+
+    def test_rejects_an_oversized_entry_without_reading_it(self):
+        import config as _config
+
+        self._make_zip([('app_settings_20250101_120000.json', '{}')])
+        with patch.object(_config, '_IMPORT_ENTRY_MAX_BYTES', 1):
+            self.assertIsNone(self._call())
+        self.assertEqual(os.listdir(self.bu), [])
+
+    def test_keeps_the_first_of_two_entries_of_the_same_kind(self):
+        self._make_zip([
+            ('app_settings_20250101_120000.json', '{"which":"first"}'),
+            ('app_settings_20250102_120000.json', '{"which":"second"}'),
+        ])
+        ts = self._call()
+        self.assertIsNotNone(ts)
+        entries = os.listdir(self.bu)
+        self.assertEqual(len(entries), 1)
+        with open(os.path.join(self.bu, entries[0])) as f:
+            self.assertEqual(json.load(f), {"which": "first"})
 
     def test_imports_both_files(self):
         self._make_zip([
@@ -904,6 +1321,16 @@ class TestImportBackup(unittest.TestCase):
              patch('config.os.path.join', side_effect=OSError("mock error")):
             r = import_backup(self.zip_path)
         self.assertIsNone(r)
+
+    def test_failed_rename_leaves_no_partial_backup(self):
+        """An interrupted import must not leave a truncated file that the UI
+        then lists as a corrupt backup."""
+        self._make_zip([('app_settings_20250101_120000.json', '{"model":"x"}')])
+        with patch('config.SETTINGS_BACKUP_DIR', self.bu), \
+             patch('config.os.replace', side_effect=OSError("locked")):
+            r = import_backup(self.zip_path)
+        self.assertIsNone(r)
+        self.assertEqual(os.listdir(self.bu), [])
 
 class TestLoadDotenv(unittest.TestCase):
     """_load_dotenv tests."""
@@ -1054,6 +1481,31 @@ class TestLoadSettings(unittest.TestCase):
         self._call()
         self.assertEqual(CONFIG.get("model_name"), old_model)
 
+    def test_failed_read_is_recorded_for_integrity(self):
+        """A silent CONFIG fallback must still reach check_last_save_integrity."""
+        with open(self.sp, "w") as f:
+            f.write("not valid json")
+        self._call()
+        self.assertEqual(config._settings_load_error[0], self.sp)
+
+    def test_non_object_json_is_recorded_for_integrity(self):
+        with open(self.sp, "w") as f:
+            f.write("[1, 2]")
+        self._call()
+        self.assertIsNotNone(config._settings_load_error)
+
+    def test_successful_read_clears_a_previous_failure(self):
+        with open(self.sp, "w") as f:
+            f.write("not valid json")
+        self._call()
+        self.assertIsNotNone(config._settings_load_error)
+        with open(self.sp, "w") as f:
+            json.dump({"model_name": "recovered"}, f)
+        config._settings_mtime_cache = {"mtime": 0.0, "last_check": 0.0}
+        self._call()
+        self.assertIsNone(config._settings_load_error)
+        self.assertEqual(CONFIG.get("model_name"), "recovered")
+
     def test_mtime_cache_short_circuits_second_call(self):
         """A second call to _load_settings within the TTL returns
         early (no re-read from disk)."""
@@ -1107,17 +1559,667 @@ class TestLoadSettings(unittest.TestCase):
                          msg=("REGRESSION: mtime match should prevent "
                               "re-read even after TTL expiry"))
 
+class TestSaveSettingsValidatesConfig(unittest.TestCase):
+    """A bad value set at runtime must not reach disk.
+
+    ``_load_settings`` repairs what it reads, so an unvalidated save left the
+    bad value on disk until the next reload -- and anything reading the file
+    directly (backup restore, an external editor, a second process) saw it
+    indefinitely. The save pass keeps the file and the running session equal.
+    """
+
+    KEYS = (
+        "response_cache_max_size",
+        "stream_buffer_size",
+        "notifications_enabled",
+        "mcp_servers",
+        "model_name",
+    )
+
+    def setUp(self):
+        self.td = tempfile.mkdtemp()
+        self.sp = os.path.join(self.td, "settings.json")
+        self.ip = os.path.join(self.td, "identity.json")
+        self.bu = os.path.join(self.td, "bu")
+        self.lg = os.path.join(self.td, "logs")
+        self.mk = os.path.join(self.td, ".save_complete")
+        self._saved = {k: CONFIG[k] for k in self.KEYS if k in CONFIG}
+        self._missing = [k for k in self.KEYS if k not in CONFIG]
+
+    def tearDown(self):
+        CONFIG.update(self._saved)
+        for key in self._missing:
+            CONFIG.pop(key, None)
+        import shutil
+
+        shutil.rmtree(self.td, ignore_errors=True)
+
+    def _save(self):
+        with patch.multiple(
+            "config",
+            SETTINGS_PATH=self.sp,
+            IDENTITY_PATH=self.ip,
+            SETTINGS_BACKUP_DIR=self.bu,
+            LOG_DIR=self.lg,
+            SAVE_MARKER_PATH=self.mk,
+        ):
+            config.save_settings()
+
+    def _on_disk(self):
+        with open(self.sp, encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_bad_runtime_values_are_repaired_before_the_write(self):
+        CONFIG["response_cache_max_size"] = -5
+        CONFIG["stream_buffer_size"] = "abc"
+
+        self._save()
+
+        default_buffer = config.CONFIG_DEFAULTS["stream_buffer_size"]
+        on_disk = self._on_disk()
+        self.assertEqual(on_disk["response_cache_max_size"], 0)
+        self.assertEqual(on_disk["stream_buffer_size"], default_buffer)
+        # The session and the file must agree after a save.
+        self.assertEqual(CONFIG["response_cache_max_size"], 0)
+        self.assertEqual(CONFIG["stream_buffer_size"], default_buffer)
+
+    def test_rejected_key_without_a_default_is_not_written(self):
+        """``response_cache_max_size`` has no default; it must be dropped, not
+        persisted as null, so the consumer's own ``CONFIG.get`` fallback runs."""
+        CONFIG["response_cache_max_size"] = None
+
+        self._save()
+
+        self.assertNotIn("response_cache_max_size", self._on_disk())
+        self.assertNotIn("response_cache_max_size", CONFIG)
+
+    def test_typed_runtime_values_are_repaired_before_the_write(self):
+        server = {"name": "local", "url": "http://127.0.0.1:9101"}
+        CONFIG["notifications_enabled"] = "false"
+        CONFIG["mcp_servers"] = json.dumps([server])
+        CONFIG["model_name"] = 123
+
+        self._save()
+
+        on_disk = self._on_disk()
+        self.assertIs(on_disk["notifications_enabled"], False)
+        self.assertEqual(on_disk["mcp_servers"], [server])
+        self.assertEqual(on_disk["model_name"], config.CONFIG_DEFAULTS["model_name"])
+        self.assertIs(CONFIG["notifications_enabled"], False)
+        self.assertEqual(CONFIG["mcp_servers"], [server])
+
+    def test_malformed_container_entries_are_dropped_before_the_write(self):
+        CONFIG["mcp_servers"] = [
+            {"name": "ok", "url": "http://127.0.0.1:9101"},
+            {"name": "no-url"},
+        ]
+
+        self._save()
+
+        expected = [{"name": "ok", "url": "http://127.0.0.1:9101"}]
+        self.assertEqual(self._on_disk()["mcp_servers"], expected)
+        self.assertEqual(CONFIG["mcp_servers"], expected)
+
+    def test_unserialisable_value_does_not_lose_the_whole_save(self):
+        # json.dump would raise on the set AFTER the snapshot, deleting the temp
+        # file and losing every pending change -- including tts_voice below.
+        CONFIG["custom_themes"] = {"bad": {"a", "b"}}
+        CONFIG["tts_voice"] = "en"
+
+        self._save()
+
+        on_disk = self._on_disk()
+        self.assertEqual(on_disk["custom_themes"], {})
+        self.assertEqual(on_disk["tts_voice"], "en")
+        self.assertEqual(CONFIG["custom_themes"], {})
+
+
+class TestSettingsSaveReloadRoundTrip(unittest.TestCase):
+    """A valid config must survive save -> forced reload with ZERO repairs.
+
+    Both boundaries call the same validator, so this locks the two spec tables
+    to one definition of "valid": a value the save pass accepts but the load
+    pass rejects would flip on every restart, and the file would never match the
+    session that wrote it. Zero repairs is the contract -- asserting only "no
+    exception" would still pass if every key were silently reverted.
+    """
+
+    def setUp(self):
+        self.td = tempfile.mkdtemp()
+        self.sp = os.path.join(self.td, "settings.json")
+        self.ip = os.path.join(self.td, "identity.json")
+        self.bu = os.path.join(self.td, "bu")
+        self.lg = os.path.join(self.td, "logs")
+        self.mk = os.path.join(self.td, ".save_complete")
+        self._mtime_cache = dict(config._settings_mtime_cache)
+        config._settings_mtime_cache = {"mtime": 0.0, "last_check": 0.0}
+
+    def tearDown(self):
+        config._settings_mtime_cache = self._mtime_cache
+        import shutil
+
+        shutil.rmtree(self.td, ignore_errors=True)
+
+    def test_valid_config_round_trips_with_no_repairs(self):
+        calls = []
+        real_apply = config._apply_config_validation
+
+        def _spy(settings, defaults=None, source="runtime"):
+            repairs = real_apply(settings, defaults, source=source)
+            calls.append((source, repairs))
+            return repairs
+
+        with patch.dict(
+            "config.CONFIG", dict(config.CONFIG_DEFAULTS), clear=True
+        ), patch.multiple(
+            "config",
+            SETTINGS_PATH=self.sp,
+            IDENTITY_PATH=self.ip,
+            SETTINGS_BACKUP_DIR=self.bu,
+            LOG_DIR=self.lg,
+            SAVE_MARKER_PATH=self.mk,
+        ), patch("config._apply_config_validation", new=_spy):
+            config.save_settings()
+            self.assertTrue(os.path.isfile(self.sp), "save wrote no settings file")
+            config._load_settings(force=True)
+
+        self.assertEqual(
+            [source for source, _ in calls],
+            ["save_settings", self.sp],
+            "both boundaries must validate: the save pass, then the forced reload",
+        )
+        for source, repairs in calls:
+            self.assertEqual(
+                repairs,
+                [],
+                f"REGRESSION: a valid config needed repairs at {source}: {repairs}",
+            )
+
+    def test_load_drops_malformed_container_entries(self):
+        data = dict(config.CONFIG_DEFAULTS)
+        data["mcp_servers"] = [
+            {"name": "ok", "url": "http://127.0.0.1:9101"},
+            {"name": "no-url"},
+        ]
+        data["saved_personas"] = ["Good", 7]
+        with open(self.sp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+
+        with patch.multiple(
+            "config",
+            SETTINGS_PATH=self.sp,
+            IDENTITY_PATH=self.ip,
+            SETTINGS_BACKUP_DIR=self.bu,
+            LOG_DIR=self.lg,
+            SAVE_MARKER_PATH=self.mk,
+        ), patch.dict("config.CONFIG", dict(config.CONFIG_DEFAULTS), clear=True):
+            config._load_settings(force=True)
+            self.assertEqual(
+                [e["name"] for e in config.CONFIG["mcp_servers"]], ["ok"]
+            )
+            self.assertEqual(config.CONFIG["saved_personas"], ["Good"])
+
+
+class TestContainerConfigValidation(unittest.TestCase):
+    """Malformed container ELEMENTS are dropped; the container survives.
+
+    A dict inside saved_personas, an mcp_servers entry with no url (mcp_client
+    requires name + url), or a non-string protocol preset loads as JSON happily
+    and then breaks -- or silently does nothing in -- the settings UI or the MCP
+    client. Dropping only the offending entry keeps every valid sibling, which
+    reverting the whole container would not.
+    """
+
+    def _validate(self, settings):
+        from config import validate_container_config
+
+        return validate_container_config(settings)
+
+    def test_malformed_persona_entries_are_dropped(self):
+        settings = {"saved_personas": ["Good", {"name": "From dict"}, "", 42]}
+        repairs = self._validate(settings)
+        self.assertEqual(settings["saved_personas"], ["Good", "From dict"])
+        self.assertEqual(repairs, [("saved_personas", 2, 2, "filtered")])
+
+    def test_duplicate_personas_collapse_to_one_entry(self):
+        settings = {"saved_personas": ["A", "A", "B"]}
+        self._validate(settings)
+        self.assertEqual(settings["saved_personas"], ["A", "B"])
+
+    def test_mcp_entry_without_url_or_name_is_dropped(self):
+        settings = {
+            "mcp_servers": [
+                {"name": "ok", "url": "http://127.0.0.1:9101"},
+                {"name": "no-url"},
+                {"url": "http://127.0.0.1:9102"},
+                "not-a-dict",
+                {"name": "dup", "url": "http://127.0.0.1:9103"},
+                {"name": "dup", "url": "http://127.0.0.1:9104"},
+            ]
+        }
+        repairs = self._validate(settings)
+        self.assertEqual(
+            [e["name"] for e in settings["mcp_servers"]], ["ok", "dup"]
+        )
+        self.assertEqual(repairs, [("mcp_servers", 4, 2, "filtered")])
+
+    def test_mcp_entry_keeps_its_optional_fields(self):
+        entry = {
+            "name": "ok",
+            "url": "http://127.0.0.1:9101",
+            "enabled": False,
+            "timeout": 5,
+        }
+        settings = {"mcp_servers": [entry]}
+        self.assertEqual(self._validate(settings), [])
+        self.assertIs(settings["mcp_servers"][0], entry)
+
+    def test_non_string_protocol_preset_is_dropped(self):
+        settings = {"protocol_presets": {"Good": "text", 5: "x", "Bad": 42, "": "y"}}
+        self._validate(settings)
+        self.assertEqual(settings["protocol_presets"], {"Good": "text"})
+
+    def test_non_string_query_expansion_synonym_is_dropped(self):
+        # expand_query interpolates the value into FTS5 MATCH: a list here is a
+        # syntax error at search time, not just an odd setting.
+        settings = {
+            "query_expansion_synonyms": {
+                "latency": "lag OR delay",
+                "slow": ["lag", "delay"],
+                "empty": "",
+                7: "seven",
+            }
+        }
+        self._validate(settings)
+        self.assertEqual(
+            settings["query_expansion_synonyms"], {"latency": "lag OR delay"}
+        )
+
+    def test_valid_containers_are_untouched(self):
+        settings = {
+            "saved_personas": ["A"],
+            "mcp_servers": [{"name": "ok", "url": "http://127.0.0.1:9101"}],
+            "protocol_presets": {"P": "c"},
+            "query_expansion_synonyms": {"latency": "lag OR delay"},
+            "custom_themes": {"midnight": {"bg": "#000"}},
+        }
+        self.assertEqual(self._validate(settings), [])
+
+    def test_wrong_container_type_is_left_to_the_typed_pass(self):
+        settings = {"saved_personas": "not-a-list"}
+        self.assertEqual(self._validate(settings), [])
+        self.assertEqual(settings["saved_personas"], "not-a-list")
+
+
+class TestIdentityFieldValidation(unittest.TestCase):
+    """A non-string identity field must never become the live CONFIG value."""
+
+    def test_non_string_identity_fields_keep_their_defaults(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "identity.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "name": 123,
+                        "tone": None,
+                        "preferences": "short answers",
+                        "nickname": "Kok",
+                    },
+                    f,
+                )
+            baseline = {
+                "name": "User",
+                "tone": "neutral",
+                "preferences": "",
+                "background": "",
+            }
+            with patch("config.IDENTITY_PATH", path), patch.dict(
+                "config.CONFIG", dict(config.CONFIG_DEFAULTS), clear=True
+            ), patch.dict("config.IDENTITY_CONFIG", dict(baseline), clear=True):
+                config._load_identity()
+                self.assertEqual(config.CONFIG["name"], "User")
+                self.assertEqual(config.CONFIG["tone"], "neutral")
+                self.assertEqual(config.CONFIG["preferences"], "short answers")
+                # Unknown keys survive: only the typed fields are policed.
+                self.assertEqual(config.IDENTITY_CONFIG["nickname"], "Kok")
+
+    def test_save_identity_never_writes_a_non_string_field(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "identity.json")
+            with patch("config.IDENTITY_PATH", path), patch(
+                "config.SAVE_MARKER_PATH", os.path.join(d, "marker")
+            ), patch("config._snapshot_backups"), patch.dict(
+                "config.CONFIG", {"name": "User", "tone": "neutral"}
+            ), patch.dict(
+                "config.IDENTITY_CONFIG",
+                {"name": 123, "tone": "neutral", "preferences": "", "background": ""},
+                clear=True,
+            ):
+                config.save_identity()
+                with open(path, encoding="utf-8") as f:
+                    on_disk = json.load(f)
+                self.assertEqual(on_disk["name"], "User")
+                self.assertEqual(config.CONFIG["name"], "User")
+
+    def test_save_identity_drops_an_unserialisable_extra_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "identity.json")
+            with patch("config.IDENTITY_PATH", path), patch(
+                "config.SAVE_MARKER_PATH", os.path.join(d, "marker")
+            ), patch("config._snapshot_backups"), patch.dict(
+                "config.IDENTITY_CONFIG",
+                {
+                    "name": "User",
+                    "tone": "neutral",
+                    "preferences": "",
+                    "background": "",
+                    "handle": {1, 2},
+                },
+                clear=True,
+            ):
+                config.save_identity()
+                with open(path, encoding="utf-8") as f:
+                    on_disk = json.load(f)
+                self.assertEqual(on_disk["name"], "User")
+                self.assertNotIn("handle", on_disk)
+
+
+class TestConfigDefaultsArePristine(unittest.TestCase):
+    """CONFIG_DEFAULTS must not share mutable containers with the live CONFIG.
+
+    Persona seeding appends into ``CONFIG["saved_personas"]``. With a shallow
+    copy that append also rewrote CONFIG_DEFAULTS, so the value the typed
+    validator reverts a rejected container to was itself mutated.
+    """
+
+    def test_mutable_defaults_are_not_aliased_into_config(self):
+        for key in ("saved_personas", "mcp_servers", "protocol_presets"):
+            self.assertIsNot(config.CONFIG[key], config.CONFIG_DEFAULTS[key], key)
+
+    def test_mutating_config_does_not_change_the_defaults(self):
+        try:
+            config.CONFIG["saved_personas"].append("__probe__")
+            config.CONFIG["protocol_presets"]["__probe__"] = "x"
+            self.assertNotIn("__probe__", config.CONFIG_DEFAULTS["saved_personas"])
+            self.assertNotIn("__probe__", config.CONFIG_DEFAULTS["protocol_presets"])
+        finally:
+            if "__probe__" in config.CONFIG["saved_personas"]:
+                config.CONFIG["saved_personas"].remove("__probe__")
+            config.CONFIG["protocol_presets"].pop("__probe__", None)
+
+
+class TestConfigJsonSerialisability(unittest.TestCase):
+    """A value json.dump cannot write must not cost the whole settings file."""
+
+    def _validate(self, settings):
+        from config import validate_json_serialisable_config
+
+        return validate_json_serialisable_config(settings)
+
+    def test_unserialisable_value_reverts_to_the_default(self):
+        settings = {"custom_themes": {"bad": {"a", "b"}}}
+        repairs = self._validate(settings)
+        self.assertEqual(settings["custom_themes"], {})
+        self.assertEqual(repairs[0][0], "custom_themes")
+        self.assertEqual(repairs[0][3], "unserialisable")
+
+    def test_unserialisable_unknown_key_is_dropped(self):
+        settings = {"plugin_handle": object(), "tts_voice": "en"}
+        repairs = self._validate(settings)
+        self.assertNotIn("plugin_handle", settings)
+        self.assertEqual(settings["tts_voice"], "en")
+        self.assertEqual(len(repairs), 1)
+        self.assertIsNone(repairs[0][2])
+
+    def test_serialisable_settings_are_untouched(self):
+        settings = {
+            "tts_voice": "en",
+            "saved_personas": ["A"],
+            "custom_themes": {"midnight": {"bg": "#000"}},
+        }
+        self.assertEqual(self._validate(settings), [])
+
+
+class TestTypedConfigValidation(unittest.TestCase):
+    """ANTI-FRAGILITY: non-numeric settings are type-checked before use.
+
+    A string ``"false"`` is truthy, so a hand-edited flag silently enables a
+    feature; ``CONFIG["saved_personas"].append(...)`` on a string raises
+    AttributeError; ``CONFIG["model_name"].strip()`` on a number raises
+    AttributeError. All three surface far from the settings file that caused
+    them. The spec table is derived from CONFIG_DEFAULTS, so a new key inherits
+    its default's type without anyone updating a hand-written list.
+    """
+
+    def _validate(self, settings):
+        from config import validate_typed_config
+
+        return validate_typed_config(settings, CONFIG)
+
+    def test_text_booleans_are_coerced(self):
+        settings = {"notifications_enabled": "false", "freeform_mode": "TRUE"}
+        repairs = self._validate(settings)
+        self.assertIs(settings["notifications_enabled"], False)
+        self.assertIs(settings["freeform_mode"], True)
+        self.assertEqual(len(repairs), 2)
+        self.assertTrue(all(r[3] == "coerced" for r in repairs))
+
+    def test_numeric_flags_become_real_booleans(self):
+        settings = {"notifications_enabled": 0, "freeform_mode": 1}
+        self._validate(settings)
+        self.assertIs(settings["notifications_enabled"], False)
+        self.assertIs(settings["freeform_mode"], True)
+        self.assertIsInstance(settings["freeform_mode"], bool)
+
+    def test_unparseable_flag_reverts_to_the_default(self):
+        settings = {"notifications_enabled": "maybe"}
+        repairs = self._validate(settings)
+        self.assertIs(settings["notifications_enabled"], CONFIG["notifications_enabled"])
+        self.assertEqual(repairs[0][3], "rejected")
+
+    def test_json_encoded_containers_are_parsed(self):
+        settings = {
+            "mcp_servers": '[{"name": "srv"}]',
+            "custom_themes": '{"midnight": {"bg": "#000"}}',
+        }
+        self._validate(settings)
+        self.assertEqual(settings["mcp_servers"], [{"name": "srv"}])
+        self.assertEqual(settings["custom_themes"], {"midnight": {"bg": "#000"}})
+
+    def test_wrong_container_type_reverts_to_a_copy_of_the_default(self):
+        """Controlled defaults: the live CONFIG has personas seeded into it."""
+        from config import validate_typed_config
+
+        defaults = {"saved_personas": [], "protocol_presets": {}}
+        settings = {"saved_personas": "not-a-list", "protocol_presets": [1, 2]}
+        validate_typed_config(settings, defaults)
+        self.assertEqual(settings["saved_personas"], [])
+        self.assertEqual(settings["protocol_presets"], {})
+        # The revert must copy, not alias: mutating the live value may not
+        # corrupt the pristine defaults every later instance is built from.
+        self.assertIsNot(settings["saved_personas"], defaults["saved_personas"])
+        settings["saved_personas"].append("x")
+        self.assertNotIn("x", defaults["saved_personas"])
+
+    def test_non_string_value_for_a_string_key_is_rejected(self):
+        settings = {"model_name": 123, "active_provider": {"a": 1}}
+        repairs = self._validate(settings)
+        self.assertEqual(settings["model_name"], CONFIG["model_name"])
+        self.assertEqual(settings["active_provider"], CONFIG["active_provider"])
+        self.assertEqual(len(repairs), 2)
+
+    def test_numeric_keys_are_left_to_the_numeric_pass(self):
+        """``-1``/``0`` mean "auto"/"off" for ints; this pass must not touch them."""
+        settings = {"llm_n_threads": -1, "tts_speed": 180, "custom_flag": [1, 2]}
+        self.assertEqual(self._validate(settings), [])
+        self.assertEqual(settings["llm_n_threads"], -1)
+
+    def test_spec_table_is_derived_from_the_defaults(self):
+        from config import _TYPED_CONFIG_SPECS
+
+        self.assertEqual(_TYPED_CONFIG_SPECS["saved_personas"], "list")
+        self.assertEqual(_TYPED_CONFIG_SPECS["custom_themes"], "dict")
+        self.assertEqual(_TYPED_CONFIG_SPECS["notifications_enabled"], "bool")
+        self.assertEqual(_TYPED_CONFIG_SPECS["model_name"], "str")
+        self.assertNotIn("llm_n_threads", _TYPED_CONFIG_SPECS)
+        self.assertNotIn("api_port", _TYPED_CONFIG_SPECS)
+
+
+class TestNumericConfigValidation(unittest.TestCase):
+    """ANTI-FRAGILITY: bad numeric settings are repaired before use.
+
+    Before this pass a value like ``response_cache_max_size=-1`` or
+    ``stream_buffer_size="abc"`` was merged into CONFIG untouched and only
+    failed inside the feature that read it (``int()`` ValueError, StopIteration
+    on an empty cache, TypeError in a comparison) -- which looks like a broken
+    feature, not a config error.
+    """
+
+    def _validate(self, settings):
+        from config import validate_numeric_config
+
+        return validate_numeric_config(settings, CONFIG)
+
+    def test_zero_cache_size_is_preserved_as_disable(self):
+        """0 is a meaningful "cache off" value and must not be clamped up."""
+        settings = {"response_cache_max_size": 0}
+        self.assertEqual(self._validate(settings), [])
+        self.assertEqual(settings["response_cache_max_size"], 0)
+
+    def test_negative_cache_size_is_clamped_to_zero(self):
+        settings = {"response_cache_max_size": -5}
+        repairs = self._validate(settings)
+        self.assertEqual(settings["response_cache_max_size"], 0)
+        self.assertEqual(
+            repairs, [("response_cache_max_size", -5, 0, "clamped")]
+        )
+
+    def test_numeric_string_is_coerced_to_number(self):
+        settings = {"stream_buffer_size": "8"}
+        repairs = self._validate(settings)
+        self.assertEqual(settings["stream_buffer_size"], 8)
+        self.assertIsInstance(settings["stream_buffer_size"], int)
+        self.assertEqual(repairs[0][3], "coerced")
+
+    def test_non_numeric_string_is_rejected_to_the_default(self):
+        settings = {"stream_buffer_size": "abc"}
+        repairs = self._validate(settings)
+        self.assertEqual(settings["stream_buffer_size"], CONFIG["stream_buffer_size"])
+        self.assertEqual(repairs[0][3], "rejected")
+
+    def test_key_without_a_default_is_removed_on_rejection(self):
+        """response_cache_max_size has no CONFIG default; removing the key lets
+        ai_base's own ``CONFIG.get(key, 50)`` fallback apply."""
+        self.assertNotIn("response_cache_max_size", CONFIG)
+        settings = {"response_cache_max_size": None}
+        repairs = self._validate(settings)
+        self.assertNotIn("response_cache_max_size", settings)
+        self.assertEqual(
+            repairs, [("response_cache_max_size", None, None, "rejected")]
+        )
+
+    def test_bool_is_rejected_even_though_bool_is_an_int(self):
+        settings = {"stream_buffer_size": True}
+        self._validate(settings)
+        self.assertEqual(settings["stream_buffer_size"], 4)
+
+    def test_non_finite_and_fractional_int_values_are_rejected(self):
+        for bad in (float("nan"), float("inf"), 2.5):
+            with self.subTest(value=bad):
+                settings = {"response_cache_max_size": bad}
+                repairs = self._validate(settings)
+                self.assertNotIn("response_cache_max_size", settings)
+                self.assertEqual(repairs[0][3], "rejected")
+
+    def test_float_clamped_to_its_lower_bound(self):
+        settings = {"retry_backoff_factor": 0.5}
+        repairs = self._validate(settings)
+        self.assertEqual(settings["retry_backoff_factor"], 1.0)
+        self.assertEqual(repairs[0][3], "clamped")
+
+    def test_out_of_range_values_are_clamped(self):
+        settings = {
+            "api_port": 99999,
+            "vram_warning_pct": 150,
+            "batch_embedding_size": 0,
+        }
+        repairs = self._validate(settings)
+        self.assertEqual(settings["api_port"], 65535)
+        self.assertEqual(settings["vram_warning_pct"], 100)
+        self.assertEqual(settings["batch_embedding_size"], 1)
+        self.assertEqual(len(repairs), 3)
+        self.assertTrue(all(r[3] == "clamped" for r in repairs))
+
+    def test_unknown_and_non_numeric_keys_are_untouched(self):
+        settings = {
+            "model_name": "x",
+            "custom_flag": [1, 2],
+            "active_provider": "local_llm",
+        }
+        self.assertEqual(self._validate(settings), [])
+        self.assertEqual(settings["model_name"], "x")
+        self.assertEqual(settings["custom_flag"], [1, 2])
+
+
+class TestLoadSettingsValidatesNumerics(unittest.TestCase):
+    """The startup load path repairs a hand-edited settings file once."""
+
+    KEYS = ("response_cache_max_size", "stream_buffer_size", "api_port")
+
+    def setUp(self):
+        self.td = tempfile.mkdtemp()
+        self.sp = os.path.join(self.td, "settings.json")
+        self._saved = {k: CONFIG[k] for k in self.KEYS if k in CONFIG}
+        self._missing = [k for k in self.KEYS if k not in CONFIG]
+        config._settings_mtime_cache = {"mtime": 0.0, "last_check": 0.0}
+
+    def tearDown(self):
+        CONFIG.update(self._saved)
+        for key in self._missing:
+            CONFIG.pop(key, None)
+        import shutil
+
+        shutil.rmtree(self.td, ignore_errors=True)
+
+    def test_startup_load_clamps_and_rejects_bad_numeric_settings(self):
+        with open(self.sp, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "response_cache_max_size": -1,
+                    "stream_buffer_size": "not-a-number",
+                    "api_port": 70000,
+                    "model_name": "valid",
+                },
+                f,
+            )
+        with patch("config.SETTINGS_PATH", self.sp), \
+             self.assertLogs("Config", level="WARNING") as logs:
+            _load_settings()
+        self.assertEqual(CONFIG["response_cache_max_size"], 0)
+        self.assertEqual(
+            CONFIG["stream_buffer_size"], config.CONFIG_DEFAULTS["stream_buffer_size"]
+        )
+        self.assertEqual(CONFIG["api_port"], 65535)
+        self.assertEqual(CONFIG["model_name"], "valid")
+        logged = "\n".join(logs.output)
+        self.assertIn("response_cache_max_size", logged)
+        self.assertIn("stream_buffer_size", logged)
+        self.assertIn("api_port", logged)
+
+
 class TestLoadIdentity(unittest.TestCase):
     """_load_identity tests."""
 
     def setUp(self):
         self.td = tempfile.mkdtemp()
         self.ip = os.path.join(self.td, "identity.json")
-        # Save original identity name
+        # Save original identity name and load-error marker (module global)
         self._orig_name = IDENTITY_CONFIG.get("name")
+        self._orig_load_error = config._identity_load_error
 
     def tearDown(self):
         IDENTITY_CONFIG["name"] = self._orig_name
+        config._identity_load_error = self._orig_load_error
         import shutil
         shutil.rmtree(self.td, ignore_errors=True)
 
@@ -1151,6 +2253,30 @@ class TestLoadIdentity(unittest.TestCase):
         self._call()
         self.assertEqual(IDENTITY_CONFIG.get("name"), old_name)
 
+    def test_failed_read_is_recorded_for_integrity(self):
+        os.makedirs(self.ip)
+        self._call()
+        self.assertIsNotNone(config._identity_load_error)
+        self.assertEqual(config._identity_load_error[0], self.ip)
+
+    def test_non_object_json_is_recorded_for_integrity(self):
+        with open(self.ip, "w") as f:
+            f.write("[1, 2]")
+        self._call()
+        self.assertIsNotNone(config._identity_load_error)
+
+    def test_successful_read_clears_a_previous_failure(self):
+        config._identity_load_error = (self.ip, "OSError: boom")
+        with open(self.ip, "w") as f:
+            json.dump({"name": "recovered"}, f)
+        self._call()
+        self.assertIsNone(config._identity_load_error)
+
+    def test_absent_file_clears_a_previous_failure(self):
+        config._identity_load_error = (self.ip, "OSError: boom")
+        self._call()
+        self.assertIsNone(config._identity_load_error)
+
 class TestReload(unittest.TestCase):
     """reload() tests."""
 
@@ -1181,7 +2307,7 @@ class TestReload(unittest.TestCase):
              patch("config._load_identity") as mock_li, \
              patch("config._load_personas") as mock_lp:
             reload()
-            self.assertEqual(mock_ls.mock_calls, [call()])
+            self.assertEqual(mock_ls.mock_calls, [call(force=True)])
             self.assertEqual(mock_li.mock_calls, [call()])
             self.assertEqual(mock_lp.mock_calls, [call()])
 
@@ -1627,6 +2753,191 @@ class TestConfigIntegration(unittest.TestCase):
         self.assertEqual(len(imported), 1)
         self.assertTrue(imported[0]['has_settings'])
         self.assertTrue(imported[0]['has_identity'])
+
+
+class TestConfigHardening20261118(unittest.TestCase):
+    """Regression guards for Batch 2A config hardening fixes."""
+
+    def setUp(self):
+        self.td = tempfile.mkdtemp(prefix="koker_cfg_hardening_")
+        self.sp = os.path.join(self.td, "app_settings.json")
+        self.ip = os.path.join(self.td, "user_identity.json")
+        self.bu = os.path.join(self.td, "settings_backups")
+        self.lg = os.path.join(self.td, "logs")
+        self.mk = os.path.join(self.lg, ".save_complete")
+        os.makedirs(self.lg, exist_ok=True)
+        os.makedirs(self.bu, exist_ok=True)
+        self._saved_config = dict(CONFIG)
+        self._saved_identity = dict(IDENTITY_CONFIG)
+
+    def tearDown(self):
+        CONFIG.clear()
+        CONFIG.update(self._saved_config)
+        IDENTITY_CONFIG.clear()
+        IDENTITY_CONFIG.update(self._saved_identity)
+        import shutil
+        shutil.rmtree(self.td, ignore_errors=True)
+
+    def test_version_and_allow_network_tools_default(self):
+        self.assertEqual(config.__version__, "0.42.0")
+        # Verify default in source definition (even if user's local app_settings.json overrides runtime CONFIG)
+        self.assertIn('"allow_network_tools": False', open(config.__file__, encoding="utf-8").read())
+
+    def test_save_settings_and_identity_no_unbound_local_when_snapshot_fails(self):
+        with patch.multiple(
+            "config",
+            SETTINGS_PATH=self.sp,
+            IDENTITY_PATH=self.ip,
+            SETTINGS_BACKUP_DIR=self.bu,
+            LOG_DIR=self.lg,
+            SAVE_MARKER_PATH=self.mk,
+        ), patch("config._snapshot_backups", side_effect=OSError("disk locked")):
+            save_settings()
+            save_identity()
+
+    def test_reload_forces_load_settings_within_ttl_window(self):
+        with open(self.sp, "w", encoding="utf-8") as f:
+            json.dump({"model_name": "first-model"}, f)
+        with patch.multiple(
+            "config",
+            SETTINGS_PATH=self.sp,
+            IDENTITY_PATH=self.ip,
+            SETTINGS_BACKUP_DIR=self.bu,
+            LOG_DIR=self.lg,
+            SAVE_MARKER_PATH=self.mk,
+        ):
+            config._settings_mtime_cache = {"mtime": 0.0, "last_check": 0.0}
+            _load_settings()
+            self.assertEqual(CONFIG["model_name"], "first-model")
+
+            # Overwrite immediately (within 1.0s TTL window)
+            with open(self.sp, "w", encoding="utf-8") as f:
+                json.dump({"model_name": "restored-model"}, f)
+            # Plain _load_settings() is short-circuited by TTL
+            _load_settings()
+            self.assertEqual(CONFIG["model_name"], "first-model")
+            # reload() passes force=True and refreshes CONFIG immediately
+            reload()
+            self.assertEqual(CONFIG["model_name"], "restored-model")
+
+    def test_env_mock_mode_honored_on_load_settings(self):
+        with open(self.sp, "w", encoding="utf-8") as f:
+            json.dump({"mock_mode": False}, f)
+        with patch.dict(os.environ, {"KOKERTECH_MOCK_MODE": "1"}, clear=False), \
+             patch.multiple(
+                 "config",
+                 SETTINGS_PATH=self.sp,
+                 IDENTITY_PATH=self.ip,
+                 SETTINGS_BACKUP_DIR=self.bu,
+                 LOG_DIR=self.lg,
+                 SAVE_MARKER_PATH=self.mk,
+             ):
+            _load_settings(force=True)
+            self.assertTrue(CONFIG["mock_mode"])
+
+    def test_workspace_path_classification_helpers(self):
+        from config import is_protected_workspace_path, is_secret_workspace_path
+
+        for p in (
+            ".env",
+            ".env.local",
+            "app_settings.json",
+            "user_identity.json",
+            "kokertech_vault.db",
+            "kokertech_vault.db-wal",
+            "plugins/evil.py",
+            "models/lp/foo.bin",
+            "services/hook_bus.py",
+            ".git/hooks/pre-commit",
+            "config.py",
+            "main.py",
+            "plugin_registry.py",
+        ):
+            full = os.path.join(self.td, p)
+            self.assertTrue(is_protected_workspace_path(full, self.td), f"Expected protected: {p}")
+
+        for p in ("notes.txt", "scratch/helper.py", "foo.py", "reports/out.md"):
+            full = os.path.join(self.td, p)
+            self.assertFalse(is_protected_workspace_path(full, self.td), f"Expected allowed: {p}")
+
+        for p in (
+            ".env",
+            ".env.prod",
+            "app_settings.json",
+            "settings_backups/app_settings_20250101_120000.json",
+            "tls.key",
+            "cert.pem",
+            "bundle.pfx",
+            "client.p12",
+            "vault.kdbx",
+            # Workspace databases and SQLite sidecars: the vault file lives in
+            # the workspace, and a sidecar holds committed rows after a crash.
+            "kokertech_vault.db",
+            "kokertech_vault.db-wal",
+            "kokertech_vault.db-shm",
+            "kokertech_vault.db-journal",
+            "state.db",
+            "data/cache.sqlite",
+            "data/cache.sqlite3",
+            # Backup snapshots copy .env, settings, identity and the vault DB.
+            "Backups/session_chats_20261120_010101/app_settings.json",
+            "Backups/workspace_backup_20260625_034000/notes.txt",
+            "Settings_Backups/app_settings_20250101_120000.json",
+        ):
+            full = os.path.join(self.td, p)
+            self.assertTrue(is_secret_workspace_path(full, self.td), f"Expected secret: {p}")
+
+        for p in (
+            "notes.txt",
+            "README.md",
+            "foo.py",
+            "data/sample.json",
+            # Not a database: the marker is not the extension.
+            "notes.db.txt",
+            "data/database_notes.md",
+        ):
+            full = os.path.join(self.td, p)
+            self.assertFalse(is_secret_workspace_path(full, self.td), f"Expected non-secret: {p}")
+
+
+class TestWorkspaceBreadcrumbs(unittest.TestCase):
+    """Workspace relocation must leave a trace, not just a different directory.
+
+    _is_dir_writable()'s False can move settings, identity and the vault to a
+    different folder. It used to return False silently on any OSError, so a
+    permission failure looked exactly like "this candidate is not writable".
+    """
+
+    def setUp(self):
+        self.td = tempfile.mkdtemp()
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.td, ignore_errors=True)
+
+    def test_probe_failure_is_logged(self):
+        with patch('config.os.remove', side_effect=OSError("probe stuck")):
+            with self.assertLogs("Config", level="WARNING") as cm:
+                self.assertFalse(config._is_dir_writable(self.td))
+        self.assertIn("probe stuck", "\n".join(cm.output))
+
+    def test_frozen_relocation_without_a_writable_target_is_an_error(self):
+        """The last-resort return is a known-unwritable dir; say so."""
+        import sys
+        app_dir = os.path.join(self.td, "app")
+        os.makedirs(app_dir)
+        exe = os.path.join(app_dir, "KokertechAI.exe")
+        with patch.dict(os.environ, {"KOKERTECH_WORKSPACE_DIR": ""}), \
+                patch.object(sys, "frozen", True, create=True), \
+                patch.object(sys, "executable", exe), \
+                patch.object(sys, "_MEIPASS", None, create=True), \
+                patch("config._is_dir_writable", return_value=False), \
+                patch("config.os.makedirs", side_effect=OSError("denied")):
+            with self.assertLogs("Config", level="ERROR") as cm:
+                result = config._detect_workspace_dir()
+        self.assertEqual(os.path.normcase(result), os.path.normcase(app_dir))
+        self.assertIn("No writable workspace", "\n".join(cm.output))
+
 
 if __name__ == "__main__":
     unittest.main()

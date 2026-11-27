@@ -263,6 +263,33 @@ class TestSuccessTracking:
         finally:
             del registry.plugins["TEST_SUCCESS"]
 
+    @pytest.mark.parametrize(
+        "marker",
+        [
+            "\u274c Missing 'path' parameter.",
+            "\u274c Security Exception: Reading secret or sensitive configuration path '.env' is forbidden.",
+            "[BLOCKED] Network tool execution requires explicit user authorization in Settings.",
+            "[ERROR] Action 'X' unknown or not registered.",
+        ],
+    )
+    def test_failure_result_not_counted_as_success(self, marker):
+        """A plugin that reports failure in-band must not earn a success."""
+        from plugin_registry import registry
+        registry._execution_successes.pop("TEST_FAILURE", None)
+        registry._execution_errors.pop("TEST_FAILURE", None)
+        registry.plugins["TEST_FAILURE"] = lambda i: marker
+        try:
+            registry.execute_command({"action": "TEST_FAILURE"})
+            assert "TEST_FAILURE" not in registry._execution_successes
+            assert registry._execution_errors["TEST_FAILURE"]["count"] == 1
+            assert registry._execution_errors["TEST_FAILURE"]["last_error"] == marker
+            health = registry.get_plugin_health_scores()["TEST_FAILURE"]
+            assert health["success_rate"] == 0.0
+        finally:
+            del registry.plugins["TEST_FAILURE"]
+            registry._execution_successes.pop("TEST_FAILURE", None)
+            registry._execution_errors.pop("TEST_FAILURE", None)
+
     def test_clear_clears_both(self):
         from plugin_registry import registry
         registry._execution_successes["CT"] = {"count": 1, "last_time": ""}

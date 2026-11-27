@@ -79,6 +79,25 @@ class TestTelemetrySparklineWidget(unittest.TestCase):
         self.assertFalse(self.widget._is_speculative)
         self.assertIn("Direct Single-Model", self.widget.toolTip())
 
+    def test_set_vram_none_safe(self):
+        """ANTI-FRAGILITY: VRAM probes returning None/non-numeric must not crash."""
+        self.widget.set_vram(None, None)
+        self.assertEqual(self.widget._vram_used_gb, 0.0)
+        self.assertEqual(self.widget._vram_total_gb, 0.0)
+        self.widget.set_vram(float('nan'), "unavailable")
+        self.assertEqual(self.widget._vram_used_gb, 0.0)
+        self.assertEqual(self.widget._vram_total_gb, 0.0)
+
+    def test_set_draft_stats_none_safe(self):
+        """ANTI-FRAGILITY: draft stats probes returning None/inf fall back to idle."""
+        self.widget.set_draft_stats(None, None)
+        self.assertEqual(self.widget._draft_speedup, 1.0)
+        self.assertEqual(self.widget._draft_acceptance, 0.0)
+        self.assertFalse(self.widget._is_speculative)
+        self.widget.set_draft_stats(float('inf'), "n/a")
+        self.assertEqual(self.widget._draft_speedup, 1.0)
+        self.assertEqual(self.widget._draft_acceptance, 0.0)
+
     def test_reset(self):
         """Verify reset clears samples and restores baselines."""
         self.widget.add_tps_sample(35.0)

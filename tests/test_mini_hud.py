@@ -1,5 +1,5 @@
 """
-tests/test_mini_hud.py — Unit tests for Desktop Mini-Jarvis HUD (MiniHudDialog).
+tests/test_mini_hud.py — Unit tests for Desktop Mini-HUD (MiniHudDialog).
 
 Tests cover:
   1. Window properties, frameless flags, translucency, and canonical layout.
@@ -82,9 +82,11 @@ class TestMiniHudInitialization(unittest.TestCase):
         assert self.dialog.output_view.toPlainText() == ""
 
     def test_branding_and_titles(self):
-        """Verify windowTitle and title_label branding."""
+        """Verify windowTitle, title_label, and placeholder branding."""
         assert self.dialog.windowTitle() == "Kokertech Ai Hub"
         assert self.dialog.title_label.text() == "[-K-] ♉ Kokertech Ai Hub"
+        assert self.dialog.input_edit.placeholderText().startswith("Ask AI,")
+        assert self.dialog.output_view.placeholderText() == "AI output and responses appear here..."
 
     def test_floating_companion_can_be_resized(self):
         from PyQt6.QtWidgets import QSizeGrip
@@ -693,7 +695,7 @@ class TestMiniHudModeDetection(unittest.TestCase):
         self.dialog.input_edit.setText("?checkpoint")
         assert "Vault" in self.dialog.mode_badge.text()
 
-        self.dialog.input_edit.setText("Hello Jarvis")
+        self.dialog.input_edit.setText("Hello KokertechAI")
         assert "Ask AI" in self.dialog.mode_badge.text()
 
     def test_set_input_prefix(self):
@@ -788,6 +790,24 @@ class TestPluginWorker(unittest.TestCase):
         res, ok = results[0]
         assert "CPU: 10%" in res
         assert ok is True
+
+    @patch("plugin_registry.registry")
+    def test_plugin_worker_in_band_refusal_is_failure(self, mock_reg):
+        """ANTI-FRAGILITY: ❌ refusals reach the HUD as failures, not successes."""
+        mock_reg.plugins = {"WRITE_FILE": MagicMock()}
+        mock_reg.execute.return_value = (
+            "❌ Security Exception: Writing to secret, database, or backup path is forbidden."
+        )
+
+        worker = PluginWorker("write_file", {"path": "notes.db", "content": "x"})
+        results = []
+        worker.result_signal.connect(lambda res, ok: results.append((res, ok)))
+        worker.run()
+
+        assert len(results) == 1
+        res, ok = results[0]
+        assert "Security Exception" in res
+        assert ok is False
 
     @patch("plugin_registry.registry")
     def test_plugin_worker_not_found(self, mock_reg):
@@ -950,10 +970,10 @@ class TestMiniHudAffordancesAndActions(unittest.TestCase):
     def test_speak_output_calls_acoustic_pipeline(self, mock_get_pipeline):
         mock_pipeline = MagicMock()
         mock_get_pipeline.return_value = mock_pipeline
-        self.dialog.output_view.setPlainText("Jarvis speech test")
+        self.dialog.output_view.setPlainText("KokertechAI speech test")
         self.dialog._speak_output()
 
-        mock_pipeline.speak.assert_called_once_with("Jarvis speech test")
+        mock_pipeline.speak.assert_called_once_with("KokertechAI speech test")
         assert "Speaking" in self.dialog.status_label.text()
 
     def test_on_voice_transcribed_populates_input(self):

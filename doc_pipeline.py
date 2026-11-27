@@ -74,8 +74,8 @@ class PipelineProgress:
 
 _TEXT_EXTENSIONS = frozenset({
     ".txt", ".md", ".rst", ".py", ".js", ".ts", ".html", ".css", ".json",
-    ".xml", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".log",
-    ".csv", ".tsv", ".sql", ".sh", ".bat", ".ps1", ".env", ".gitignore",
+    ".xml", ".yaml", ".yml", ".toml", ".ini", ".log",
+    ".csv", ".tsv", ".sql", ".sh", ".bat", ".ps1", ".gitignore",
     ".dockerfile",
 })
 
@@ -92,7 +92,11 @@ _SKIP_EXTENSIONS = frozenset({
     ".o", ".a", ".lib", ".obj", ".class", ".jar", ".war",
     ".mp3", ".mp4", ".avi", ".mov", ".wav", ".flac", ".ogg",
     ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    ".env", ".cfg", ".conf", ".key", ".pem", ".pfx", ".p12",
 })
+
+_MAX_TEXT_FILE_BYTES = 10 * 1024 * 1024
+_MAX_PDF_PAGES = 500
 
 
 def _classify_file(filepath: str) -> str:
@@ -104,8 +108,13 @@ def _classify_file(filepath: str) -> str:
         - ``"text"``  — Plain-text file (read directly)
         - ``"skip"``  — Binary or unsupported format (skipped)
     """
+    base_lower = os.path.basename(filepath).lower()
+    if base_lower in (".env", "app_settings.json") or base_lower.startswith(".env."):
+        return "skip"
     _, ext = os.path.splitext(filepath)
     ext = ext.lower()
+    if ext in _SKIP_EXTENSIONS:
+        return "skip"
     if ext in _TEXT_EXTENSIONS:
         return "text"
     if ext in _PDF_EXTENSIONS:
@@ -144,24 +153,32 @@ def _extract_text(filepath: str, file_type: str) -> str:
 
 
 def _extract_plain_text(filepath: str) -> str:
-    """Read a plain-text file as UTF-8, with fallback encodings."""
+    """Read a plain-text file as UTF-8, with fallback encodings and size bound."""
+    try:
+        if os.path.getsize(filepath) > _MAX_TEXT_FILE_BYTES:
+            logger.warning("Skipping oversized text file (%s > %d bytes)", filepath, _MAX_TEXT_FILE_BYTES)
+            return ""
+    except OSError:
+        return ""
     for encoding in ("utf-8", "latin-1", "cp1252"):
         try:
             with open(filepath, "r", encoding=encoding) as f:
-                return f.read()
+                return f.read(_MAX_TEXT_FILE_BYTES)
         except (UnicodeDecodeError, OSError):
             continue
     return ""
 
 
 def _extract_pdf_text(filepath: str) -> str:
-    """Extract text from a PDF using PyPDF2."""
+    """Extract text from a PDF using PyPDF2 with a page-count cap."""
     try:
         import PyPDF2
         text_parts = []
         with open(filepath, "rb") as f:
             reader = PyPDF2.PdfReader(f)
-            for page in reader.pages:
+            for idx, page in enumerate(reader.pages):
+                if idx >= _MAX_PDF_PAGES:
+                    break
                 page_text = page.extract_text()
                 if page_text:
                     text_parts.append(page_text)
@@ -169,7 +186,7 @@ def _extract_pdf_text(filepath: str) -> str:
     except ImportError:
         logger.debug("PyPDF2 not available — skipping PDF extraction")
         return ""
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — PDF extraction fallback returns empty text
         logger.debug(f"PDF extraction failed for {filepath}: {exc}")
         return ""
 
@@ -185,7 +202,7 @@ def _extract_image_text(filepath: str) -> str:
     except ImportError:
         logger.debug("pytesseract/Pillow not available — skipping OCR")
         return ""
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — OCR extraction fallback returns empty text
         logger.debug(f"OCR failed for {filepath}: {exc}")
         return ""
 
@@ -382,9 +399,9 @@ def process_batch_async(
             if done_callback:
                 try:
                     done_callback(result)
-                except Exception:
-                    pass
-        except Exception as exc:
+                except Exception:  # noqa: BLE001, S110 — batch done callback must not abort the run
+                    logger.debug("Batch done callback raised", exc_info=True)
+        except Exception as exc:  # noqa: BLE001 — async batch boundary (logged)
             logger.error(f"Async batch processing failed: {exc}")
 
     thread = threading.Thread(target=_run, daemon=True, name="doc-pipeline")

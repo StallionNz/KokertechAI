@@ -1,5 +1,9 @@
 import memory_vault
 
+from logging_config import get_logger
+
+logger = get_logger(name="LinkNodes")
+
 PLUGIN_METADATA = {
     "name": "Link Nodes",
     "description": "Creates a typed relationship between two memory nodes in the knowledge graph",
@@ -23,11 +27,12 @@ def execute(intent_json):
     tgt = intent_json.get("target_id")
     rel = intent_json.get("relationship_type", "RELATES_TO")
 
-    if not src or not tgt:
+    if src is None or src == "" or tgt is None or tgt == "" or isinstance(src, bool) or isinstance(tgt, bool):
         return "❌ Missing 'source_id' or 'target_id'."
 
     try:
         memory_vault.link_memories(int(src), int(tgt), relationship_type=rel)
         return f"✅ Knowledge Graph updated: Node {src} --[{rel}]--> Node {tgt}"
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — vault link boundary returned to caller
+        logger.warning(f"Link nodes failed ({src}->{tgt}, {rel}): {e}", exc_info=True)
         return f"❌ Failed to link nodes: {str(e)}"

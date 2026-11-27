@@ -145,6 +145,23 @@ class TestCheck1SingletonWithoutResetHelper(unittest.TestCase):
                 f"edge case (no singleton) produced false positives: {offenders}",
             )
 
+    def test_flags_singleton_in_root_tabs_plugins_vault_without_reset_helper(self):
+        """REGRESSION GUARD: Gate 8 flags unreset singletons in root/*.py, tabs/, plugins/, vault/."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            _make_fake_project(td_path, with_singleton=False, with_reset_helper=False)
+            (td_path / "root_mod.py").write_text("_ROOT_INSTANCE = None\n", encoding="utf-8")
+            for sub in ("tabs", "plugins", "vault"):
+                d = td_path / sub
+                d.mkdir(exist_ok=True)
+                (d / f"{sub}_mod.py").write_text(f"_{sub.upper()}_SINGLETON = None\n", encoding="utf-8")
+            offenders = self.mod.find_singleton_without_reset_helper(td_path)
+            flagged_names = {f.name for f, _, _ in offenders}
+            self.assertEqual(
+                flagged_names,
+                {"root_mod.py", "tabs_mod.py", "plugins_mod.py", "vault_mod.py"},
+            )
+
 
 class TestCheck2ResetHelperWithoutConftestWireup(unittest.TestCase):
     """Check 2: every `_reset_X_for_tests()` definition is auto-invoked from conftest chain."""
@@ -226,7 +243,7 @@ class TestGateScriptExitCodes(unittest.TestCase):
     def test_clean_against_current_project_root(self):
         """The current project root IS compliant: should exit 0."""
         import subprocess
-        result = subprocess.run(
+        result = subprocess.run(  # noqa: S603 — fixed argv list for the repo script under test; no shell
             [sys.executable, str(GATE_SCRIPT_PATH)],
             cwd=str(PROJECT_ROOT),
             capture_output=True,
@@ -249,7 +266,7 @@ class TestGateScriptExitCodes(unittest.TestCase):
             _make_fake_project(
                 td_path, with_singleton=True, with_reset_helper=False,
             )
-            result = subprocess.run(
+            result = subprocess.run(  # noqa: S603 — fixed argv list for the repo script under test; no shell
                 [sys.executable, str(GATE_SCRIPT_PATH)],
                 cwd=str(td_path),
                 capture_output=True,

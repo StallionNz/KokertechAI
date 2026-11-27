@@ -1,9 +1,7 @@
 """Unit tests for Sprint 15 -- provider health-check and model hot-swap."""
 
 import os
-import sys
 import threading
-import time
 import unittest
 from unittest.mock import MagicMock, patch
 

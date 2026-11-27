@@ -7,7 +7,7 @@ from PyQt6.QtWidgets import (
     QSpinBox, QDoubleSpinBox, QComboBox as _QtQComboBox, QTextEdit, QGroupBox,
     QLabel, QMessageBox, QCheckBox, QScrollArea, QInputDialog
 )
-from config import CONFIG, IDENTITY_CONFIG, WORKSPACE_DIR, save_settings, save_identity, list_backups, restore_backup, export_backup, import_backup, SETTINGS_PATH, validate_and_sanitize_personas
+from config import CONFIG, IDENTITY_CONFIG, WORKSPACE_DIR, save_settings, save_identity, list_backups_with_error, restore_backup, export_backup, import_backup, SETTINGS_PATH, validate_and_sanitize_personas, integrity_issue_messages
 from keepalive_helper import MAX_TICK_FIRES, KeepaliveContext
 from tabs.theme_builder_tab import get_all_themes
 from logging_config import get_logger
@@ -132,6 +132,19 @@ class SettingsTabMixin:
         content = QWidget()
         layout = QVBoxLayout(content)
 
+        # Shared save-failure indicator: per-toggle handlers persist
+        # immediately, so a failed write (full disk, locked file, read-only
+        # data dir) used to leave the UI looking saved. One label serves every
+        # handler and stays visible until a later save succeeds.
+        self.settings_save_status_label = QLabel("")
+        self.settings_save_status_label.setVisible(False)
+        self.settings_save_status_label.setWordWrap(True)
+        self.settings_save_status_label.setAccessibleName("Settings save status")
+        self.settings_save_status_label.setStyleSheet(
+            "font-size: 9pt; color: #EF4444; font-weight: bold;"
+        )
+        layout.addWidget(self.settings_save_status_label)
+
         # Modularize setup by adding group-specific creation methods
         
         layout.addWidget(self._create_sys_config_group())
@@ -183,12 +196,11 @@ class SettingsTabMixin:
         layout.addRow('VRAM Limit (MB):', self.vram_spinbox)
         self.provider_combo = QComboBox()
         self.provider_combo.addItem('Local LLM (GGUF)')
-        self.provider_combo.setEnabled(False)
         current_provider = CONFIG.get('active_provider', 'local_llm')
         idx = self.provider_combo.findText(self._PROVIDER_DEFAULTS.get(current_provider, {}).get('label', 'Local LLM (GGUF)'))
         if idx >= 0:
             self.provider_combo.setCurrentIndex(idx)
-        self.provider_combo.currentTextChanged.connect(self._on_provider_changed)
+        self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
         provider_row = QHBoxLayout()
         provider_row.addWidget(self.provider_combo)
         self.provider_status_indicator = QLabel('')
@@ -213,6 +225,7 @@ class SettingsTabMixin:
         self.model_combo.setEditable(True)
         self.model_combo.setPlaceholderText('Select or type model...')
         btn_refresh_models = QPushButton('🔄')
+        btn_refresh_models.setAccessibleName('Refresh GGUF models directory')
         btn_refresh_models.setFixedWidth(36)
         btn_refresh_models.setToolTip('Refresh model list from provider')
         btn_refresh_models.clicked.connect(self._refresh_model_dropdown)
@@ -265,6 +278,7 @@ class SettingsTabMixin:
             self.vision_model_combo.setCurrentText(saved_vision)
         vision_model_row.addWidget(self.vision_model_combo, 1)
         btn_refresh_vision = QPushButton('🔄')
+        btn_refresh_vision.setAccessibleName('Refresh vision models directory')
         btn_refresh_vision.setFixedWidth(36)
         btn_refresh_vision.setToolTip('Refresh vision-capable models from the models directory')
         btn_refresh_vision.clicked.connect(self._refresh_vision_models)
@@ -394,7 +408,7 @@ class SettingsTabMixin:
         return group
 
     def _create_web_settings_group(self):
-        group = QGroupBox('🌐 Web Server (Flask UI)')
+        group = QGroupBox('🌐 Web Server (FastAPI / Web UI)')
         layout = QFormLayout()
         self.web_server_cb = QCheckBox('Enable web server on startup')
         self.web_server_cb.setChecked(CONFIG.get('web_server_enabled', False))
@@ -604,6 +618,9 @@ class SettingsTabMixin:
         self.chk_autosave_logs = QCheckBox('Autosave conversation log')
         self.chk_autosave_logs.setChecked(CONFIG.get('autosave_logs', True))
         layout.addRow('', self.chk_autosave_logs)
+        self.chk_allow_network_tools = QCheckBox('Allow network plugin tools (web search / HTTP / MCP)')
+        self.chk_allow_network_tools.setChecked(CONFIG.get('allow_network_tools', False))
+        layout.addRow('', self.chk_allow_network_tools)
 
         # ── Desktop notifications master toggle ──
         self.chk_notifications = QCheckBox('Enable desktop toast notifications')
@@ -863,17 +880,23 @@ class SettingsTabMixin:
         # 1. Load provider fields (triggers model refresh in background thread)
         self._update_provider_fields(provider_switched=False)
 
-        # 2. Load TTS voices (creates VoiceOutput, potentially slow)
-        try:
-            from copilot_features import VoiceOutput, _discover_piper_models
-            vo = getattr(self, "voice_output", None)
-            if vo is None:
-                vo = VoiceOutput()
-            voices = vo.get_voices()
-            if not voices:
-                piper_models = _discover_piper_models()
-                voices = [m["name"] for m in piper_models]
+        # 2. Load TTS voices asynchronously off the Qt GUI thread
+        self._load_tts_voices_async()
 
+        # 3. Test Docker sandbox (contacts Docker daemon)
+        self._test_docker_sandbox()
+
+        # 4. Check provider connectivity status on initial load
+        try:
+            self._refresh_provider_status()
+        except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError) as e:
+            logger.debug(f"Provider status refresh failed: {e}")
+
+    def _populate_tts_voice_combo(self, voices: list):
+        """Populate tts_voice_combo on the Qt main thread."""
+        if not hasattr(self, "tts_voice_combo") or self.tts_voice_combo is None:
+            return
+        try:
             self.tts_voice_combo.clear()
             if voices:
                 self.tts_voice_combo.addItems(voices)
@@ -894,19 +917,33 @@ class SettingsTabMixin:
                 self.tts_voice_combo.addItem("Microsoft David Desktop")
                 self.tts_voice_combo.addItem("Microsoft Zira Desktop")
         except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as e:
-            logger.debug(f"TTS voice load error: {e}")
-            if self.tts_voice_combo.count() == 0:
-                self.tts_voice_combo.addItem("Microsoft David Desktop")
-                self.tts_voice_combo.addItem("Microsoft Zira Desktop")
+            logger.debug(f"TTS voice populate error: {e}")
 
-        # 3. Test Docker sandbox (contacts Docker daemon)
-        self._test_docker_sandbox()
+    def _load_tts_voices_async(self):
+        """Enumerate SAPI and Piper TTS voices on a background worker thread."""
+        if getattr(self, "_tts_voices_loading", False):
+            return
+        self._tts_voices_loading = True
 
-        # 4. Check provider connectivity status on initial load
-        try:
-            self._refresh_provider_status()
-        except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError) as e:
-            logger.debug(f"Provider status refresh failed: {e}")
+        def _fetch():
+            voices = []
+            try:
+                from copilot_features import VoiceOutput, _discover_piper_models
+                vo = getattr(self, "voice_output", None)
+                if vo is None:
+                    vo = VoiceOutput()
+                voices = vo.get_voices() or []
+                if not voices:
+                    piper_models = _discover_piper_models()
+                    voices = [m["name"] for m in piper_models]
+            except (OSError, RuntimeError, ValueError, TypeError, AttributeError, ImportError) as e:
+                logger.debug(f"TTS voice load error: {e}")
+            finally:
+                self._tts_voices_loading = False
+            from utils.qt_dispatch import run_on_main_thread
+            run_on_main_thread(lambda v=voices: self._populate_tts_voice_combo(v))
+
+        threading.Thread(target=_fetch, daemon=True, name="tts-voice-catalog").start()
 
     # Class-level provider maps used by multiple methods
     # Reverse: display label -> internal key
@@ -985,7 +1022,8 @@ class SettingsTabMixin:
 
         if is_local:
             # ── Local LLM: show models dir fields ──
-            saved_dir = CONFIG.get("models_dir", r"C:\KokertechAI\models")
+            default_models_dir = os.path.join(WORKSPACE_DIR, "models")
+            saved_dir = CONFIG.get("models_dir", default_models_dir)
             if provider_switched:
                 self.models_dir_input.setText(CONFIG.get("models_dir", saved_dir))
             else:
@@ -1041,7 +1079,7 @@ class SettingsTabMixin:
                 except (ImportError, RuntimeError, AttributeError):
                     resolved = ""
                 if not resolved:
-                    models_dir = CONFIG.get("models_dir", r"C:\KokertechAI\models")
+                    models_dir = CONFIG.get("models_dir", os.path.join(WORKSPACE_DIR, "models"))
                     if not os.path.isabs(model_path):
                         resolved = os.path.join(models_dir, model_path)
                     else:
@@ -1076,7 +1114,7 @@ class SettingsTabMixin:
         except RuntimeError:
             pass
 
-    def _on_provider_changed(self):
+    def _on_provider_changed(self, *_args):
         """Handle provider dropdown change."""
         # restore-time setCurrentIndex (v0.22.15): sync restores provider
         # fields explicitly — skip the redundant refresh + audit here
@@ -1216,10 +1254,7 @@ class SettingsTabMixin:
             btn.setEnabled(False)
             btn.setText('⏳ Applying…')
         CONFIG["vision_model"] = model_name
-        try:
-            save_settings()
-        except (OSError, RuntimeError, ValueError) as err:
-            logger.debug(f"Failed to persist vision_model: {err}")
+        self._persist_settings("vision model")
         self.context.log(f'🎯 Vision model set to: {model_name or "(main model)"}')
         if btn is not None:
             btn.setText('⚡ Apply')
@@ -1539,10 +1574,7 @@ class SettingsTabMixin:
         if getattr(self, '_syncing', False):
             return  # restore-time setChecked (v0.22.15): don't re-save/audit a sync
         CONFIG["notifications_enabled"] = bool(checked)
-        try:
-            save_settings()
-        except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError) as e:
-            logger.warning(f"Failed to save settings: {e}")
+        self._persist_settings("desktop notifications")
         state_str = "ON" if checked else "OFF"
         if hasattr(self, 'log_to_audit'):
             try:
@@ -1557,10 +1589,7 @@ class SettingsTabMixin:
         if getattr(self, '_syncing', False):
             return  # restore-time setChecked (v0.22.15): don't re-save/audit a sync
         CONFIG["vram_notifications_enabled"] = bool(checked)
-        try:
-            save_settings()
-        except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError) as e:
-            logger.warning(f"Failed to save settings: {e}")
+        self._persist_settings("VRAM notifications")
         state_str = "ON" if checked else "OFF"
         if hasattr(self, 'log_to_audit'):
             try:
@@ -1575,10 +1604,7 @@ class SettingsTabMixin:
         if getattr(self, '_syncing', False):
             return  # restore-time setChecked (v0.22.15): don't re-save/audit a sync
         CONFIG["ram_notifications_enabled"] = bool(checked)
-        try:
-            save_settings()
-        except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError) as e:
-            logger.warning(f"Failed to save settings: {e}")
+        self._persist_settings("RAM notifications")
         state_str = "ON" if checked else "OFF"
         if hasattr(self, 'log_to_audit'):
             try:
@@ -1593,10 +1619,7 @@ class SettingsTabMixin:
         if getattr(self, '_syncing', False):
             return  # restore-time setChecked (v0.22.15): don't re-save/audit a sync
         CONFIG["disk_notifications_enabled"] = bool(checked)
-        try:
-            save_settings()
-        except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError) as e:
-            logger.warning(f"Failed to save settings: {e}")
+        self._persist_settings("disk notifications")
         state_str = "ON" if checked else "OFF"
         if hasattr(self, 'log_to_audit'):
             try:
@@ -1629,10 +1652,7 @@ class SettingsTabMixin:
             elif key.endswith("_critical_pct") and _val < CONFIG[_paired]:
                 _val = CONFIG[_paired]
         CONFIG[key] = _val
-        try:
-            save_settings()
-        except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError) as e:
-            logger.warning(f"Failed to save settings: {e}")
+        self._persist_settings(f"{self._THRESHOLD_LABELS.get(key, key)} threshold")
         if hasattr(self, 'log_to_audit'):
             _label = self._THRESHOLD_LABELS.get(key, key)
             try:
@@ -1676,7 +1696,7 @@ class SettingsTabMixin:
         if getattr(self, '_syncing', False):
             return  # restore-time setChecked (v0.22.15): don't re-save/audit a sync
         CONFIG["always_on_top"] = checked
-        save_settings()
+        self._persist_settings("always on top")
         if hasattr(self, 'setWindowFlags'):
             from PyQt6.QtCore import Qt
             if checked:
@@ -1736,10 +1756,7 @@ class SettingsTabMixin:
 
         # 2. Mutate state, persist immediately.
         CONFIG["chat_history_enabled"] = bool(checked)
-        try:
-            save_settings()
-        except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError) as e:
-            logger.warning(f"Failed to save settings: {e}")
+        self._persist_settings("chat history")
 
         # 3. Sidebar badge — reactive UX.
         if hasattr(self, '_update_chat_history_badge'):
@@ -1890,19 +1907,20 @@ class SettingsTabMixin:
     def _list_registry_models(self):
         """List available models for the selected provider."""
         import model_registry
-        provider_key = self._PROVIDER_MAP.get(self.registry_provider_combo.currentText(), "local_llm")
-        self.registry_output.setText(f"⏳ Querying {self.registry_provider_combo.currentText()} models...")
+        provider_label = self.registry_provider_combo.currentText()
+        provider_key = self._PROVIDER_MAP.get(provider_label, "local_llm")
+        self.registry_output.setText(f"⏳ Querying {provider_label} models...")
 
         def _do():
             try:
                 models = model_registry.list_models(provider_key)
                 from utils.qt_dispatch import run_on_main_thread
                 if not models:
-                    run_on_main_thread(lambda: self.registry_output.setText(
-                        f"⚠️ No models found for {self.registry_provider_combo.currentText()}.\n"
+                    run_on_main_thread(lambda lbl=provider_label: self.registry_output.setText(
+                        f"⚠️ No models found for {lbl}.\n"
                         "Is the provider running?"))
                     return
-                lines = [f"📋 {len(models)} model(s) on {self.registry_provider_combo.currentText()}:"]
+                lines = [f"📋 {len(models)} model(s) on {provider_label}:"]
                 for m in models:
                     name = m.get("name", "?")
                     desc = m.get("description", "")
@@ -2005,6 +2023,7 @@ class SettingsTabMixin:
 
             def _update(entries):
                 if getattr(self, '_shutting_down', False):
+                    self._benchmark_refreshing = False
                     return
                 try:
                     if not entries:
@@ -2059,10 +2078,11 @@ class SettingsTabMixin:
     def _compare_registry_models(self):
         """Benchmark all known models for the selected provider side-by-side (Sprint 6.3)."""
         import model_registry
-        provider_key = self._PROVIDER_MAP.get(self.registry_provider_combo.currentText(), "local_llm")
+        provider_label = self.registry_provider_combo.currentText()
+        provider_key = self._PROVIDER_MAP.get(provider_label, "local_llm")
 
         # Gather models from the provider
-        self.registry_output.setText(f"🔬 Comparing all models on {self.registry_provider_combo.currentText()}...\n"
+        self.registry_output.setText(f"🔬 Comparing all models on {provider_label}...\n"
                                      f"   (Benchmarking each model — this may take a while)")
 
         def _do():
@@ -2070,8 +2090,8 @@ class SettingsTabMixin:
                 models = model_registry.list_models(provider_key)
                 from utils.qt_dispatch import run_on_main_thread
                 if not models:
-                    run_on_main_thread(lambda: self.registry_output.setText(
-                        f"⚠️ No models found for {self.registry_provider_combo.currentText()}.\n"
+                    run_on_main_thread(lambda lbl=provider_label: self.registry_output.setText(
+                        f"⚠️ No models found for {lbl}.\n"
                         "Is the provider running?"))
                     return
 
@@ -2079,7 +2099,7 @@ class SettingsTabMixin:
                 results = model_registry.compare_models(provider_key, model_names, timeout=90)
 
                 # Build comparison table
-                lines = [f"🔬 Model Comparison — {self.registry_provider_combo.currentText()}",
+                lines = [f"🔬 Model Comparison — {provider_label}",
                          f"{'─' * 55}",
                          f"{'Model':<30} {'Speed':>8} {'Tokens':>7} {'OK':>4}",
                          f"{'─' * 55}"]
@@ -2223,46 +2243,102 @@ class SettingsTabMixin:
     # Removed _update_main_model_combo — local LLM uses _update_main_model_combo_local
 
     def _kill_provider_process(self):
-        """Kill the AI provider process with user confirmation."""
+        """Terminate the provider process THIS APP spawned, with confirmation.
+
+        Ownership comes from the controller's ``Popen`` handle, never from a
+        name match in the OS process table. The previous implementation swept
+        ``psutil.process_iter`` for anything called ``llama-server`` and killed
+        it -- which included instances the user started by hand, an instance
+        belonging to another application, and one belonging to a second
+        KokertechAI window. A name is not an ownership record; the handle is.
+
+        Local GGUF inference runs in-process (``app_lifecycle.startup_api_check``
+        only boots an external daemon when ``api_cmd`` is configured), so when
+        the app spawned nothing there is genuinely nothing to terminate.
+        """
         from PyQt6.QtWidgets import QMessageBox
 
         provider = CONFIG.get("active_provider", "local_llm")
+        controller = getattr(self.context, "controller", None)
+        proc = getattr(controller, "api_process", None)
+
+        if proc is None or not callable(getattr(proc, "poll", None)):
+            QMessageBox.information(
+                self,
+                "No Provider Process",
+                "No provider process was started by this app.\n\n"
+                "Local GGUF inference runs in-process, so there is nothing "
+                "to terminate.",
+            )
+            self.context.log(
+                "ℹ️ Kill Provider: no app-spawned process to terminate"
+            )
+            return
+
+        if proc.poll() is not None:
+            QMessageBox.information(
+                self,
+                "Provider Not Running",
+                "The provider process this app started has already exited.",
+            )
+            self.context.log(
+                "ℹ️ Kill Provider: app-spawned process already exited"
+            )
+            return
+
+        label = self._provider_process_label(proc)
         reply = QMessageBox.question(
             self,
             "Confirm Kill Provider Process",
-            f"Are you sure you want to kill the active {provider} provider process (e.g. llama-server)?",
+            f"Terminate {label}, the {provider} process this app started?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        import psutil
         from utils.qt_dispatch import run_on_main_thread
 
-        targets = ["llama-server.exe", "llama-server"]
-
         def _do_kill():
+            import subprocess
+
             killed = []
-            current_pid = os.getpid()
-            for proc in psutil.process_iter(["name", "pid"]):
+            try:
+                proc.terminate()
                 try:
-                    if proc.info["name"] in targets and proc.info["pid"] != current_pid:
-                        proc.kill()
-                        killed.append(proc.info["name"])
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    pass
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                killed.append(label)
+            except (OSError, subprocess.SubprocessError, AttributeError) as e:
+                import logging
+
+                logging.getLogger(__name__).warning(
+                    f"Kill Provider failed for {label}: {e}"
+                )
             run_on_main_thread(lambda: self._on_kill_result(killed, provider))
 
         threading.Thread(target=_do_kill, daemon=True).start()
 
+    @staticmethod
+    def _provider_process_label(proc):
+        """Best-effort display name for an app-spawned ``Popen`` handle."""
+        args = getattr(proc, "args", None)
+        if isinstance(args, (list, tuple)) and args:
+            return os.path.basename(str(args[0])) or "provider process"
+        if isinstance(args, str) and args.strip():
+            return os.path.basename(args.split()[0]) or "provider process"
+        pid = getattr(proc, "pid", None)
+        return f"provider process (pid {pid})" if pid else "provider process"
+
     def _on_kill_result(self, killed, provider):
         """Called on main thread after kill attempt."""
         if killed:
-            msg = f"🛑 Killed: {', '.join(killed)}"
+            msg = f"🛑 Terminated app-spawned process: {', '.join(killed)}"
             self.context.log(msg)
         else:
-            msg = f"⚠️ No {provider} processes found"
+            msg = f"⚠️ The {provider} provider process was not terminated"
             self.context.log(msg)
 
     def _test_docker_sandbox(self):
@@ -2313,16 +2389,24 @@ class SettingsTabMixin:
             self.apply_hotkey()
             self.context.log("🔄 Hotkeys reapplied from Settings tab")
         # Save immediately
-        save_settings()
+        self._persist_settings("hotkeys")
 
     # ----------------------------------------------------------------
     # SETTINGS BACKUP & ROLLBACK
     # ----------------------------------------------------------------
     def _refresh_backups_list(self):
         """Refresh the backup list combo from disk."""
-        entries = list_backups()
+        entries, listing_error = list_backups_with_error()
         self.backup_list.clear()
-        if entries:
+        if listing_error:
+            # [] from list_backups() cannot tell "no backups" from "folder
+            # unreadable"; saying "No backups yet" here would send a user with
+            # a recoverable state off to reconfigure from scratch.
+            self.backup_list.setPlaceholderText("Could not read the backup folder")
+            self.backup_count_label.setText("⚠️ Backup folder unreadable")
+            self.backup_count_label.setStyleSheet("font-size: 9pt; color: #EF4444;")
+            self.context.log(f"❌ Backup listing failed: {listing_error}", is_debug=True)
+        elif entries:
             for entry in entries:
                 self.backup_list.addItem(entry["label"], entry["ts"])
             self.backup_list.setCurrentIndex(-1)
@@ -2332,7 +2416,9 @@ class SettingsTabMixin:
             self.backup_list.setPlaceholderText("No backups found")
             self.backup_count_label.setText("No backups yet")
             self.backup_count_label.setStyleSheet("font-size: 9pt; color: #9CA3AF;")
-        self.btn_restore_backup.setEnabled(len(entries) > 0)
+        # Only offer a restore that restore_backup() would accept; entries whose
+        # files are corrupt are listed (labelled "— corrupt") but excluded.
+        self.btn_restore_backup.setEnabled(any(e.get("usable", True) for e in entries))
         self.backup_restore_status.setText("")
 
     def _restore_backup(self):
@@ -2365,7 +2451,7 @@ class SettingsTabMixin:
             self._sync_ui_from_config()
             self.context.log(f"↩ Settings restored from backup: {display_name}")
         else:
-            self.backup_restore_status.setText("❌ Restore failed — no backup files found")
+            self.backup_restore_status.setText("❌ Restore failed — backup missing or corrupt")
             self.backup_restore_status.setStyleSheet("font-size: 9pt; color: #EF4444;")
             self.context.log("❌ Settings restore failed", is_debug=True)
 
@@ -2464,6 +2550,8 @@ class SettingsTabMixin:
                 self.chk_disk_notifications.setChecked(CONFIG.get('disk_notifications_enabled', True))
             self.chk_debug_logging.setChecked(CONFIG.get("debug_logging", False))
             self.chk_autosave_logs.setChecked(CONFIG.get("autosave_logs", True))
+            if hasattr(self, "chk_allow_network_tools"):
+                self.chk_allow_network_tools.setChecked(CONFIG.get("allow_network_tools", False))
             # chk_always_on_top.toggled -> _on_always_on_top_toggle() calls
             # save_settings() + audit + setWindowFlags, so guard the restore too
             # (v0.22.15) — same pattern as the notification toggles above.
@@ -2564,11 +2652,9 @@ class SettingsTabMixin:
             self.backup_restore_status.setStyleSheet("font-size: 9pt; color: #10B981;")
             self.context.log("🔍 Integrity check: OK — all files intact")
         else:
-            issues = []
-            if not result.get("settings_valid", True):
-                issues.append("app_settings.json is corrupted")
-            if not result.get("identity_valid", True):
-                issues.append("user_identity.json is corrupted")
+            # Distinguish "could not be loaded" from "corrupt" instead of
+            # sending the user to restore a backup over an intact file.
+            issues = integrity_issue_messages(result)
             msg = "Issues:\n" + "\n".join(f"  • {i}" for i in issues) + "\n\n"
             if result.get("backups_available"):
                 msg += f"A backup from {result['latest_backup_label']} is available.\nRestore it from above?"
@@ -2748,6 +2834,64 @@ class SettingsTabMixin:
         threading.Thread(target=_worker, daemon=True).start()
 
 
+    # ----------------------------------------------------------------
+    # SAVE-FAILURE INDICATOR
+    # ----------------------------------------------------------------
+    def _show_save_failure(self, what="settings", log=True):
+        """Turn on the shared failure indicator after a failed persist.
+
+        Deliberately not a modal: these calls fire on every toggle and spinbox
+        edit, so a dialog per failed click would be hostile. The label stays
+        on until _clear_save_failure() runs after a successful write.
+        """
+        self._save_failure_message = (
+            f"⚠️ Not saved to disk ({what}) — your change is in memory only; see log."
+        )
+        label = getattr(self, "settings_save_status_label", None)
+        if label is not None:
+            try:
+                label.setText(self._save_failure_message)
+                label.setVisible(True)
+            except (AttributeError, RuntimeError, TypeError):
+                logger.debug("Settings save-failure indicator unavailable")
+        if log:
+            try:
+                self.context.log(f"❌ Failed to save {what} to disk")
+            except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError) as e:
+                logger.debug(f"Failed to log save-failure ({what}): {e}")
+
+    def _clear_save_failure(self):
+        """Clear the shared indicator after a successful persist."""
+        self._save_failure_message = ""
+        label = getattr(self, "settings_save_status_label", None)
+        if label is None:
+            return
+        try:
+            label.clear()
+            label.setVisible(False)
+        except (AttributeError, RuntimeError, TypeError):
+            logger.debug("Settings save-failure indicator unavailable")
+
+    def _persist_settings(self, what="settings"):
+        """save_settings() with the shared failure indicator wired in.
+
+        Returns the save result. A raised writer is treated as a failure too,
+        matching the try/except this replaces, but the indicator is always
+        flipped so no per-toggle write can fail silently.
+        """
+        try:
+            saved = save_settings()
+        except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError) as e:
+            logger.warning(f"Failed to save settings ({what}): {e}")
+            self._show_save_failure(what)
+            return False
+        if not saved:
+            logger.warning(f"Settings write returned False ({what})")
+            self._show_save_failure(what)
+            return False
+        self._clear_save_failure()
+        return True
+
     def save_settings(self):
         provider_key = self._PROVIDER_MAP.get(self.provider_combo.currentText(), "local_llm")
         CONFIG["active_provider"] = provider_key
@@ -2784,18 +2928,26 @@ class SettingsTabMixin:
         CONFIG["tts_enabled"] = self.tts_enabled_cb.isChecked()
         if hasattr(self, "chk_tts") and self.chk_tts is not None:
             self.chk_tts.blockSignals(True)
-            self.chk_tts.setChecked(bool(CONFIG["tts_enabled"]))
+            self.chk_tts.setChecked(bool(CONFIG.get("tts_enabled", False)))
             self.chk_tts.blockSignals(False)
         CONFIG["tts_speed"] = self.tts_speed_spin.value()
         CONFIG["tts_voice"] = self.tts_voice_combo.currentText().strip()
-        if hasattr(self, 'duplex_barge_in_cb'):
-            CONFIG["duplex_barge_in_enabled"] = self.duplex_barge_in_cb.isChecked()
-        if hasattr(self, 'duplex_multiplier_spin'):
-            CONFIG["duplex_energy_multiplier"] = self.duplex_multiplier_spin.value()
-        if hasattr(self, 'duplex_min_speech_spin'):
-            CONFIG["duplex_min_speech_duration"] = self.duplex_min_speech_spin.value()
-        if hasattr(self, 'duplex_duck_volume_spin'):
-            CONFIG["duplex_duck_volume"] = self.duplex_duck_volume_spin.value()
+        for _chk_attr, _chk_key in (
+            ("duplex_barge_in_cb", "duplex_barge_in_enabled"),
+            ("chk_allow_network_tools", "allow_network_tools"),
+            ("chk_vram_notifications", "vram_notifications_enabled"),
+            ("chk_ram_notifications", "ram_notifications_enabled"),
+            ("chk_disk_notifications", "disk_notifications_enabled"),
+        ):
+            if hasattr(self, _chk_attr):
+                CONFIG[_chk_key] = getattr(self, _chk_attr).isChecked()
+        for _dup_attr, _dup_key in (
+            ("duplex_multiplier_spin", "duplex_energy_multiplier"),
+            ("duplex_min_speech_spin", "duplex_min_speech_duration"),
+            ("duplex_duck_volume_spin", "duplex_duck_volume"),
+        ):
+            if hasattr(self, _dup_attr):
+                CONFIG[_dup_key] = getattr(self, _dup_attr).value()
         CONFIG["active_persona"] = self.persona_combo.currentText().strip()
         CONFIG["protocol_prompt"] = self.protocol_edit.toPlainText().strip()
         CONFIG["freeform_mode"] = self.chk_freeform.isChecked()
@@ -2807,14 +2959,6 @@ class SettingsTabMixin:
         CONFIG["debug_logging"] = self.chk_debug_logging.isChecked()
         CONFIG["autosave_logs"] = self.chk_autosave_logs.isChecked()
         CONFIG["notifications_enabled"] = self.chk_notifications.isChecked()
-        # hasattr guard for per-resource notification toggles (may not exist
-        # on freshly-constructed widget trees during backup-restore paths)
-        if hasattr(self, 'chk_vram_notifications'):
-            CONFIG["vram_notifications_enabled"] = self.chk_vram_notifications.isChecked()
-        if hasattr(self, 'chk_ram_notifications'):
-            CONFIG["ram_notifications_enabled"] = self.chk_ram_notifications.isChecked()
-        if hasattr(self, 'chk_disk_notifications'):
-            CONFIG["disk_notifications_enabled"] = self.chk_disk_notifications.isChecked()
         # hasattr guard: _create_prefs_group() may not have run yet on a
         # freshly-constructed widget tree (e.g., backup-restore path or a
         # test fixture that exercises settings without first wiring the
@@ -2854,15 +2998,36 @@ class SettingsTabMixin:
         IDENTITY_CONFIG["background"] = self.id_bg_input.toPlainText().strip()
         try:
             # Local settings & identity persistence (use OS keyring/env vars for external secrets).
-            save_settings()
-            save_identity()
+            # These report failure via False instead of raising, so the success
+            # message must be gated on the result: otherwise a full disk or a
+            # locked file is announced to the user as "saved successfully".
+            settings_saved = save_settings()
+            identity_saved = save_identity()
             self.apply_theme(CONFIG.get("active_theme", "Cyberpunk Neon"))
             self.setup_vram_monitor()
             # Update mode indicator if available
             if hasattr(self, '_update_mode_indicator'):
                 self._update_mode_indicator()
-            self.context.log("✅ Configurations saved to JSON successfully.")
-            if isinstance(self, QWidget): QMessageBox.information(self, "Configurations Saved", "System Settings and Identity Profile updated successfully.")
+            failed = [
+                name for name, ok in (
+                    ("settings", settings_saved), ("identity", identity_saved),
+                ) if not ok
+            ]
+            if failed:
+                detail = " and ".join(failed)
+                self.context.log(f"❌ Failed to save {detail} to disk")
+                self._show_save_failure(detail, log=False)
+                if isinstance(self, QWidget):
+                    QMessageBox.critical(
+                        self, "Save Failed",
+                        f"Failed to save {detail} to disk. Your changes are still in "
+                        "memory but will be lost when the app closes.\n\n"
+                        "See the log for details."
+                    )
+            else:
+                self._clear_save_failure()
+                self.context.log("✅ Configurations saved to JSON successfully.")
+                if isinstance(self, QWidget): QMessageBox.information(self, "Configurations Saved", "System Settings and Identity Profile updated successfully.")
         except (OSError, RuntimeError, ValueError, TypeError, KeyError) as e:
             self.context.log(f"❌ Failed to save configurations: {e}")
             if isinstance(self, QWidget): QMessageBox.critical(self, "Save Failed", f"Failed to save settings to disk:\n{e}")
@@ -2892,6 +3057,15 @@ class SettingsTabMixin:
                 self.context.log(f"memory_vault notice: {_mv_err}")
             if hasattr(self, "_clear_chat_history"):
                 self._clear_chat_history()
+            ctrl = getattr(self, "controller", None)
+            if ctrl is not None and hasattr(ctrl, "wipe_memory") and callable(ctrl.wipe_memory):
+                ctrl.wipe_memory()
+            if hasattr(self, "chat_display") and self.chat_display is not None:
+                self.chat_display.clear()
+            if hasattr(self, "thinking_display") and self.thinking_display is not None:
+                self.thinking_display.clear()
+            self._raw_stream_buffer = ""
+            self._last_parsed_thinking = ""
             self.context.log("🗑️ User vault and chat history permanently purged.")
             if parent is not None:
                 QMessageBox.information(parent, "Vault Purged", "User memory vault and session history have been zero-wiped.")

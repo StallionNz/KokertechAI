@@ -30,9 +30,9 @@ class TestFindFiles(unittest.TestCase):
         result = find_files(sessions_dir="/nonexistent/path/xyz")
         self.assertEqual(result, [])
     @patch("session_stats.os.path.isdir", return_value=True)
-    @patch("session_stats.glob.glob", side_effect=[["/tmp/s1.yaml", "/tmp/s2.yaml"], []])
+    @patch("session_stats.glob.glob", side_effect=[["data/s1.yaml", "data/s2.yaml"], []])
     def test_find_files_returns_sorted(self, mock_glob, mock_isdir):
-        result = find_files(sessions_dir="/tmp")
+        result = find_files(sessions_dir="data/sessions")
         self.assertEqual(len(result), 2)
 
 class TestParseYaml(unittest.TestCase):

@@ -10,6 +10,11 @@ A "silent site" is a bare pass/ellipsis except handler with no log call and
 no documented-justification marker, outside cleanup/teardown context (full
 taxonomy in the classifier embedded below, shared with
 ``.scratch/audit_silent_catches.py``).
+
+A handler that only returns a default counts as a fallback only when it names
+specific exception types. `except Exception: return None` hides every failure
+in the block behind that default, so a catch-all is never excused: it needs a
+log call or a documented-justification marker like any other silent site.
 """
 from __future__ import annotations
 
@@ -45,7 +50,18 @@ LOG_NAMES = {"warning", "debug", "error", "info", "exception", "log", "critical"
 
 def targets() -> list[Path]:
     out: list[Path] = []
-    for pattern in ("*.py", "tabs/*.py", "services/*.py", "plugins/*.py", "cli/*.py"):
+    for pattern in (
+        "*.py",
+        "tabs/*.py",
+        "services/*.py",
+        "plugins/*.py",
+        "cli/*.py",
+        "cli/handlers/*.py",
+        "vault/*.py",
+        "scripts/*.py",
+        "utils/*.py",
+        "subagents/*.py",
+    ):
         for p in REPO.glob(pattern):
             if not any(part in EXCLUDE for part in p.parts):
                 out.append(p)
@@ -64,14 +80,32 @@ def is_logged(body: list[ast.stmt]) -> bool:
     return False
 
 
-def is_fallback(body: list[ast.stmt]) -> bool:
-    for stmt in body:
-        if isinstance(stmt, (ast.Return, ast.Raise, ast.Assign, ast.AugAssign,
-                             ast.AnnAssign, ast.Continue, ast.Break)):
-            return True
-        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
-            return True
-    return False
+BROAD_EXC = {"Exception", "BaseException"}
+
+
+def is_catch_all(node: ast.ExceptHandler) -> bool:
+    """True for a bare `except:` or one that catches Exception/BaseException."""
+    if node.type is None:
+        return True
+    excs = node.type.elts if isinstance(node.type, ast.Tuple) else [node.type]
+    return any(isinstance(e, ast.Name) and e.id in BROAD_EXC for e in excs)
+
+
+def is_fallback(node: ast.ExceptHandler) -> bool:
+    """A degraded return from a handler for specific exception types.
+
+    `except FileNotFoundError: return None` says "this file is optional". The
+    same body under `except Exception` swallows every bug in the block, so a
+    catch-all is never treated as a fallback.
+    """
+    if is_catch_all(node):
+        return False
+    return any(
+        isinstance(stmt, (ast.Return, ast.Raise, ast.Assign, ast.AugAssign,
+                          ast.AnnAssign, ast.Continue, ast.Break))
+        or (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call))
+        for stmt in node.body
+    )
 
 
 def silent_sites() -> list[dict[str, object]]:
@@ -94,8 +128,8 @@ def silent_sites() -> list[dict[str, object]]:
                 continue
             first, last = node.body[0], node.body[-1]
             handler_src = "\n".join(
-                lines[(node.lineno or 1) - 3:(last.end_lineno or first.lineno) + 1])
-            if is_logged(node.body) or DOC_RE.search(handler_src) or is_fallback(node.body):
+                lines[max(0, (node.lineno or 1) - 3):(last.end_lineno or first.lineno) + 1])
+            if is_logged(node.body) or DOC_RE.search(handler_src) or is_fallback(node):
                 continue
             is_bare = all(isinstance(s, ast.Pass) for s in node.body) or all(
                 isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)

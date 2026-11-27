@@ -12,9 +12,9 @@ import json
 import os
 import sys
 import threading
-from datetime import datetime, timedelta
 
 from logging_config import get_logger
+from time_utils import local_stamp, local_stamp_from_epoch, local_stamp_str, utc_now, utc_stamp_from_epoch
 
 
 logger = get_logger(name="MemoryVault")
@@ -67,8 +67,8 @@ class AutoOutputInterceptor:
                         if line.strip():
                             self._log_fh.write(f"[AUTO] {line}")
                     self._log_fh.flush()
-                # silent-catch audit: intentional — log-writer failures must not recurse into logging.
             except (OSError, AttributeError):
+                # silent-catch audit: intentional — log-writer failures must not recurse into logging.
                 pass
 
     def flush(self):
@@ -82,8 +82,8 @@ class AutoOutputInterceptor:
             try:
                 with self._lock:
                     self._log_fh.flush()
-                # silent-catch audit: intentional — log-writer flush failures must not recurse into logging.
             except (OSError, AttributeError):
+                # silent-catch audit: intentional — log-writer flush failures must not recurse into logging.
                 pass
 
 
@@ -109,26 +109,30 @@ def journal_event(category, message, data=None):
     """
     if data is None:
         data = {}
+    cat_val = category.value if hasattr(category, "value") else category
     entry = {
-        "timestamp": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
-        "category": category,
+        "timestamp": local_stamp_str("%Y-%m-%dT%H:%M:%S"),
+        "category": cat_val,
         "message": message,
         "data": data,
-        "session_offset_s": max(0, int((datetime.now() - datetime.fromtimestamp(_session_start)).total_seconds()))
+        "session_offset_s": max(0, int((utc_now() - utc_stamp_from_epoch(_session_start)).total_seconds()))
         if _session_start > 0
         else 0,
     }
     with _journal_lock:
         try:
-            os.makedirs(os.path.dirname(JOURNAL_PATH), exist_ok=True)
+            journal_dir = os.path.dirname(JOURNAL_PATH)
+            if journal_dir:
+                os.makedirs(journal_dir, exist_ok=True)
             with open(JOURNAL_PATH, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        except (OSError, PermissionError, json.JSONEncodeError):
+                f.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+        except (OSError, PermissionError, TypeError, ValueError):
+            # graceful fallback: never crash caller when journal path is unwritable
             pass
 
 
 def get_session_events(category=None, limit=100):
-    """Read recent journal events, optionally filtered by category.
+    """Read recent journal events from the tail backwards, optionally filtered by category.
 
     Args:
         category: Optional category string to filter by.
@@ -137,27 +141,49 @@ def get_session_events(category=None, limit=100):
     Returns:
         List of event dicts (most recent first, up to ``limit``).
     """
+    if limit is not None and limit <= 0:
+        return []
     if not os.path.isfile(JOURNAL_PATH):
         return []
     events = []
+    chunk_size = 8192
     try:
-        with open(JOURNAL_PATH, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    entry = json.loads(line)
-                except json.JSONDecodeError:
-                    continue  # skip corrupt lines
-                events.append(entry)
+        with open(JOURNAL_PATH, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            pos = f.tell()
+            if pos == 0:
+                return []
+            buffer = bytearray()
+            while pos > 0 and (limit is None or len(events) < limit):
+                read_size = min(chunk_size, pos)
+                pos -= read_size
+                f.seek(pos)
+                buffer = f.read(read_size) + buffer
+                split_lines = buffer.split(b"\n")
+                if pos > 0:
+                    buffer = split_lines[0]
+                    complete_lines = split_lines[1:]
+                else:
+                    complete_lines = split_lines
+                    buffer = bytearray()
+                for raw_line in reversed(complete_lines):
+                    line_str = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line_str:
+                        continue
+                    try:
+                        entry = json.loads(line_str)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(entry, dict):
+                        continue
+                    if category and entry.get("category") != category:
+                        continue
+                    events.append(entry)
+                    if limit is not None and len(events) >= limit:
+                        break
     except (OSError, PermissionError):
         return []
-    if category:
-        events = [e for e in events if e.get("category") == category]
-    # Return most recent events (reversed) capped at limit.
-    events.reverse()
-    return events[:limit]
+    return events[:limit] if limit is not None else events
 
 
 def get_session_stats():
@@ -179,14 +205,17 @@ def get_session_stats():
                         entry = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    if not isinstance(entry, dict):
+                        continue
                     total += 1
                     cat = entry.get("category", "unknown")
                     by_category[cat] = by_category.get(cat, 0) + 1
         except (OSError, PermissionError):
+            # graceful fallback: return partial stats when journal cannot be read
             pass
-    duration = (datetime.now() - datetime.fromtimestamp(_session_start)).total_seconds() if _session_start > 0 else 0.0
+    duration = (utc_now() - utc_stamp_from_epoch(_session_start)).total_seconds() if _session_start > 0 else 0.0
     return {
-        "session_start": datetime.fromtimestamp(_session_start).isoformat() if _session_start > 0 else "",
+        "session_start": local_stamp_from_epoch(_session_start).isoformat() if _session_start > 0 else "",
         "duration_seconds": int(duration),
         "total_events": total,
         "by_category": by_category,
@@ -204,23 +233,26 @@ def init_auto_logging(log_file):
     app still runs — just without local log persistence.
     """
     global _session_start
-    _session_start = datetime.now().timestamp()
+    _session_start = utc_now().timestamp()
 
     # Write a session-break marker to the log file (if possible).
     try:
-        os.makedirs(os.path.dirname(log_file), exist_ok=True)
+        log_dir = os.path.dirname(log_file)
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
         with open(log_file, "a", encoding="utf-8") as f:
             f.write(f"\n{'=' * 60}\n")
-            f.write(f"NEW AUTO-LOGGING SESSION — {datetime.now().isoformat()}\n")
+            f.write(f"NEW AUTO-LOGGING SESSION — {local_stamp().isoformat()}\n")
             f.write(f"{'=' * 60}\n\n")
     except (OSError, PermissionError):
+        # graceful fallback: run without session-break marker if log path is unwritable
         pass
 
     # Replace stdout / stderr with interceptors.
     try:
         sys.stdout = AutoOutputInterceptor(sys.__stdout__, log_file)
         sys.stderr = AutoOutputInterceptor(sys.__stderr__, log_file)
-    except Exception:
+    except Exception:  # noqa: BLE001, S110 — interceptor install fallback (logging may be broken)
         pass
 
     # Set a global excepthook that logs unhandled exceptions.
@@ -248,5 +280,5 @@ def init_auto_logging(log_file):
     # Write a session-started journal event.
     try:
         journal_event("session", f"Session started — log_file={log_file}")
-    except Exception:
+    except Exception:  # noqa: BLE001, S110 — journal write is best-effort
         pass

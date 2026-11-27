@@ -28,15 +28,15 @@ Cross-references:
 
 from __future__ import annotations
 
-import logging
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import FrozenSet, Mapping, Optional
-logger = logging.getLogger(__name__)
 
+logger = logging.getLogger(__name__)
 
 try:
     import tomllib
@@ -149,7 +149,7 @@ class ProjectContext:
             )
 
 
-def _detect_python_frameworks(root_path: str) -> set[str]:
+def _detect_python_frameworks(root_path: str) -> set[str]:  # noqa: C901 — legacy god-function; decomposition tracked in LINT_DEBT_REPORT_KokertechAI_20261125.md §8
     """Detect Python frameworks from requirements.txt, pyproject.toml, Pipfile, and setup.py."""
     found: set[str] = set()
 

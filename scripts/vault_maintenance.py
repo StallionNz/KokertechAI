@@ -84,7 +84,6 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from config import CONFIG  # noqa: E402  (project-root import after sys.path fix)
 from logging_config import get_logger  # noqa: E402
 
 logger = get_logger(name="vault_maintenance")
@@ -188,7 +187,7 @@ def health_report(conn: sqlite3.Connection) -> int:
     for table in ("core_memories", "episodic_journal", "kg_entities",
                   "kg_relationships", "search_log", "session_metadata"):
         if _table_exists(conn, table):
-            n = _count(conn, f"SELECT COUNT(*) FROM {table}")
+            n = _count(conn, f"SELECT COUNT(*) FROM {table}")  # noqa: S608 — table comes from a fixed literal tuple
             print(f"  {table:<22} {n:>10,} rows")
 
     if _table_exists(conn, "core_memories"):
@@ -212,9 +211,11 @@ def health_report(conn: sqlite3.Connection) -> int:
                   "(decoded on the fly) but cost ~11x the space (~8.4 KB vs "
                   "768 B). Run --migrate-embeddings to convert them.")
 
-    oldest = conn.execute(
-        "SELECT MIN(timestamp) FROM episodic_journal"
-    ).fetchone()[0]
+    oldest = (
+        conn.execute("SELECT MIN(timestamp) FROM episodic_journal").fetchone()[0]
+        if _table_exists(conn, "episodic_journal")
+        else None
+    )
     print(f"  oldest journal entry: {oldest or 'n/a'}")
     return 0
 
@@ -223,7 +224,7 @@ def _print_delete_plan(conn: sqlite3.Connection, days: int, prune_core: bool) ->
     cutoff = f"datetime('now', 'localtime', '-{int(days)} days')"
     n_journal = _count(
         conn,
-        f"SELECT COUNT(*) FROM episodic_journal "
+        f"SELECT COUNT(*) FROM episodic_journal "  # noqa: S608 — cutoff is int(days)-derived; no user text
         f"WHERE timestamp < {cutoff} AND importance_score < {HIGH_IMPORTANCE_FLOOR}",
     )
     print(f"RETENTION PLAN (dry-run): would DELETE {n_journal:,} episodic "
@@ -242,12 +243,12 @@ def execute_retention(conn: sqlite3.Connection, days: int, prune_core: bool) -> 
     cutoff = f"datetime('now', 'localtime', '-{int(days)} days')"
     plan = _count(
         conn,
-        f"SELECT COUNT(*) FROM episodic_journal "
+        f"SELECT COUNT(*) FROM episodic_journal "  # noqa: S608 — cutoff is int(days)-derived; no user text
         f"WHERE timestamp < {cutoff} AND importance_score < {HIGH_IMPORTANCE_FLOOR}",
     )
     print(f"Deleting {plan:,} episodic journal rows older than {days} days...")
     cur = conn.execute(
-        f"DELETE FROM episodic_journal "
+        f"DELETE FROM episodic_journal "  # noqa: S608 — cutoff is int(days)-derived; no user text
         f"WHERE id IN (SELECT id FROM episodic_journal "
         f"WHERE timestamp < {cutoff} AND importance_score < {HIGH_IMPORTANCE_FLOOR})"
     )

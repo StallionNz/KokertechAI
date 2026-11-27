@@ -24,11 +24,15 @@ SCHEMA = {
 def execute(intent_json: Dict[str, Any]) -> str:
     """Execute hardware diagnostics via psutil."""
     try:
+        import os
         import psutil
+        from config import WORKSPACE_DIR
 
         cpu = psutil.cpu_percent(interval=None)
         ram = psutil.virtual_memory()
-        disk = psutil.disk_usage("C:\\")
+        drive_root = os.path.splitdrive(os.path.abspath(WORKSPACE_DIR))[0]
+        disk_target = (drive_root + "\\") if drive_root else os.path.abspath(os.sep)
+        disk = psutil.disk_usage(disk_target)
 
         used_ram = getattr(ram, "used", 0) // (1024 ** 3)
         total_ram = getattr(ram, "total", 0) // (1024 ** 3)
@@ -38,7 +42,7 @@ def execute(intent_json: Dict[str, Any]) -> str:
             "🖥️ HARDWARE DIAGNOSTICS:",
             f"- CPU Load: {cpu}%",
             f"- RAM Usage: {ram.percent}% ({used_ram}GB / {total_ram}GB)",
-            f"- Disk C:\\ Free: {free_disk}GB",
+            f"- Disk {disk_target} Free: {free_disk}GB",
         ]
 
         try:

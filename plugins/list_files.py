@@ -27,7 +27,11 @@ def execute(intent_json):
     sub_path = intent_json.get("path", "")
     target_dir = os.path.abspath(os.path.join(WORKSPACE_DIR, str(sub_path).lstrip("\\/")))
     pattern = intent_json.get("pattern") or intent_json.get("glob")
-    dirs_first = bool(intent_json.get("dirs_first", True))
+    raw_dirs_first = intent_json.get("dirs_first", True)
+    if isinstance(raw_dirs_first, str):
+        dirs_first = raw_dirs_first.strip().lower() not in ("false", "0", "no")
+    else:
+        dirs_first = bool(raw_dirs_first)
     
     try:
         limit = max(1, min(500, int(intent_json.get("limit", 100))))

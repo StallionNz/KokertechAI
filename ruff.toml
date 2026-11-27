@@ -30,12 +30,21 @@ select = [
     "S",      # bandit: S106 hardcoded passwords, S307 eval, S602 shell=True
     "DTZ",    # naive datetime usage
     "BLE001", # blind `except Exception` (broad-catch-ok comment culture)
+    "C901",   # McCabe complexity (configured in [lint.mccabe])
+    "T201",   # print() calls outside scripts/
 ]
 
 [lint.per-file-ignores]
-"tests/**" = ["S101", "BLE001", "DTZ"]   # asserts + time-freeze fixtures are fine in tests
+"tests/**" = ["S101", "BLE001", "DTZ", "T201"]   # asserts, time-freeze fixtures, debug prints
 "conftest.py" = ["S101", "BLE001", "DTZ"]
 "scripts/**" = ["T201"]
+# Entrypoints and diagnostic tools: stdout/stderr IS their product, not stray
+# debugging. Each of these was audited line by line in LINT_DEBT_REPORT step 6.
+"_smoke_test.py" = ["T201"]          # end-to-end smoke harness prints its report
+"Discovery.py" = ["T201"]            # documented probe: JSON to stdout, diagnostics to stderr
+"kokertech_terminal.py" = ["T201"]   # interactive REPL surface
+"mcp_server.py" = ["T201"]           # --help usage text + HTTP-mode banner (stdio path is silent)
+"subagents/**" = ["T201"]            # per-subagent __main__ CLI demos
 
 [lint.flake8-bugbear]
 extend-immutable-calls = []  # reserve for pytest.raises-style additions

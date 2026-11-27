@@ -43,7 +43,6 @@ import json
 import re
 import threading
 import time
-from typing import Optional, List, Dict, Tuple, Any
 
 from config import CONFIG
 from logging_config import get_logger
@@ -198,10 +197,19 @@ class AgenticRAGEngine:
             # Try to extract from code block
             m = re.search(r'\[([^\]]+)\]', text, re.DOTALL)
             if m:
+                try:
+                    parsed_m = json.loads(m.group(0))
+                    if isinstance(parsed_m, list) and all(isinstance(s, str) for s in parsed_m):
+                        sub_qs = [s.strip() for s in parsed_m[:5] if s.strip()]
+                        if sub_qs:
+                            _set_cached_decompose(cache_key, sub_qs)
+                            return sub_qs
+                except (json.JSONDecodeError, ValueError, TypeError):
+                    pass
                 _set_cached_decompose(cache_key, [query])
                 return [query]
             raise ValueError("unparseable decomposition")
-        except Exception:
+        except Exception:  # noqa: BLE001 — decomposition parse fallback splits on '?'
             # Fallback: split on ? for long queries
             if len(query) > 100 and "?" in query:
                 parts = [q.strip() + "?" for q in query.split("?") if q.strip()]
@@ -237,11 +245,9 @@ class AgenticRAGEngine:
                 "content": "Evaluate if the contexts sufficiently answer the query. Return JSON: {\"sufficient\": bool, \"gaps\": [str]}"
             }, {"role": "user", "content": f"Query: {query}\nContexts:\n{ctx_text}"}]
             result = provider.chat_completion(messages=messages, temperature=0.1, max_tokens=200)
-            # ── Error path: provider returned an error ──
+            # ── Error path: provider returned an error (do not cache transient errors) ──
             if result.get("error"):
-                fallback = {"sufficient": False, "gaps": ["Error"], "reasoning": str(result["error"])}
-                _set_cached_gap_eval(cache_key, fallback)
-                return fallback
+                return {"sufficient": False, "gaps": ["Error"], "reasoning": str(result["error"])}
             text = result.get("content", "") or result.get("text", "")
             if not text or not isinstance(text, str):
                 return {"sufficient": False, "gaps": ["Error"], "reasoning": "Error"}
@@ -255,10 +261,8 @@ class AgenticRAGEngine:
             fallback = {"sufficient": False, "gaps": ["Parse error"], "reasoning": "Parse error"}
             _set_cached_gap_eval(cache_key, fallback)
             return fallback
-        except Exception:
-            fallback = {"sufficient": False, "gaps": ["Error"], "reasoning": "Error"}
-            _set_cached_gap_eval(cache_key, fallback)
-            return fallback
+        except Exception:  # noqa: BLE001 — gap-eval parse fallback reports insufficient
+            return {"sufficient": False, "gaps": ["Error"], "reasoning": "Error"}
 
     # ------------------------------------------------------------------
     # Refinement queries
@@ -283,7 +287,7 @@ class AgenticRAGEngine:
             if isinstance(parsed, list) and all(isinstance(s, str) for s in parsed):
                 return parsed[:3]
             return [str(g) for g in gaps[:3]]
-        except Exception:
+        except Exception:  # noqa: BLE001 — refinement parse fallback to gap strings
             return [str(g) for g in gaps[:3]]
 
     # ------------------------------------------------------------------
@@ -324,7 +328,7 @@ class AgenticRAGEngine:
                     core = memory_vault.semantic_search(query, top_k=self.top_k)
                     if core:
                         _add(core)
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 — semantic search fallback (logged)
                     # v0.22.17: log (not silent) so a vault search regression
                     # surfaces in logs instead of silently emptying RAG context
                     logger.debug(f"Semantic search failed: {e}")
@@ -332,17 +336,18 @@ class AgenticRAGEngine:
                     episodic = memory_vault.search_episodic(query, top_k=self.top_k)
                     if episodic:
                         _add(episodic)
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 — episodic search fallback (logged)
                     logger.debug(f"Episodic search failed: {e}")
                 # ── GraphRAG Context Expansion ─────────────────────
                 if getattr(self, "enable_graph_expansion", True) and hasattr(memory_vault, "traverse_subgraph"):
+                    import sqlite3
                     try:
                         graph_ctxs = self.expand_graph_context(results)
                         if graph_ctxs:
                             _add(graph_ctxs)
-                    except (AttributeError, KeyError, TypeError, ValueError, OSError) as e:
+                    except (AttributeError, KeyError, TypeError, ValueError, OSError, sqlite3.Error) as e:
                         logger.debug(f"Graph context expansion failed: {e}")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — memory-vault retrieval boundary (logged)
             logger.debug(f"Memory-vault RAG retrieval failed: {e}")
         # ── Web search fallback ────────────────────────────────
         if self.enable_web_search:
@@ -353,7 +358,7 @@ class AgenticRAGEngine:
                     res = wm.search_web(query)
                     if res:
                         _add([{"id": "web", "source": "web", "content": res, "score": 1.0}])
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 — web search fallback (logged)
                 logger.debug(f"Web search fallback failed: {e}")
         existing_keys = {c.get("content", "")[:100] for c in existing_contexts if isinstance(c, dict)}
         results = [r for r in results if isinstance(r, dict) and r.get("content", "")[:100] not in existing_keys]
@@ -389,6 +394,7 @@ class AgenticRAGEngine:
                 seen_ids.add(c[0])
                 seen_keys.add(str(c[2])[:100])
 
+        import sqlite3
         expanded, traversed_cids = [], set()
         for c in contexts:
             cid = None
@@ -417,6 +423,16 @@ class AgenticRAGEngine:
                 if not subgraph or not isinstance(subgraph, dict):
                     continue
 
+                # Pre-index links by (source_id, target_id) for O(1) lookup per node
+                edge_rel_map = {}
+                for lk in subgraph.get("links", []):
+                    s_id = lk.get("source_id")
+                    t_id = lk.get("target_id")
+                    r_label = lk.get("relation_type") or lk.get("relationship_type") or "RELATES_TO"
+                    if s_id is not None and t_id is not None:
+                        edge_rel_map.setdefault((s_id, t_id), r_label)
+                        edge_rel_map.setdefault((t_id, s_id), r_label)
+
                 for node in subgraph.get("nodes", []):
                     nid = node.get("id")
                     if nid == cid or nid in seen_ids:
@@ -429,15 +445,10 @@ class AgenticRAGEngine:
                     pw = float(node.get("path_weight", 1.0))
                     score = round(base_score * pw, 4)
 
-                    # Determine relation type from traversed links
-                    rel_type = "RELATES_TO"
+                    # Determine relation type from pre-indexed traversed links
                     node_path = subgraph.get("paths", {}).get(nid, [])
                     pred_id = node_path[-2] if len(node_path) >= 2 else cid
-                    for lk in subgraph.get("links", []):
-                        if (lk.get("source_id") == pred_id and lk.get("target_id") == nid) or \
-                           (lk.get("target_id") == pred_id and lk.get("source_id") == nid):
-                            rel_type = lk.get("relation_type") or lk.get("relationship_type") or "RELATES_TO"
-                            break
+                    rel_type = edge_rel_map.get((pred_id, nid), "RELATES_TO")
 
                     seen_ids.add(nid)
                     seen_keys.add(content[:100])
@@ -450,7 +461,7 @@ class AgenticRAGEngine:
                         "via_node_id": cid,
                         "relation_type": rel_type,
                     })
-            except (AttributeError, KeyError, TypeError, ValueError, OSError) as e:
+            except (AttributeError, KeyError, TypeError, ValueError, OSError, sqlite3.Error) as e:
                 logger.debug(f"Graph context expansion failed for node {cid}: {e}")
 
         return expanded
@@ -476,7 +487,7 @@ class AgenticRAGEngine:
             if text and isinstance(text, str):
                 return text
             return "error occurred during synthesis"
-        except Exception:
+        except Exception:  # noqa: BLE001 — synthesis parse fallback returns sentinel
             return "error occurred during synthesis"
 
     # ------------------------------------------------------------------
@@ -488,7 +499,7 @@ class AgenticRAGEngine:
         if session_id is None:
             try:
                 sid = memory_vault.get_current_session_id()
-            except Exception:
+            except Exception:  # noqa: BLE001 — session-id probe fallback to 'default'
                 sid = "default"
         else:
             sid = session_id
@@ -534,7 +545,8 @@ class AgenticRAGEngine:
                 "session_id": sid,
                 "error": None,
             }
-        except Exception:
+        except Exception:  # noqa: BLE001 — answer pipeline boundary returns error sentinel
+            logger.warning("Agentic RAG answer pipeline failed", exc_info=True)
             return {
                 "answer": "unable to answer",
                 "sub_questions": [query],
@@ -546,7 +558,6 @@ class AgenticRAGEngine:
 
     def answer_async(self, query, callback=None, session_id=None, **kwargs):
         """Run answer() in a background thread, invoking callback(result) when done."""
-        log_callback = kwargs.get("log_callback", None)
         def _run():
             result = self.answer(query, session_id=session_id, **kwargs)
             if callback:

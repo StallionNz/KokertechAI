@@ -123,31 +123,37 @@ class PersonaABTestingTabMixin:
             self.ab_leaderboard_table.setRowCount(len(leaderboard))
 
             for row, entry in enumerate(leaderboard):
-                display = entry.get("display", entry["persona"][:60])
+                persona_name = str(entry.get("persona", "?"))
+                display = entry.get("display", persona_name[:60])
+                wins = int(entry.get("wins", 0) or 0)
+                losses = int(entry.get("losses", 0) or 0)
+                ties = int(entry.get("ties", 0) or 0)
+                total = int(entry.get("total", wins + losses + ties) or 0)
+                win_rate = float(entry.get("win_rate", wins / max(total, 1)) or 0.0)
                 self.ab_leaderboard_table.setItem(
                     row, 0, QTableWidgetItem(display)
                 )
                 self.ab_leaderboard_table.setItem(
-                    row, 1, QTableWidgetItem(str(entry["wins"]))
+                    row, 1, QTableWidgetItem(str(wins))
                 )
                 self.ab_leaderboard_table.setItem(
-                    row, 2, QTableWidgetItem(str(entry["losses"]))
+                    row, 2, QTableWidgetItem(str(losses))
                 )
                 self.ab_leaderboard_table.setItem(
-                    row, 3, QTableWidgetItem(str(entry["ties"]))
+                    row, 3, QTableWidgetItem(str(ties))
                 )
                 self.ab_leaderboard_table.setItem(
-                    row, 4, QTableWidgetItem(str(entry["total"]))
+                    row, 4, QTableWidgetItem(str(total))
                 )
-                win_rate_pct = f"{entry['win_rate'] * 100:.0f}%"
+                win_rate_pct = f"{win_rate * 100:.0f}%"
                 self.ab_leaderboard_table.setItem(
                     row, 5, QTableWidgetItem(win_rate_pct)
                 )
 
                 # Color the row: green for high win rate, amber for medium
-                if entry["win_rate"] >= 0.6 and entry["total"] >= 2:
+                if win_rate >= 0.6 and total >= 2:
                     color = QColor(16, 185, 129, 40)  # green tint
-                elif entry["win_rate"] >= 0.3 and entry["total"] >= 2:
+                elif win_rate >= 0.3 and total >= 2:
                     color = QColor(251, 191, 36, 30)  # amber tint
                 else:
                     color = QColor(0, 0, 0, 0)  # transparent

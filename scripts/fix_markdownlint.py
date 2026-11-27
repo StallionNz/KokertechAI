@@ -599,7 +599,6 @@ def fix_md056(text: str) -> tuple[str, bool]:
         line = lines[i]
         s = line.strip()
         if s.startswith("|") and s.endswith("|") and s.count("|") >= 3:
-            header = s
             if i + 1 < len(lines):
                 sep = lines[i + 1].strip()
                 if sep.startswith("|") and sep.endswith("|") and "---" in sep:
@@ -668,7 +667,7 @@ def fix_md013(text: str, max_length: int = 120) -> tuple[str, bool]:
     changed = False
     in_fence = False
     in_table = False
-    for i, line in enumerate(lines):
+    for _i, line in enumerate(lines):
         s = line.strip()
         if s.startswith(BT):
             in_fence = not in_fence

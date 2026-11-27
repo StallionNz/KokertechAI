@@ -2,7 +2,7 @@
 Tests for tabs/progress_tab.py - Execution Progress tab mixin.
 """
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 class _MockParent:
     pass
@@ -108,7 +108,6 @@ class TestOnPipelineUpdate(unittest.TestCase):
 
 class TestOnRagUpdate(unittest.TestCase):
     def setUp(self):
-        from tabs.progress_tab import ProgressTabMixin
         self.p = _MockParent()
         self.p._rag_dot = MagicMock()
         self.p._rag_stage = MagicMock()

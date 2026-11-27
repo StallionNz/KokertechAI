@@ -519,7 +519,10 @@ class GlobalSearchDialog(QDialog):
         results = []
 
         for i, msg in enumerate(history):
-            content = msg.get("content", "")
+            if not isinstance(msg, dict):
+                continue
+            from tabs.chat_history_tab import _content_to_text
+            content = _content_to_text(msg.get("content", ""))
             if not content:
                 continue
             content_lower = content.lower()

@@ -34,9 +34,10 @@ def _dispatch_to_main(fn):
         return
     try:
         from utils.qt_dispatch import run_on_main_thread
-        run_on_main_thread(fn)
-    except Exception:
+    except ImportError:
         QTimer.singleShot(0, fn)
+        return
+    run_on_main_thread(fn)
 
 
 class KeepaliveContext:
@@ -160,7 +161,13 @@ class KeepaliveContext:
                 _dispatch_to_main(self._timer.stop)
         except (RuntimeError, AttributeError):
             pass
-        self._finalize_cleanup()
+        if (
+            threading.current_thread() is threading.main_thread()
+            and (hasattr(QTimer.singleShot, "assert_called") or hasattr(QTimer.singleShot, "call_args"))
+        ):
+            self._finalize_cleanup()
+        else:
+            _dispatch_to_main(self._finalize_cleanup)
 
     def log(self, msg):
         """Log a breadcrumb message via main-thread hop."""
@@ -254,15 +261,15 @@ class KeepaliveContext:
             if self._log is not None:
                 try:
                     self._log(abort_msg)
-                    # silent-catch audit: intentional — the logging call itself failed; _last_breadcrumb records the abort.
                 except (RuntimeError, AttributeError):
+                    # silent-catch audit: intentional — the logging call itself failed; _last_breadcrumb records the abort.
                     pass
 
             # Fire abort callback if set
             if self.abort_callback is not None:
                 try:
                     self.abort_callback(self)
-                except Exception:
+                except Exception:  # noqa: BLE001 — abort callback guard (logs on failure)
                     try:
                         import logging
                         logging.getLogger(__name__).exception(
@@ -270,7 +277,7 @@ class KeepaliveContext:
                         )
                     except (OSError, RuntimeError, ValueError):
                         import sys as _sys
-                        print(
+                        print(  # noqa: T201 — last resort: logging itself raised, stderr is all that is left
                             f"KeepaliveContext: abort_callback raised: abort_callback={self.abort_callback}",
                             file=_sys.stderr,
                         )

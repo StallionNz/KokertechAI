@@ -1,5 +1,9 @@
 import memory_vault
 
+from logging_config import get_logger
+
+logger = get_logger(name="LogBias")
+
 PLUGIN_METADATA = {
     "name": "Log Bias",
     "description": "Records a detected cognitive bias into the SCBE (Self-Consistent Bias Engine) ledger",
@@ -28,5 +32,6 @@ def execute(intent_json):
     try:
         memory_vault.log_bias(agent_id, bias_type, score, desc)
         return f"✅ SCBE Updated: Recorded '{bias_type}' bias drift into the ledger."
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — bias log boundary returned to caller
+        logger.warning(f"Bias log failed for agent {agent_id!r}: {e}", exc_info=True)
         return f"❌ SCBE Logging Error: {e}"

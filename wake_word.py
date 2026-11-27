@@ -65,7 +65,7 @@ def _get_whisper():
             logger.info(
                 f"Whisper model '{model_name}' loaded for wake word detection"
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — Whisper model load failure (logged)
             logger.warning(f"Failed to load Whisper model: {exc}")
             _WHISPER_MODEL = None
     return _WHISPER_MODEL
@@ -190,7 +190,7 @@ def _transcribe_audio(audio, audio_data):
         )
         text = result.get("text", "").strip()
         return text.lower()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — transcription fallback returns empty
         logger.debug(f"Transcription error: {exc}")
         return ""
 
@@ -209,7 +209,10 @@ def _match_wake_word(text):
     """
     if not text:
         return False
-    wake_word = CONFIG.get("wake_word", _DEFAULT_WAKE_WORD).lower().strip()
+    raw_wake = CONFIG.get("wake_word", _DEFAULT_WAKE_WORD)
+    wake_word = str(raw_wake).lower().strip() if isinstance(raw_wake, str) else ""
+    if not wake_word:
+        wake_word = _DEFAULT_WAKE_WORD.lower().strip()
     return wake_word in text
 
 
@@ -254,7 +257,7 @@ def listen_for_wake_word(callback, stop_event):
             frames_per_buffer=_CHUNK,
         )
         logger.info("Microphone opened for wake word detection")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — microphone open failure (logged)
         logger.error(f"Could not open microphone: {exc}")
         pa.terminate()
         return
@@ -300,7 +303,7 @@ def listen_for_wake_word(callback, stop_event):
                 if not stop_event.is_set():
                     logger.warning(f"Audio capture error: {exc}")
                     time.sleep(0.5)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — listener loop keeps running on error (logged)
                 if not stop_event.is_set():
                     logger.warning(f"Wake word listener error: {exc}")
                     time.sleep(0.5)
@@ -309,11 +312,11 @@ def listen_for_wake_word(callback, stop_event):
             try:
                 stream.stop_stream()
                 stream.close()
-            except Exception:
+            except Exception:  # noqa: BLE001, S110 — stream close cleanup
                 pass
         try:
             pa.terminate()
-        except Exception:
+        except Exception:  # noqa: BLE001, S110 — PyAudio terminate cleanup
             pass
         logger.info("Wake word listener stopped")
 

@@ -25,10 +25,10 @@ import json
 import re
 import threading
 import xml.etree.ElementTree as ET
-from datetime import datetime
 from typing import Dict, Optional, Tuple
 
 from logging_config import get_logger
+from time_utils import local_stamp_str
 
 _STRUCTURED_OUTPUT_LOGGER = get_logger(name="StructuredOutput")
 
@@ -265,7 +265,7 @@ class PromptService:
                 "thinking": "",
                 "final": final_content,
                 "command": command,
-                "ts": datetime.now().strftime("%H:%M:%S"),
+                "ts": local_stamp_str("%H:%M:%S"),
             }
         else:
             # Structured mode: try xml.etree first (grammar guarantees well-formed XML),
@@ -277,13 +277,30 @@ class PromptService:
             # Wrap in a root element for XML parsing (XML requires single root)
             xml_content = f"<root>{content}</root>"
             try:
-                root = ET.fromstring(xml_content)
+                # Refuse DTD/entity declarations before the stdlib parser sees
+                # them (billion-laughs / external-entity hardening, S314).
+                upper_content = xml_content.upper()
+                if "<!DOCTYPE" in upper_content or "<!ENTITY" in upper_content:
+                    raise ET.ParseError("DTD/entity declarations are not permitted")
+                root = ET.fromstring(xml_content)  # noqa: S314 — DTD/entities rejected above
+                def _xml_inner(el) -> str:
+                    if len(el) == 0:
+                        return (el.text or "").strip()
+                    parts = [el.text or ""]
+                    for child in el:
+                        parts.append(ET.tostring(child, encoding="unicode"))
+                    return "".join(parts).strip()
+
                 thinking_el = root.find("thinking")
                 final_el = root.find("final_output")
-                if thinking_el is not None and thinking_el.text:
-                    thinking = thinking_el.text.strip()
-                if final_el is not None and final_el.text:
-                    final_output = final_el.text.strip()
+                if thinking_el is not None:
+                    t_val = _xml_inner(thinking_el)
+                    if t_val:
+                        thinking = t_val
+                if final_el is not None:
+                    f_val = _xml_inner(final_el)
+                    if f_val:
+                        final_output = f_val
                 parse_method = "xml"
             except ET.ParseError:
                 _STRUCTURED_OUTPUT_LOGGER.warning(
@@ -320,7 +337,7 @@ class PromptService:
             if json_match:
                 try:
                     parsed = json.loads(json_match.group(1))
-                    if parsed.get("action"):
+                    if isinstance(parsed, dict) and parsed.get("action"):
                         command = parsed
                 except json.JSONDecodeError:
                     # Deliberate typed fallback (NOT a silent broad catch):
@@ -332,7 +349,7 @@ class PromptService:
                 "thinking": thinking,
                 "final": final_output,
                 "command": command,
-                "ts": datetime.now().strftime("%H:%M:%S"),
+                "ts": local_stamp_str("%H:%M:%S"),
                 "_parse_method": parse_method,
             }
 
@@ -362,7 +379,7 @@ class PromptService:
         for match in re.finditer(r'<<TOOL_CALL:\s*(.*?)\s*>>', content, re.DOTALL):
             try:
                 intent = json.loads(match.group(1))
-                if intent.get("action"):
+                if isinstance(intent, dict) and intent.get("action"):
                     tool_calls.append(intent)
                 else:
                     _STRUCTURED_OUTPUT_LOGGER.warning(

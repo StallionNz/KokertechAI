@@ -609,7 +609,6 @@ class TestKokertechLoggerRotation(unittest.TestCase):
         # silent guard somehow leaked.
         with open(self.log_path, "w", encoding="utf-8") as f:
             f.write("Z" * 5000)
-        initial_size = os.path.getsize(self.log_path)
         with open(self.log_path, "rb") as f:
             initial_bytes = f.read()
 

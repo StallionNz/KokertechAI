@@ -65,7 +65,7 @@ def _get_llm():
             temperature=0.2,
             max_tokens=2000,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001 — CrewAI optional dependency probe returns None
         return None
 
 
@@ -150,7 +150,7 @@ class CrewOrchestrator:
             )
             result = crew.kickoff()
             return str(result)
-        except Exception:
+        except Exception:  # noqa: BLE001 — CrewAI failure falls back to SubAgent
             logger.debug("CrewAI execution failed, falling back to SubAgent")
             return self._run_fallback(task, personas)
 
@@ -169,10 +169,11 @@ class CrewOrchestrator:
             try:
                 from sub_agents import SubAgent
 
-                agent = SubAgent(persona_name=persona)
+                agent = SubAgent(persona=persona)
                 output = agent.execute(task)
                 parts.append(f"--- {persona} ---\n{output}")
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 — one persona failing must not abort the team
+                logger.debug(f"Persona {persona} failed: {exc}")
                 continue
 
         if not parts:

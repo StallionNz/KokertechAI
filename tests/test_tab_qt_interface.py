@@ -371,7 +371,7 @@ def _walk_tab_all_methods(tab_path: pathlib.Path, mixin_name: str):
             def _resolve(var_name: str) -> tuple[str, str] | None:
                 """Return ``(qt_class, defining_method)`` for var_name,
                 preferring the calling method's own definition."""
-                return method_local.get(var_name) or qt_var_to_class.get(var_name)
+                return method_local.get(var_name) or qt_var_to_class.get(var_name)  # noqa: B023 — closure is called synchronously inside the same loop iteration
 
             # Pattern 1: SHALLOW self -- ``self.<var>.<method>()``.
             if (isinstance(receiver, ast.Attribute)

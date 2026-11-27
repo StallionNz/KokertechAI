@@ -32,7 +32,7 @@ _BRACKET_METRIC_RE = re.compile(
     r'\s*\[(?:METRIC:[^\]\r\n]*|importance=\d+(?:\.\d+)?|score=[\d\.]+)(?:\]|(?=\r?\n)|$)',
     flags=re.IGNORECASE,
 )
-_THINK_RE = re.compile(r'<think>.*?</think>', flags=re.DOTALL)
+_THINK_RE = re.compile(r'<think(?:ing)?>.*?</think(?:ing)?>\s*', flags=re.DOTALL | re.IGNORECASE)
 
 
 @dataclass
@@ -55,7 +55,7 @@ class PromptContext:
     dynamic_context_text: str = ""
     budget_chars: int = 4096
     contract_cap: int = 2500
-    active_agent: str = "Kokertech"
+    active_agent: str = ""
     workspace: str = ""
     freeform: bool = False
     static_prefix: bool = True
@@ -132,10 +132,23 @@ class PersonaFilter(PromptFilter):
 
         agent_name = self.active_agent or ctx.active_agent or CONFIG.get("active_agent", "Kokertech")
         agent_file = self._AGENT_FILES.get(agent_name, f"{agent_name}.agent.md")
-        workspace = self.workspace or ctx.workspace or os.getcwd()
+        from config import WORKSPACE_DIR, _resolve_bundled_dir
+        custom_ws = self.workspace or ctx.workspace
 
         try:
-            contract_path = os.path.join(workspace, "agent", agent_file)
+            if custom_ws:
+                contract_path = os.path.join(custom_ws, "agent", agent_file)
+                if not os.path.exists(contract_path):
+                    bundled_candidate = os.path.join(_resolve_bundled_dir("agent"), agent_file)
+                    if (
+                        WORKSPACE_DIR
+                        and os.path.normcase(os.path.abspath(custom_ws))
+                        == os.path.normcase(os.path.abspath(WORKSPACE_DIR))
+                        and os.path.exists(bundled_candidate)
+                    ):
+                        contract_path = bundled_candidate
+            else:
+                contract_path = os.path.join(_resolve_bundled_dir("agent"), agent_file)
             if not os.path.exists(contract_path):
                 logger.debug("Agent contract not found: %s", contract_path)
                 return ctx
@@ -243,10 +256,11 @@ class MemoryFilter(PromptFilter):
 
     def apply(self, ctx: PromptContext) -> PromptContext:
         """Clean memory blocks and assemble context_text and dynamic_context_text."""
+        raw_summary = ctx.past_summary if isinstance(ctx.past_summary, str) else ""
         past_summary = (
-            self.strip_thinking_blocks(ctx.past_summary).strip()
+            self.strip_thinking_blocks(raw_summary).strip()
             if ctx.freeform
-            else ctx.past_summary.strip()
+            else raw_summary.strip()
         )
         clean_episodic_ctx = self.clean_memory_metrics(ctx.episodic_context)
         clean_weighted = self.clean_memory_metrics(ctx.weighted_episodic)
@@ -311,6 +325,7 @@ class ToolSchemaFilter(PromptFilter):
             try:
                 from services.prompt_service import PromptService
                 prompt_svc = PromptService()
+                self.prompt_service = prompt_svc
             except (ImportError, OSError):
                 prompt_svc = None
 
@@ -377,8 +392,18 @@ class PromptPipeline:
 
         if history:
             for item in history:
+                if not isinstance(item, dict):
+                    continue
                 role = item.get("role", "user")
                 content = item.get("content", "")
+                if isinstance(content, list):
+                    # Multimodal turn: keep only the text parts for capping.
+                    content = " ".join(
+                        str(part.get("text", "")) for part in content
+                        if isinstance(part, dict) and part.get("type") == "text"
+                    )
+                elif not isinstance(content, str):
+                    content = "" if content is None else str(content)
                 if msg_cap and len(content) > msg_cap:
                     content = content[:msg_cap] + "..."
                 messages.append({"role": role, "content": content})

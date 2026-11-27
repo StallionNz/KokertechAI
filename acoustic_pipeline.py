@@ -112,13 +112,14 @@ class SentenceChunker:
             chunk = parts[idx] + parts[idx + 1]
             idx += 2
 
-            # Check abbreviation false positives
+            # Check abbreviation false positives: prepend onto the following
+            # segment (or retain in buffer) rather than gluing onto completed[-1].
             lower_chunk = chunk.strip().lower()
             if any(lower_chunk.endswith(abbr) for abbr in self._ABBREVIATIONS):
-                if completed:
-                    completed[-1] += chunk
-                else:
+                if idx < len(parts):
                     parts[idx] = chunk + parts[idx]
+                else:
+                    parts.append(chunk)
                 continue
 
             cleaned = chunk.strip()
@@ -496,7 +497,7 @@ class AcousticPipeline:
                 # when the thread apartment mode is already initialized as MTA.
                 com_err_cls = getattr(pythoncom, "com_error", ()) if pythoncom is not None else ()
                 if isinstance(e, com_err_cls):
-                    pass  # COM already initialized on this thread
+                    logger.debug(f"SAPI COM init skipped (already initialized): {e}")
                 else:
                     raise
             try:
@@ -598,6 +599,19 @@ class AcousticPipeline:
             return False
 
 
+    def shutdown(self) -> None:
+        """Stop the background playback worker thread cleanly."""
+        self._playback_running = False
+        self.stop_playback()
+        try:
+            self._playback_queue.put_nowait(None)
+        except queue.Full:
+            pass
+        worker = getattr(self, "_worker_thread", None)
+        if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+            worker.join(timeout=1.0)
+
+
 _PIPELINE_INSTANCE: Optional[AcousticPipeline] = None
 
 
@@ -607,6 +621,15 @@ def get_acoustic_pipeline() -> AcousticPipeline:
     if _PIPELINE_INSTANCE is None:
         _PIPELINE_INSTANCE = AcousticPipeline()
     return _PIPELINE_INSTANCE
+
+
+def _reset_acoustic_pipeline_for_tests() -> None:
+    """Reset the global AcousticPipeline singleton for test isolation (Sprint 17 R12)."""
+    global _PIPELINE_INSTANCE
+    prev = _PIPELINE_INSTANCE
+    _PIPELINE_INSTANCE = None
+    if prev is not None:
+        prev.shutdown()
 
 
 # ---------------------------------------------------------------------------
@@ -657,7 +680,7 @@ class VoiceLoopWorker(QThread):
         self.requestInterruption()
         self.pipeline.stop_playback()
 
-    def run(self):
+    def run(self):  # noqa: C901 — legacy god-function; decomposition tracked in LINT_DEBT_REPORT_KokertechAI_20261125.md §8
         """Execute the full hands-free voice loop."""
         try:
             import pyaudio
@@ -749,7 +772,7 @@ class VoiceLoopWorker(QThread):
                 return
 
             # Phase 3: AI Inference & Sentence Streaming TTS with Duplex Barge-in
-            self.status_signal.emit("🧠 Jarvis thinking...")
+            self.status_signal.emit("🧠 Thinking...")
             chunker = SentenceChunker()
             duplex_enabled = CONFIG.get("duplex_barge_in_enabled", True)
             multiplier = float(CONFIG.get("duplex_energy_multiplier", 2.0))

@@ -13,10 +13,9 @@ NOTE: Historical cross-file QApplication singleton issue (conftest.py) — now r
 """
 
 import os
-import sys
 import threading
 import unittest
-from unittest.mock import patch, MagicMock, call, ANY
+from unittest.mock import patch, MagicMock
 
 # QApplication provided by conftest.py (session-scoped qapp fixture)
 
@@ -188,20 +187,20 @@ class TestCloseEventBasicCleanup(unittest.TestCase):
             if app:
                 for _ in range(5):
                     app.processEvents()
-        except Exception:
+        except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
             pass
 
     def tearDown(self):
         try:
             self.window._suppress_quit = True
             self.window.close()
-        except Exception:
+        except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
             pass
         self._destroy_widget()
         for m in self.mocks.values():
             try:
                 m.stop()
-            except Exception:
+            except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
                 pass
 
     def test_closeEvent_stops_timers(self):
@@ -238,7 +237,7 @@ class TestCloseEventBasicCleanup(unittest.TestCase):
         import config as _cfg
         from config import CONFIG, save_settings, _load_settings
 
-        temp_path = tempfile.mktemp(suffix=".json")
+        temp_path = os.path.join(tempfile.mkdtemp(), "app_settings.json")
         original_port = CONFIG.get("web_server_port", 5050)
         try:
             with patch.object(_cfg, "SETTINGS_PATH", temp_path):
@@ -282,7 +281,9 @@ class TestCloseEventBasicCleanup(unittest.TestCase):
             try:
                 if os.path.isfile(temp_path):
                     os.remove(temp_path)
-            except Exception:
+                    if os.path.isdir(os.path.dirname(temp_path)):
+                        os.rmdir(os.path.dirname(temp_path))
+            except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
                 pass
 
         # SETTINGS_PATH is auto-restored by patch.object exiting the with block
@@ -413,20 +414,20 @@ class TestCloseEventWorkersThreads(unittest.TestCase):
             if app:
                 for _ in range(5):
                     app.processEvents()
-        except Exception:
+        except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
             pass
 
     def tearDown(self):
         try:
             self.window._suppress_quit = True
             self.window.close()
-        except Exception:
+        except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
             pass
         self._destroy_widget()
         for m in self.mocks.values():
             try:
                 m.stop()
-            except Exception:
+            except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
                 pass
 
     def test_closeEvent_terminates_running_worker(self):
@@ -512,7 +513,7 @@ class TestCloseEventEdgeCases(unittest.TestCase):
         try:
             w._suppress_quit = True
             w.close()
-        except Exception:
+        except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
             pass
         try:
             w.deleteLater()
@@ -521,12 +522,12 @@ class TestCloseEventEdgeCases(unittest.TestCase):
             if app:
                 for _ in range(5):
                     app.processEvents()
-        except Exception:
+        except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
             pass
         for m in mocks.values():
             try:
                 m.stop()
-            except Exception:
+            except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
                 pass
 
     def test_closeEvent_safe_when_timers_missing(self):

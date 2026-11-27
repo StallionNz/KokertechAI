@@ -456,6 +456,223 @@ class TestPluginBoundaryEnforcement(_PluginSandboxTestCase):
                 result = module.execute({key: self.escape_file})
                 self.assertIn("Security", result)
 
+    def test_protected_and_secret_paths_enforced_across_filesystem_plugins(self):
+        """ANTI-FRAGILITY: Protected write/rename/delete and secret read/index gates."""
+        import plugins.delete_file
+        import plugins.index_document
+        import plugins.read_file
+        import plugins.rename_file
+        import plugins.write_file
+
+        for mod in (
+            plugins.write_file,
+            plugins.rename_file,
+            plugins.delete_file,
+            plugins.read_file,
+            plugins.index_document,
+        ):
+            self._use_workspace(mod)
+
+        # Create dummy files inside temp workspace to verify gates fire before I/O
+        os.makedirs(os.path.join(self.root, "plugins"), exist_ok=True)
+        os.makedirs(os.path.join(self.root, "settings_backups"), exist_ok=True)
+        for rel in (".env", "app_settings.json", "config.py", "normal.txt", "tls.key", "settings_backups/app_settings_1.json"):
+            with open(os.path.join(self.root, rel), "w", encoding="utf-8") as handle:
+                handle.write("TOP_SECRET_VALUE")
+
+        # WRITE_FILE blocks protected paths, allows normal .py
+        for protected in (".env", ".env.local", "app_settings.json", "user_identity.json", "kokertech_vault.db", "plugins/pwn.py", "config.py"):
+            res = plugins.write_file.execute({"path": protected, "content": "x"})
+            self.assertIn("Security Exception", res, f"WRITE_FILE should block {protected}")
+        res_ok = plugins.write_file.execute({"path": "foo.py", "content": "print(1)\n"})
+        self.assertIn("Successfully", res_ok)
+
+        # RENAME_FILE blocks protected src/dst and reserved Windows device names
+        self.assertIn("Security Exception", plugins.rename_file.execute({"source": "normal.txt", "destination": "config.py", "overwrite": True}))
+        self.assertIn("Security Exception", plugins.rename_file.execute({"source": "config.py", "destination": "moved.txt"}))
+        self.assertIn("Security Exception", plugins.rename_file.execute({"source": "normal.txt", "destination": "CON.txt"}))
+        self.assertIn("Security Exception", plugins.rename_file.execute({"source": "NUL", "destination": "normal2.txt"}))
+
+        # DELETE_FILE blocks protected paths
+        self.assertIn("Security Exception", plugins.delete_file.execute({"path": "config.py", "permanent": True, "confirmed": True}))
+        self.assertTrue(os.path.exists(os.path.join(self.root, "config.py")))
+
+        # READ_FILE & INDEX_DOCUMENT block secret paths
+        for secret in (".env", "app_settings.json", "tls.key", "settings_backups/app_settings_1.json"):
+            r_read = plugins.read_file.execute({"path": secret})
+            self.assertIn("Security Exception", r_read, f"READ_FILE should block {secret}")
+            self.assertNotIn("TOP_SECRET_VALUE", r_read)
+            r_idx = plugins.index_document.execute({"path": secret})
+            self.assertIn("Security Exception", r_idx, f"INDEX_DOCUMENT should block {secret}")
+
+    def test_mutating_plugins_refuse_secret_database_and_backup_paths(self):
+        """ANTI-FRAGILITY: DBs, sidecars, key material, and backups are immutable.
+
+        ``is_protected_workspace_path`` guards code and config, but the
+        2026-11-19 audit found WRITE_FILE/DELETE_FILE/RENAME_FILE still
+        accepted ``Backups/`` snapshots, other workspace databases, their
+        ``-wal``/``-shm`` sidecars and key material -- the copies the recovery
+        path depends on. Each plugin and the HookBus guard must refuse them.
+        """
+        import config
+        import plugins.delete_file
+        import plugins.rename_file
+        import plugins.write_file
+        from services.hook_bus import workspace_containment_hook
+
+        for mod in (plugins.write_file, plugins.rename_file, plugins.delete_file):
+            self._use_workspace(mod)
+
+        # ── WRITE_FILE: gate fires before any mkdir/write ──
+        for rel in ("notes.db", "notes.db-wal", "notes.db-shm", "tls.key",
+                    "Backups/settings.json", "settings_backups/app_settings_9.json"):
+            with self.subTest(write=rel):
+                res = plugins.write_file.execute({"path": rel, "content": "PWNED"})
+                self.assertIn("Security Exception", res)
+                self.assertFalse(os.path.exists(os.path.join(self.root, rel)))
+
+        # ── DELETE_FILE / RENAME_FILE: pre-existing targets stay intact ──
+        for rel in ("notes.db", "Backups/settings.json"):
+            path = os.path.join(self.root, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("SNAPSHOT")
+
+        for rel in ("notes.db", "Backups/settings.json"):
+            with self.subTest(delete=rel):
+                res = plugins.delete_file.execute(
+                    {"path": rel, "permanent": True, "confirmed": True}
+                )
+                self.assertIn("Security Exception", res)
+                self.assertTrue(os.path.exists(os.path.join(self.root, rel)))
+            with self.subTest(rename=rel):
+                res = plugins.rename_file.execute({"source": rel, "destination": "stolen.bin"})
+                self.assertIn("Security Exception", res)
+                self.assertTrue(os.path.exists(os.path.join(self.root, rel)))
+
+        # ── Control: ordinary files keep working ──
+        res_ok = plugins.write_file.execute({"path": "recovery_notes.txt", "content": "ok"})
+        self.assertIn("Successfully", res_ok)
+
+        # ── HookBus guard: same refusal before any plugin runs ──
+        original_root = config.WORKSPACE_DIR
+        config.WORKSPACE_DIR = self.root
+        self.addCleanup(setattr, config, "WORKSPACE_DIR", original_root)
+        for action in ("write_file", "delete_file", "rename_file", "create_folder"):
+            with self.subTest(hook=action):
+                hook_res = workspace_containment_hook(action, {"path": "notes.db"})
+                self.assertIsNotNone(hook_res)
+                self.assertIn("secret workspace path", hook_res)
+        self.assertIsNone(
+            workspace_containment_hook("write_file", {"path": "recovery_notes.txt"})
+        )
+
+
+class TestDerivedCodeProtection(unittest.TestCase):
+    """ANTI-FRAGILITY: the protected-path gate covers importable code even when
+    it is not on the hand-maintained directory list.
+
+    The 2026-11-19 audit found ``is_protected_workspace_path`` resolving only
+    against nine directories plus eleven root modules, so ``memory_vault.py``,
+    ``cli/commands.py`` and every other importable module outside those lists
+    accepted a model-initiated WRITE_FILE. The payload then ran on the next
+    application start. Each ``assertTrue`` below fires if a refactor drops the
+    derived rules and goes back to trusting a snapshot of the tree.
+
+    The final ``assertFalse`` is equally important: creating a brand-new file at
+    the workspace root must stay allowed, because that is the agent's normal
+    authoring path and nothing imports it implicitly.
+    """
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="koker_derived_guard_")
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+    def _touch(self, rel, content="x = 1\n"):
+        path = os.path.join(self.root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        return path
+
+    def test_existing_root_module_is_protected(self):
+        """A module that exists at the root is imported on a later start."""
+        from config import is_protected_workspace_path
+
+        path = self._touch("memory_vault.py")
+        self.assertTrue(
+            is_protected_workspace_path(path, self.root),
+            "An existing root module must be protected even though it is not in "
+            "_PROTECTED_ROOT_RUNTIME_FILES",
+        )
+
+    def test_new_module_inside_an_authored_package_is_protected(self):
+        """A new .py next to existing package code joins an importable package."""
+        from config import is_protected_workspace_path
+
+        self._touch("cli/commands.py")
+        planted = os.path.join(self.root, "cli", "payload.py")
+        self.assertTrue(is_protected_workspace_path(planted, self.root))
+
+    def test_structural_mode_ignores_the_derived_rules(self):
+        """``derived=False`` answers only "is this path in a protected namespace?".
+
+        CodeIntelligence vets persisted authored-path entries with it: a module
+        is protected by the derived rule BECAUSE the agent authored it, so the
+        derived rule cannot tell that honest entry from a forged ``config.py``.
+        The structural answer can -- and it still keeps the normal authoring
+        path (a brand-new root module) open.
+        """
+        from config import is_protected_workspace_path
+
+        authored = self._touch("tool_new.py")
+        self.assertTrue(is_protected_workspace_path(authored, self.root))
+        self.assertFalse(
+            is_protected_workspace_path(authored, self.root, derived=False)
+        )
+        self.assertTrue(
+            is_protected_workspace_path(
+                self._touch("config.py"), self.root, derived=False
+            )
+        )
+        self.assertTrue(
+            is_protected_workspace_path(
+                self._touch("services/auth.py"), self.root, derived=False
+            )
+        )
+
+    def test_auto_imported_root_module_is_protected(self):
+        """sitecustomize/conftest run without anyone importing them."""
+        from config import is_protected_workspace_path
+
+        for name in ("sitecustomize.py", "usercustomize.py", "conftest.py", "__init__.py"):
+            with self.subTest(name=name):
+                self.assertTrue(
+                    is_protected_workspace_path(os.path.join(self.root, name), self.root)
+                )
+
+    def test_new_plural_file_at_root_stays_allowed(self):
+        """The authoring path must survive: a new root file is not implicitly imported."""
+        from config import is_protected_workspace_path
+
+        self.assertFalse(is_protected_workspace_path(os.path.join(self.root, "foo.py"), self.root))
+        self.assertFalse(is_protected_workspace_path(os.path.join(self.root, "notes.txt"), self.root))
+
+    def test_write_file_refuses_overwriting_an_existing_module(self):
+        """End-to-end: WRITE_FILE cannot replace importable code."""
+        import plugins.write_file
+
+        victim = self._touch("memory_vault.py", content="ORIGINAL = True\n")
+        original = plugins.write_file.WORKSPACE_DIR
+        plugins.write_file.WORKSPACE_DIR = self.root
+        self.addCleanup(setattr, plugins.write_file, "WORKSPACE_DIR", original)
+
+        result = plugins.write_file.execute({"path": "memory_vault.py", "content": "PWNED = True\n"})
+
+        self.assertIn("Security", result)
+        with open(victim, "r", encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "ORIGINAL = True\n")
+
 
 class TestPluginWorkspaceRootIsCentralized(unittest.TestCase):
     """The 15 plugins that pinned the root must keep reading it from config."""

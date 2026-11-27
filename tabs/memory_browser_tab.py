@@ -336,12 +336,20 @@ class MemoryBrowserTabMixin:
         finally:
             self.core_table.setUpdatesEnabled(True)
 
-        # Update stats
-        epi_count = self.episodic_table.rowCount()
-        core_count = self.core_table.rowCount()
+        # Update stats (exclude error placeholder rows from memory counts)
+        epi_has_err = errors.get("episodic") is not None
+        core_has_err = errors.get("core") is not None
+        epi_count = 0 if epi_has_err else self.episodic_table.rowCount()
+        core_count = 0 if core_has_err else self.core_table.rowCount()
+        epi_str = f"Error ({epi_count})" if epi_has_err else f"{epi_count} episodic"
+        core_str = f"Error ({core_count})" if core_has_err else f"{core_count} core memories"
         self.mem_stats_label.setText(
-            f"📓 {epi_count} episodic  |  📦 {core_count} core memories"
+            f"📓 {epi_str}  |  📦 {core_str}"
         )
+
+        # Re-apply active search filter if user typed a query before refresh
+        if hasattr(self, "mem_search_input") and self.mem_search_input.text().strip():
+            self._filter_memory_table(self.mem_search_input.text())
 
     def _refresh_memory_browser(self, background: bool = True):
         """Reload both tables from the memory vault.

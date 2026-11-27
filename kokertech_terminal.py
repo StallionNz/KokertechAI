@@ -10,6 +10,10 @@ import sys
 import time
 from datetime import datetime
 
+from utils.tls_guard import reserve_pyarrow_tls_slots
+
+reserve_pyarrow_tls_slots()
+
 from ai_base import get_provider
 from config import CONFIG
 from logging_config import get_logger
@@ -17,8 +21,25 @@ from logging_config import get_logger
 logger = get_logger(name="KokertechCLI")
 
 
+def _slash_completer(text: str, state: int):
+    """Readline tab-completer for registered CLI slash commands."""
+    if not text.startswith("/"):
+        return None
+    try:
+        from cli.commands import _ALIASES, _HANDLERS
+        candidates = sorted(
+            set(_HANDLERS.keys())
+            | {a if a.startswith("/") else f"/{a}" for a in _ALIASES.keys()}
+            | {"/tab"}
+        )
+    except Exception:  # noqa: BLE001 — slash-command completion probe fallback
+        candidates = ["/help", "/exit", "/quit", "/clear", "/rag"]
+    matches = [c for c in candidates if c.startswith(text.lower())]
+    return matches[state] if state < len(matches) else None
+
+
 def _setup_readline():
-    """Enable readline for history navigation (up/down arrows)."""
+    """Enable readline for history navigation (up/down arrows) and slash completion."""
     try:
         import readline
     except ImportError:
@@ -27,6 +48,17 @@ def _setup_readline():
         except ImportError:
             readline = None
     if readline is not None:
+        try:
+            if hasattr(readline, "get_completer_delims") and hasattr(readline, "set_completer_delims"):
+                delims = readline.get_completer_delims()
+                if isinstance(delims, str):
+                    readline.set_completer_delims(delims.replace("/", ""))
+            if hasattr(readline, "set_completer"):
+                readline.set_completer(_slash_completer)
+            if hasattr(readline, "parse_and_bind"):
+                readline.parse_and_bind("tab: complete")
+        except (OSError, AttributeError, ValueError, RuntimeError) as e:
+            logger.debug(f"CLI readline completer unavailable: {e}")
         try:
             histfile = os.path.expanduser("~/.kokertech_cli_history")
             if os.path.exists(histfile):
@@ -71,7 +103,7 @@ def _auto_resume(context: dict):
             console.print(f"[system]Found previous session '{last.get('name')}' ({len(last['chat_history'])} messages). Resuming...[/system]")
             context["session_name"] = last.get("name", "default")
             context["chat_history"] = list(last.get("chat_history", []))
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — auto-resume read fallback (logged)
         logger.debug(f"Auto-resume skipped: {e}")
 
 
@@ -85,7 +117,7 @@ def _do_exit(context: dict):
             save_session(s_name, history)
             from cli.formatting import print_system
             print_system(f"Session saved as '{s_name}'.")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — session save on exit (data-loss warning)
         # REGRESSION GUARD: silent data loss is worse than a failed save.
         # The user must KNOW their session did not persist.
         logger.warning(f"Session save FAILED on exit (session may be lost): {e}")
@@ -96,7 +128,7 @@ def _init_raw_provider():
     try:
         provider = get_provider()
         return provider
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — raw provider init fallback
         logger.warning(f"Could not initialize raw provider: {e}")
         return None
 
@@ -109,7 +141,7 @@ def _process_with_controller(controller, text: str, context: dict):
         context.setdefault("chat_history", []).append({"role": "user", "content": text})
 
         def log_cb(msg: str):
-            if context.get("show_thinking", True):
+            if context.get("show_thinking", True) and not context.get("silent", False):
                 print_thinking(msg)
 
         res = controller.process_input(text, agent_type="Executive", log_callback=log_cb)
@@ -119,9 +151,10 @@ def _process_with_controller(controller, text: str, context: dict):
 
         elapsed = max(time.time() - t0, 0.001)
         tok_count = len(reply.split())
-        tps = tok_count / elapsed
-        print_token_footer(tok_count, elapsed, tps)
-    except Exception as e:
+        if not context.get("silent", False) and not context.get("compact", False):
+            print_token_footer(tokens_out=tok_count, elapsed_ms=int(elapsed * 1000))
+    except Exception as e:  # noqa: BLE001 — controller inference boundary prints error
+        logger.debug(f"Controller inference error: {e}", exc_info=True)
         print_error(f"Inference error: {e}")
 
 
@@ -134,11 +167,25 @@ def _process_raw(text: str, context: dict):
             print_error("No AI provider available.")
             return
         context.setdefault("chat_history", []).append({"role": "user", "content": text})
-        resp = provider.generate(text)
-        reply = resp if isinstance(resp, str) else str(resp)
+        if hasattr(provider, "generate") and callable(provider.generate):
+            resp = provider.generate(text)
+            reply = resp if isinstance(resp, str) else str(resp)
+        elif hasattr(provider, "chat_completion") and callable(provider.chat_completion):
+            resp = provider.chat_completion(messages=list(context["chat_history"]))
+            if isinstance(resp, dict):
+                if resp.get("error"):
+                    print_error(f"Provider error: {resp['error']}")
+                    return
+                reply = str(resp.get("content") or "")
+            else:
+                reply = str(resp)
+        else:
+            print_error("Provider does not support generate or chat_completion.")
+            return
         context["chat_history"].append({"role": "assistant", "content": reply})
         print_response(reply)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — raw provider boundary prints error
+        logger.debug(f"Raw provider error: {e}", exc_info=True)
         print_error(f"Raw provider error: {e}")
 
 
@@ -188,13 +235,16 @@ def run_cli_command(command_str: str, context: dict) -> None:
     from cli.commands import dispatch
 
     if command_str.startswith("/") or command_str.startswith("<<RAG:"):
-        dispatch(command_str, context)
-        return
-
-    should_skip, transformed = handle_slash_command(command_str)
-    if should_skip:
-        return
-    actual_input = transformed or command_str
+        should_skip = dispatch(command_str, context)
+        pending = context.pop("pending_input", None)
+        if not pending or context.get("should_exit", False):
+            return
+        actual_input = pending
+    else:
+        should_skip, transformed = handle_slash_command(command_str)
+        if should_skip:
+            return
+        actual_input = transformed or command_str
 
     ctrl = context.get("_controller")
     if ctrl is not None:
@@ -281,14 +331,21 @@ def main():
             # First check if it's a CLI slash command
             if user_input.startswith("/") or user_input.startswith("<<RAG:"):
                 should_skip = dispatch(user_input, context)
-                if should_skip or context.get("should_exit", False):
+                pending = context.pop("pending_input", None)
+                if pending and not context.get("should_exit", False):
+                    actual_input = pending
+                elif should_skip or context.get("should_exit", False):
                     continue
-
-            # Also check fallback handle_slash_command if needed
-            should_skip, transformed = handle_slash_command(user_input)
-            if should_skip:
-                continue
-            actual_input = transformed or user_input
+                else:
+                    should_skip, transformed = handle_slash_command(user_input)
+                    if should_skip:
+                        continue
+                    actual_input = transformed or user_input
+            else:
+                should_skip, transformed = handle_slash_command(user_input)
+                if should_skip:
+                    continue
+                actual_input = transformed or user_input
 
             # Send to controller
             ctrl = context.get("_controller")
@@ -300,8 +357,9 @@ def main():
         except (KeyboardInterrupt, EOFError):
             print("\n")
             break
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — REPL loop boundary keeps the terminal alive
             from cli.formatting import print_error
+            logger.warning(f"Terminal REPL error: {e}", exc_info=True)
             print_error(f"Unexpected error: {e}")
 
     _do_exit(context)

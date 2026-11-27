@@ -158,7 +158,7 @@ class TestPiperTTSBackend(unittest.TestCase):
         mock_voice.synthesize.return_value = [mock_chunk]
         mock_get_voice.return_value = mock_voice
 
-        wav_bytes = synthesize_text_to_wav("Hello from Jarvis.")
+        wav_bytes = synthesize_text_to_wav("Hello from KokertechAI.")
         assert wav_bytes is not None
         assert wav_bytes[:4] == b"RIFF"
         assert b"WAVE" in wav_bytes[:16]

@@ -23,7 +23,6 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import pytest
 
 import plugin_registry
 from plugin_registry import PluginRegistry, PluginSchema, SchemaError
@@ -425,7 +424,7 @@ class TestRealRegistryAllPluginsValidate(unittest.TestCase):
 def test_all_plugins_with_schema_have_valid_schema_types():
     """Original courtesy test (kept verbatim). Iterates real registry."""
     reg = plugin_registry.registry
-    for cmd, meta in reg.metadata.items():
+    for _cmd, meta in reg.metadata.items():
         if "schema" not in meta:
             continue
         raw = meta["schema"]

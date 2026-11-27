@@ -225,8 +225,26 @@ class GraphLayoutWorker(QThread):
                 db_path = os.path.join(WORKSPACE_DIR, "kokertech_vault.db")
 
             if os.path.isfile(db_path):
+                import contextlib
                 import memory_vault
-                with memory_vault.get_conn() as conn:
+
+                @contextlib.contextmanager
+                def _layout_conn():
+                    # Honour an explicit db_path that differs from the vault's
+                    # active DB_PATH (previously ignored: always read the pool DB).
+                    vault_path = getattr(memory_vault, "DB_PATH", None)
+                    same = bool(vault_path) and os.path.abspath(str(vault_path)) == os.path.abspath(db_path)
+                    if self.db_path and not same:
+                        direct = sqlite3.connect(db_path, timeout=15.0)
+                        try:
+                            yield direct
+                        finally:
+                            direct.close()
+                    else:
+                        with memory_vault.get_conn() as pooled:
+                            yield pooled
+
+                with _layout_conn() as conn:
                     cursor = conn.execute("SELECT id, content, node_type FROM core_memories")
                     ids: list[int] = []
                     for row in cursor.fetchall():
@@ -528,6 +546,15 @@ class EdgeItem(QGraphicsLineItem):
 # 5. NodeGraphicsItem — QGraphicsRectItem representing a memory node
 # =========================================================================
 
+def _is_qt_item_alive(item) -> bool:
+    """Return False if the underlying C++ QGraphicsItem was destroyed (e.g. by scene.clear())."""
+    try:
+        item.scene()
+        return True
+    except RuntimeError:
+        return False
+
+
 class NodeGraphicsItem(QGraphicsRectItem):
     """A rectangular node in the knowledge graph with callbacks for
     click, edit, delete, expand, link, and drag."""
@@ -582,7 +609,8 @@ class NodeGraphicsItem(QGraphicsRectItem):
             self._dragging = False
             if self._inspect_callback:
                 self._inspect_callback(self.node_id, self.type_label, self.content)
-            super().mousePressEvent(event)
+            if _is_qt_item_alive(self):
+                super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:
         """Track dragging for position callback."""
@@ -596,7 +624,8 @@ class NodeGraphicsItem(QGraphicsRectItem):
             cy = self.rect().center().y() + self.pos().y()
             self._pos_callback(self.node_id, cx, cy)
             self._dragging = False
-        super().mouseReleaseEvent(event)
+        if _is_qt_item_alive(self):
+            super().mouseReleaseEvent(event)
 
 
 # =========================================================================
@@ -665,7 +694,8 @@ class ClusterRegionItem(QGraphicsRectItem):
         """Fire the click callback on double-click."""
         if self._click_callback is not None:
             self._click_callback(self.type_name)
-        super().mouseDoubleClickEvent(event)
+        if _is_qt_item_alive(self):
+            super().mouseDoubleClickEvent(event)
 
     def mousePressEvent(self, event) -> None:
         """Toggle selection on left-click; right-click passes through."""

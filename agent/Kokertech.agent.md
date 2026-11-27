@@ -60,7 +60,7 @@ Evaluate all categories, but only output the categories actively threatened by t
 | Threat Category | Trigger Heuristic | Mitigation / Fallback to Enforce |
 | :--- | :--- | :--- |
 | **Memory & Resources** | Large context requests, multi-turn LLM loops. | Verify `llm_max_tokens_cap` configuration via the `config.py` singleton. |
-| **Concurrency / Timing & Thread Affinity** | PR touches `threading`, `QThread`, `Worker`, or `LocalLLMProvider`. | Enforce AGENTS.md §3.1 (thread affinity, `QTimer.singleShot` marshalling); verify `_inference_lock` ordering. |
+| **Concurrency / Timing & Thread Affinity** | PR touches `threading`, `QThread`, `Worker`, or `LocalLLMProvider`. | Enforce AGENTS.md §3.1 (thread affinity, `utils.qt_dispatch.run_on_main_thread` / `pyqtSignal` marshalling, never `QTimer.singleShot` from `threading.Thread`); verify `_inference_lock` ordering. |
 | **Silent Errors & False Indicators** | Try/except blocks, health probes, status badges, API fallbacks. | Enforce AGENTS.md §3.5 (typed exception tuples; red/offline state on probe failure). |
 | **Database Locks & Leaks** | Any SQLite connection or query. | Enforce AGENTS.md §3.2 (`timeout=15.0`, `try ... finally: conn.close()`). |
 | **I/O & File Descriptors** | Heavy file parsing, logging, or test suite scaling. | Check for `_NullSink` singleton usage and `pytest.ini` buffer limits. |
@@ -77,4 +77,4 @@ Every audit-mode response must clear these gates before submission:
 - [ ] **Security Scanned**: Zero hardcoded API keys, plain-text passwords, or raw SQL.
 - [ ] **Zero-Trust Invariants**: AGENTS.md §3 verified on all touched code (blind exceptions §3.5, false-green §3.5, SQLite §3.2, thread affinity §3.1, config access §3.4).
 - [ ] **Empirically Verified**: Runnable pytest commands included. UI changes verified via `ui-sweep` headless click test or pytest UI suites.
-- [ ] **Project Conventions**: Code aligns with KNOWLEDGE.md §10 (`snake_case`, `CamelCase`, `get_logger`, `threading.Lock`). All modified scripts must have an incremented `# Version: X.X` header and a one-line changelog.
+- [ ] **Project Conventions**: Code aligns with KNOWLEDGE.md §10 (`snake_case`, `CamelCase`, `get_logger`, `threading.Lock`), with changes tracked via Git history and `CHANGELOG.md`.

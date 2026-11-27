@@ -91,8 +91,12 @@ class TestConnectionClosure(unittest.TestCase):
 
         mock_self = MagicMock()
         mock_self._rlhf_get_bias_data.return_value = ([], {})
+        # Bind the real loader: MagicMock would replace it and never touch SQLite.
+        mock_self._load_rlhf_history_data = (
+            RLHFTrainerTabMixin._load_rlhf_history_data.__get__(mock_self)
+        )
         with patch("sqlite3.connect", return_value=mock_conn) as mock_connect:
-            RLHFTrainerTabMixin.load_rlhf_history(mock_self)
+            RLHFTrainerTabMixin.load_rlhf_history(mock_self, background=False)
             mock_connect.assert_called_once()
             self.assertEqual(mock_connect.call_args[1].get("timeout"), 15.0)
             mock_conn.close.assert_called_once()
@@ -188,8 +192,11 @@ class TestConnectionClosure(unittest.TestCase):
         mock_conn.execute.side_effect = sqlite3.OperationalError("query failed")
         mock_self = MagicMock()
         mock_self._rlhf_get_bias_data.return_value = ([], {})
+        mock_self._load_rlhf_history_data = (
+            RLHFTrainerTabMixin._load_rlhf_history_data.__get__(mock_self)
+        )
         with patch("sqlite3.connect", return_value=mock_conn):
-            RLHFTrainerTabMixin.load_rlhf_history(mock_self)
+            RLHFTrainerTabMixin.load_rlhf_history(mock_self, background=False)
             mock_conn.close.assert_called_once()
 
     def test_scheduled_actions_tab_ensure_table_closes_on_error(self):

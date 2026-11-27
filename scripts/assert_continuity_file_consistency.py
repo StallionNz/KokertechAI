@@ -526,8 +526,8 @@ def main(argv=None):
     argv = argv if argv is not None else sys.argv[1:]
     try:
         sys.stdout.reconfigure(encoding="utf-8")
-        # silent-catch audit: intentional — console reconfigure is best-effort and runs before logging setup.
     except (AttributeError, ValueError):
+        # silent-catch audit: intentional — console reconfigure is best-effort and runs before logging setup.
         pass
 
     verbose = "--verbose" in argv

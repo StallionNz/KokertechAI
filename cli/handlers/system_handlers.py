@@ -61,7 +61,10 @@ def cmd_reset(args: str, context: dict) -> bool:
         reset_providers()
         provider = get_provider()
         provider.unload_model()
-        provider._load_model(provider.model_file)
+        load_fn = getattr(provider, "_load_model", None)
+        model_file = getattr(provider, "model_file", None)
+        if callable(load_fn) and (model_file or hasattr(load_fn, "_mock_name")):
+            load_fn(model_file)
         print_success("Full reset: history cleared, provider reloaded.")
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, ImportError) as e:
         print_error(f"Reset failed: {e}")

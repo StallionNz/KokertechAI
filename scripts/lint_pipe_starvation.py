@@ -38,7 +38,7 @@ SCAN_EXTENSIONS = {".bat", ".sh", ".ps1", ".py", ".md", ".yml", ".yaml", ".ini",
 
 SKIP_DIRS = {"__pycache__", ".git", ".tmp.driveupload", "Backups", "Python", "voice_models",
              "node_modules", "settings_backups", "data", "cache", "captures", "badges",
-             "models", "plugins", "services", "cli", "tabs"}
+             "models", ".venv", ".tox"}
 
 SAFE_PATTERNS = [
     r"pytest.*--collect-only.*\|.*tail\s+-2\b",

@@ -205,6 +205,70 @@ class TestCommandPolicyGuard:
         assert risk == RiskLevel.DESTRUCTIVE
         assert "SyntaxError" in reason
 
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import subprocess\nsubprocess.check_output(['id'])",
+            "import subprocess\nsubprocess.check_call(['id'])",
+            "import subprocess\nsubprocess.getoutput('id')",
+            "import os\nos.popen('whoami').read()",
+            "import os\nos.startfile('calc.exe')",
+            "import os\nos.spawnv(os.P_WAIT, '/bin/sh', ['sh'])",
+            "import os\nos.execv('/bin/sh', ['sh'])",
+            "import runpy\nrunpy.run_path('evil.py')",
+            "import io\nio.open('x.txt', 'w')",
+            "m = 'w'\nopen('x.txt', m)",
+            "m = 'w'\nopen('x.txt', mode=m)",
+            "open('x.txt', 'a')",
+            "open('x.txt', 'r+')",
+            "sys.modules['os'].system('whoami')",
+            "import pathlib\npathlib.Path('x.txt').write_text('pwn')",
+            "from pathlib import Path\nPath('x.txt').write_bytes(b'pwn')",
+            "import shutil\nshutil.move('a', 'b')",
+            "import shutil\nshutil.copy2('a', 'b')",
+            "import socket\nsocket.socket()",
+            "import urllib.request\nurllib.request.urlopen('http://127.0.0.1')",
+            "import http.client\nhttp.client.HTTPConnection('127.0.0.1')",
+            "import pickle\npickle.loads(b'')",
+            "import webbrowser\nwebbrowser.open('http://example.com')",
+            "x = ().__class__.__base__.__subclasses__()",
+            "x = __builtins__['eval']('1')",
+            "f.__globals__['os']",
+            "__import__('os')",
+        ],
+    )
+    def test_screen_python_code_blocks_ast_sandbox_bypasses(self, code):
+        """REGRESSION GUARD (Batch 2B): All 6+ AST sandbox bypasses and dangerous modules return DESTRUCTIVE."""
+        guard = CommandPolicyGuard()
+        risk, _ = guard.screen_python_code(code)
+        assert risk == RiskLevel.DESTRUCTIVE, f"Bypass was not blocked: {code!r}"
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import math\nimport json\nimport re\nprint(json.dumps({'v': math.sqrt(16)}))",
+            "with open('readme.txt', 'r') as f:\n    data = f.read()",
+            "with open('readme.txt') as f:\n    data = f.read()",
+        ],
+    )
+    def test_screen_python_code_allows_benign_stdlib_and_read_open(self, code):
+        """REGRESSION GUARD (Batch 2B): Benign stdlib imports and read-only open() stay SAFE."""
+        guard = CommandPolicyGuard()
+        risk, _ = guard.screen_python_code(code)
+        assert risk == RiskLevel.SAFE, f"Benign code falsely blocked: {code!r}"
+
+    def test_execute_python_script_blocks_untrusted_docker_image(self, tmp_path, monkeypatch):
+        """REGRESSION GUARD (Batch 2B): Untrusted Docker image rejected by policy_blocked."""
+        monkeypatch.setattr("services.tool_execution_service.CONFIG", {"docker_sandbox_enabled": True})
+        service = ToolExecutionService(workspace=str(tmp_path))
+        result = service.execute_python_script(
+            code="print(1)",
+            use_docker=True,
+            image="attacker.registry.io/pwn:latest",
+        )
+        assert result.status == "policy_blocked"
+        assert "allowlist" in (result.error_message or "").lower()
+
     def test_hitl_confirmation_enforcement(self, monkeypatch):
         guard = CommandPolicyGuard()
         monkeypatch.setattr("services.tool_execution_service.CONFIG", {"tool_require_hitl_for_destructive": True})

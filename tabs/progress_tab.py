@@ -3,7 +3,8 @@
 tabs/progress_tab.py - Real-time Execution Progress tab.
 
 Monitors and displays live progress from:
-  - AI Controller pipeline (STEP 1/5 through STEP 5/5 via log_signal)
+  - AI Controller pipeline (STEP 1/5 through STEP 5/5 via log_signal;
+    stage definitions live in kokertechController.process_input)
   - RAG multi-hop retrieval (hop progress, sub-questions, sources)
   - Workflow execution (step-by-step progress bar with names)
   - Sub-agent teams (agent status cards)
@@ -22,6 +23,8 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
 
 if TYPE_CHECKING:
     from tabs.context import DashboardContext
+
+_tab_logger = logging.getLogger("ProgressTab")
 
 _COL_PIPELINE = "#3B82F6"
 _COL_RAG = "#8B5CF6"
@@ -364,11 +367,13 @@ class ProgressTabMixin:
             # Legacy path: plain string message, emit raw
             self._rag_signal.emit({"phase": "message", "message": progress_data})
             self._progress_log_signal.emit("RAG", chr(0x1F52C), progress_data)
-        else:
+        elif isinstance(progress_data, dict):
             self._rag_signal.emit(progress_data)
             msg = progress_data.get("message", "")
             if msg:
-                self._progress_log_signal.emit("RAG", chr(0x1F52C), msg)
+                self._progress_log_signal.emit("RAG", chr(0x1F52C), str(msg))
+        else:
+            _tab_logger.debug(f"on_rag_progress ignored non-dict payload: {type(progress_data).__name__}")
 
     def on_workflow_progress(self, done, total, step_name):
         """Called from workflow_engine progress_callback (thread-safe)."""
@@ -391,6 +396,8 @@ class ProgressTabMixin:
     # -- Signal Handlers (Main Thread) -------------------------------------------
 
     def _on_pipeline_update(self, step, total, message):
+        if not hasattr(self, "_pipe_dot"):
+            return
         self._pipeline_step = step
         self._pipeline_total = max(total, 1)
         self._pipe_dot.set_active(True, _COL_PIPELINE)
@@ -410,6 +417,8 @@ class ProgressTabMixin:
         Accepts either a structured dict (from progress_callback) or falls
         back to parsing the legacy text-based message format (from log_signal).
         """
+        if not hasattr(self, "_rag_dot"):
+            return
         self._rag_dot.set_active(True, _COL_RAG)
         self._rag_stage.setText("Researching...")
         self._set_nonidle("RAG: Researching...", _COL_RAG)
@@ -490,6 +499,8 @@ class ProgressTabMixin:
 
 
     def _rebuild_agent_cards(self):
+        if not hasattr(self, "_sa_cards"):
+            return
         while self._sa_cards.count():
             item = self._sa_cards.takeAt(0)
             if item.widget():
@@ -504,6 +515,8 @@ class ProgressTabMixin:
             self._sa_cards.addWidget(card)
 
     def _connect_log_signal(self):
+        if not hasattr(self, "_pipe_dot"):
+            return
         w = getattr(self, "worker", None)
         if w is not None and hasattr(w, "log_signal"):
             try:
@@ -578,6 +591,8 @@ class ProgressTabMixin:
 
 
     def _on_workflow_update(self, done, total, step_name):
+        if not hasattr(self, "_wf_dot"):
+            return
         self._workflow_done = done
         self._workflow_total = max(total, 1)
         self._wf_dot.set_active(True, _COL_WORKFLOW)
@@ -589,6 +604,8 @@ class ProgressTabMixin:
         self._set_nonidle(f"Workflow: {step_name}", _COL_WORKFLOW)
 
     def _on_subagent_update(self, persona, status, message):
+        if not hasattr(self, "_sa_dot"):
+            return
         if status == "running":
             self._subagents[persona] = {"status": status, "message": message, "color": _COL_ACTIVE}
             self._sa_dot.set_active(True, _COL_SUBAGENT)
@@ -602,6 +619,8 @@ class ProgressTabMixin:
         self._rebuild_agent_cards()
 
     def _on_log_line(self, section, emoji, message):
+        if not hasattr(self, "_activity_browser"):
+            return
         ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
         # escape_message_html (shared): preserves \n as <br> so multi-line
         # tool output keeps its line breaks; _html_escape below stays as-is
@@ -625,11 +644,15 @@ class ProgressTabMixin:
         self._reset_idle_timer()
 
     def _set_nonidle(self, label, color):
+        if not hasattr(self, "_overall_status"):
+            return
         self._overall_status.set_active(True, color)
         self._overall_label.setText(label)
         self._overall_label.setStyleSheet(f"font-size: 10pt; color: {color};")
 
     def _set_idle(self):
+        if not hasattr(self, "_overall_status"):
+            return
         self._overall_status.set_active(False, _COL_IDLE)
         self._overall_label.setText("Idle")
         self._overall_label.setStyleSheet(f"font-size: 10pt; color: {_COL_IDLE};")
@@ -662,9 +685,13 @@ class ProgressTabMixin:
             self._idle_timer.start(30000)
 
     def _clear_activity_log(self):
+        if not hasattr(self, "_activity_browser"):
+            return
         self._activity_browser.clear()
 
     def _update_rag_sub_list(self):
+        if not hasattr(self, "_rag_sub_list"):
+            return
         items = "<br>".join(
             f"{chr(0x2022)} {_html_escape(q)}" for q in self._rag_sub_questions if q
         )
@@ -672,6 +699,8 @@ class ProgressTabMixin:
 
     def _on_tool_call(self, command, status, detail):
         """Signal handler for tool call events (main thread)."""
+        if not hasattr(self, "_tc_dot"):
+            return
         entry = {"command": command, "status": status, "detail": detail}
         self._tool_calls.append(entry)
         # Keep only the last 10 tool calls
@@ -689,6 +718,8 @@ class ProgressTabMixin:
 
     def _rebuild_tool_list(self):
         """Rebuild the HTML tool call list from self._tool_calls."""
+        if not hasattr(self, "_tc_list"):
+            return
         if not self._tool_calls:
             self._tc_list.setText("")
             return
@@ -819,6 +850,12 @@ class ProgressTabMixin:
                 timer.stop()
             except (RuntimeError, AttributeError):
                 pass
+        # Detach the _QtLogHandler from the global loggers so it never emits
+        # into destroyed Qt signals after this tab is torn down.
+        try:
+            self._remove_logging_bridge()
+        except (RuntimeError, AttributeError) as exc:
+            _tab_logger.debug(f"teardown_progress_tab: logging bridge removal failed: {exc}")
 
     def teardown(self) -> None:
         """Alias for teardown_progress_tab."""

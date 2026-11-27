@@ -62,10 +62,13 @@ class _LevelFilteredLogger:
                 return f"{message} {' '.join(str(a) for a in args)}"
         return message
 
-    def debug(self, message, *args):
+    def debug(self, message, *args, exc_info=None):
         if self._should_log("debug"):
             formatted = self._format_msg(message, args)
-            self._inner.info(f"[DEBUG] {formatted}")
+            if exc_info is None:
+                self._inner.info(f"[DEBUG] {formatted}")
+            else:
+                self._inner.info(f"[DEBUG] {formatted}", exc_info)
 
     def info(self, message, *args):
         if self._should_log("info"):
@@ -78,10 +81,13 @@ class _LevelFilteredLogger:
             formatted = self._format_msg(message, args)
             self._inner.ok(formatted)
 
-    def warning(self, message, *args):
+    def warning(self, message, *args, exc_info=None):
         if self._should_log("warning"):
             formatted = self._format_msg(message, args)
-            self._inner.warning(formatted)
+            if exc_info is None:
+                self._inner.warning(formatted)
+            else:
+                self._inner.warning(formatted, exc_info)
 
     def error(self, message, *args, exc_info=None):
         if self._should_log("error"):

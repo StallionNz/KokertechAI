@@ -18,7 +18,9 @@ Returns:
     {"ok": false, "error": "..."} on error
 """
 
+import hmac
 import json
+import os
 import threading
 
 from logging_config import get_logger
@@ -50,6 +52,38 @@ _registered_webhooks = {}
 _registration_lock = threading.Lock()
 
 
+def _authorize_webhook_request(headers) -> tuple[bool, int, str]:
+    """Fail-closed bearer / X-API-Key authentication for webhook endpoints."""
+    from config import CONFIG
+
+    expected = str(CONFIG.get("web_api_token") or os.environ.get("KOKERTECH_WEB_TOKEN", "")).strip()
+    if not expected:
+        return (
+            False,
+            403,
+            "Forbidden: web_api_token or KOKERTECH_WEB_TOKEN must be configured for webhook endpoints",
+        )
+    auth_header = str(headers.get("Authorization", "")).strip()
+    if auth_header[:7].lower() == "bearer ":
+        token = auth_header[7:].strip()
+    else:
+        token = str(headers.get("X-API-Key", "")).strip()
+    if not token or not hmac.compare_digest(token, expected):
+        return (False, 401, "Unauthorized: invalid or missing bearer token")
+    return (True, 200, "")
+
+
+def _coerce_json_result(res):
+    """Return res if JSON-serializable, otherwise coerce via str(res)."""
+    if isinstance(res, (str, int, float, bool)) or res is None:
+        return res
+    try:
+        json.dumps(res)
+        return res
+    except (TypeError, ValueError, OverflowError):
+        return str(res)
+
+
 def register_all(flask_app):
     """Register webhook POST endpoints for all enabled plugins on the given Flask app.
 
@@ -72,6 +106,8 @@ def register_all(flask_app):
         _registered_webhooks.clear()
 
         for cmd in sorted(pr.plugins.keys()):
+            if str(cmd).upper() == "WEBHOOK":
+                continue
             if not pr.is_enabled(cmd):
                 continue
 
@@ -108,44 +144,40 @@ def _register_route(app, cmd, plugin_fn):
 
     wrapper_target = getattr(plugin_fn, "execute", plugin_fn) if (hasattr(plugin_fn, "execute") or callable(plugin_fn)) else (lambda: None)
 
-    @app.route(f"/webhook/{cmd}", methods=["POST"])
+    @app.route(f"/webhook/{cmd}", methods=["POST"], endpoint=f"webhook_{cmd}")
     @functools.wraps(wrapper_target)
     def _webhook_handler():
-        import os
-        import secrets
-        from config import CONFIG
         from flask import request, jsonify
         import plugin_registry
         pr = plugin_registry.registry
 
-        expected = str(CONFIG.get("web_api_token") or os.environ.get("KOKERTECH_WEB_TOKEN", "")).strip()
-        if expected:
-            auth_header = request.headers.get("Authorization", "").strip()
-            token = auth_header[7:].strip() if auth_header.startswith("Bearer ") else request.headers.get("X-API-Key", "").strip()
-            if not secrets.compare_digest(token, expected):
-                return jsonify({"ok": False, "error": "Unauthorized: invalid or missing bearer token"}), 401
+        authed, auth_status, auth_err = _authorize_webhook_request(request.headers)
+        if not authed:
+            return jsonify({"ok": False, "command": cmd, "error": auth_err}), auth_status
+
+        if str(cmd).upper() == "WEBHOOK":
+            return jsonify({"ok": False, "command": cmd, "error": "Recursive WEBHOOK invocation is forbidden"}), 403
 
         if not pr.is_enabled(cmd):
-            return jsonify({"ok": False, "error": f"Plugin '{cmd}' is disabled"}), 403
+            return jsonify({"ok": False, "command": cmd, "error": f"Plugin '{cmd}' is disabled"}), 403
+
+        raw_body = request.get_data() or b""
+        if not raw_body.strip():
+            payload = {}
+        else:
+            try:
+                payload = json.loads(raw_body.decode("utf-8"))
+            except (ValueError, TypeError, UnicodeDecodeError) as e:
+                return jsonify({"ok": False, "command": cmd, "error": f"Invalid JSON payload: {e}"}), 400
+        if not isinstance(payload, dict):
+            return jsonify({"ok": False, "command": cmd, "error": "JSON payload must be a dictionary"}), 400
 
         try:
-            payload = request.get_json(silent=True)
-            if payload is None:
-                payload = {}
-            if not isinstance(payload, dict):
-                return jsonify({"ok": False, "error": "JSON payload must be a dictionary"}), 400
-        except (ValueError, TypeError, KeyError) as e:
-            return jsonify({"ok": False, "error": f"Invalid JSON payload: {e}"}), 400
-
-        try:
-            fn = getattr(plugin_fn, "execute", plugin_fn) if (hasattr(plugin_fn, "execute") or callable(plugin_fn)) else None
-            if fn is None:
-                return jsonify({"ok": False, "error": f"Plugin '{cmd}' has no executable entrypoint"}), 500
-            result = fn(payload)
-            return jsonify({"ok": True, "result": str(result)})
+            result = pr.execute_command({**payload, "action": cmd})
+            return jsonify({"ok": True, "command": cmd, "result": _coerce_json_result(result)})
         except (OSError, ValueError, RuntimeError, TypeError, KeyError) as e:
             logger.error(f"Webhook /webhook/{cmd} execution failed: {e}")
-            return jsonify({"ok": False, "error": str(e)}), 500
+            return jsonify({"ok": False, "command": cmd, "error": str(e)}), 500
 
     # Store the endpoint name for discovery
     _webhook_handler.__webhook_cmd__ = cmd
@@ -214,6 +246,9 @@ def execute(intent_json):
     except ImportError:
         return "❌ Plugin registry not available"
 
+    if target == "WEBHOOK":
+        return "❌ Recursive WEBHOOK invocation is forbidden."
+
     if target not in pr.plugins:
         available = ", ".join(sorted(pr.plugins.keys()))
         return f"❌ Unknown plugin '{target}'. Available: {available}"
@@ -222,11 +257,7 @@ def execute(intent_json):
         return f"❌ Plugin '{target}' is disabled — enable it in the Plugins tab first"
 
     try:
-        plugin_obj = pr.plugins[target]
-        fn = getattr(plugin_obj, "execute", plugin_obj) if (hasattr(plugin_obj, "execute") or callable(plugin_obj)) else None
-        if fn is None:
-            return f"❌ Plugin '{target}' has no valid execute handler"
-        result = fn(payload)
+        result = pr.execute_command({**payload, "action": target})
         logger.info(f"WEBHOOK -> {target}: executed via AI command")
         return f"✅ Webhook triggered '{target}': {result}"
     except (OSError, ValueError, RuntimeError, TypeError, KeyError) as e:
@@ -259,49 +290,68 @@ def register_fastapi(fastapi_app):
 
     with _registration_lock:
         for cmd in sorted(pr.plugins.keys()):
+            if str(cmd).upper() == "WEBHOOK":
+                continue
             if not pr.is_enabled(cmd):
                 continue
 
-            plugin_fn = pr.plugins[cmd]
-
-            def _make_handler(command_name, func):
+            def _make_handler(command_name):
                 async def _handler(request: Request):
-                    import os
-                    import secrets
-                    from config import CONFIG
+                    authed, auth_status, auth_err = _authorize_webhook_request(request.headers)
+                    if not authed:
+                        return JSONResponse(
+                            {"ok": False, "command": command_name, "error": auth_err},
+                            status_code=auth_status,
+                        )
 
-                    expected = str(CONFIG.get("web_api_token") or os.environ.get("KOKERTECH_WEB_TOKEN", "")).strip()
-                    if expected:
-                        auth_header = request.headers.get("Authorization", "").strip()
-                        token = auth_header[7:].strip() if auth_header.startswith("Bearer ") else request.headers.get("X-API-Key", "").strip()
-                        if not secrets.compare_digest(token, expected):
-                            return JSONResponse({"ok": False, "error": "Unauthorized: invalid or missing bearer token"}, status_code=401)
+                    if str(command_name).upper() == "WEBHOOK":
+                        return JSONResponse(
+                            {"ok": False, "command": command_name, "error": "Recursive WEBHOOK invocation is forbidden"},
+                            status_code=403,
+                        )
 
                     if not pr.is_enabled(command_name):
-                        return JSONResponse({"ok": False, "error": f"Plugin '{command_name}' is disabled"}, status_code=403)
-                    try:
-                        payload = await request.json()
-                    except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
+                        return JSONResponse(
+                            {"ok": False, "command": command_name, "error": f"Plugin '{command_name}' is disabled"},
+                            status_code=403,
+                        )
+
+                    raw_body = await request.body()
+                    if not raw_body.strip():
                         payload = {}
+                    else:
+                        try:
+                            payload = json.loads(raw_body.decode("utf-8"))
+                        except (ValueError, UnicodeDecodeError) as exc:
+                            return JSONResponse(
+                                {"ok": False, "command": command_name, "error": f"Invalid JSON payload: {exc}"},
+                                status_code=400,
+                            )
+
+                    if not isinstance(payload, dict):
+                        return JSONResponse(
+                            {"ok": False, "command": command_name, "error": "JSON payload must be a dictionary"},
+                            status_code=400,
+                        )
 
                     try:
-                        fn = getattr(func, "execute", func)
-                        res = fn(payload)
-                        return JSONResponse({"ok": True, "command": command_name, "result": res})
+                        res = pr.execute_command({**payload, "action": command_name})
+                        return JSONResponse({"ok": True, "command": command_name, "result": _coerce_json_result(res)})
                     except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
+                        logger.error(f"Webhook /webhook/{command_name} execution failed: {exc}")
                         return JSONResponse({"ok": False, "command": command_name, "error": str(exc)}, status_code=500)
                 return _handler
 
             router.add_api_route(
                 f"/{cmd}",
-                _make_handler(cmd, plugin_fn),
+                _make_handler(cmd),
                 methods=["POST"],
                 summary=f"Webhook for {cmd}",
             )
             if cmd.lower() != cmd:
                 router.add_api_route(
                     f"/{cmd.lower()}",
-                    _make_handler(cmd, plugin_fn),
+                    _make_handler(cmd),
                     methods=["POST"],
                     include_in_schema=False,
                 )

@@ -38,14 +38,14 @@ WORKSPACES: List[Dict[str, object]] = [
         "name": "Vault",
         "icon": "🧠",
         "tooltip": "Knowledge Vault (Alt+2) — Neural graph, memory & search",
-        "tabs": ["Neural Graph", "Memory", "RAG", "Chat History", "Sessions", "Session Log"],
+        "tabs": ["Neural Graph", "Memory", "RAG", "Chat History", "Sessions", "Session Log", "Session Journal"],
     },
     {
         "id": "ops",
         "name": "Ops",
         "icon": "🛠️",
         "tooltip": "Autonomous Ops (Alt+3) — Workflows, scheduler & computer use",
-        "tabs": ["Workflows", "Scheduler", "Doc Pipeline", "Git", "Computer"],
+        "tabs": ["Workflows", "Scheduler", "Doc Pipeline", "Git", "Computer", "MCP Client"],
     },
     {
         "id": "lab",
@@ -59,7 +59,7 @@ WORKSPACES: List[Dict[str, object]] = [
         "name": "System",
         "icon": "⚙️",
         "tooltip": "System Studio (Alt+5) — Settings, plugins & themes",
-        "tabs": ["Settings", "Plugins", "Plugin Store", "Theme Builder", "Web View"],
+        "tabs": ["Settings", "Plugins", "Plugin Store", "Theme Builder", "Web View", "Tool Audit"],
     },
 ]
 
@@ -99,6 +99,8 @@ class ActivityRailButton(QPushButton):
         if self.badge_text and not self._collapsed:
             text += f" ({self.badge_text})"
         self.setText(text)
+        accessible_label = f"{self.name_text} ({self.badge_text})" if self.badge_text else self.name_text
+        self.setAccessibleName(accessible_label)
 
         active_bg = "rgba(59, 130, 246, 0.22)" if self.is_active else "transparent"
         active_border = "3px solid #3B82F6" if self.is_active else "3px solid transparent"
@@ -180,12 +182,13 @@ class ActivityRailWidget(QWidget):
         # Collapse / Expand Toggle Button
         self.btn_toggle = QPushButton("▶")
         self.btn_toggle.setToolTip("Expand / Collapse Activity Rail")
+        self.btn_toggle.setAccessibleName("Expand Activity Rail")
         self.btn_toggle.setFixedHeight(32)
         self.btn_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_toggle.setStyleSheet(
             "QPushButton {"
             "  background-color: transparent;"
-            "  color: #6B7280;"
+            "  color: #9CA3AF;"
             "  border: none;"
             "  font-size: 8pt;"
             "}"
@@ -236,6 +239,7 @@ class ActivityRailWidget(QWidget):
         new_width = 54 if self._collapsed else 160
         self.setFixedWidth(new_width)
         self.btn_toggle.setText("▶" if self._collapsed else "◀  Collapse")
+        self.btn_toggle.setAccessibleName("Expand Activity Rail" if self._collapsed else "Collapse Activity Rail")
         self.top_logo.setText("⚖️" if self._collapsed else "⚖️ KOKERTECH")
 
         for btn in self._buttons:

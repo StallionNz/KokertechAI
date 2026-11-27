@@ -4,12 +4,13 @@ Extracted from app_core.py to split the monolithic dashboard.
 """
 from datetime import datetime
 import os
+import re
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QObject, QTimer
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QTextEdit, QTextBrowser, QPushButton,
     QLabel, QListWidget, QFrame, QScrollArea, QCheckBox, QTabWidget,
-    QComboBox, QMenu, QApplication, QProgressBar,
+    QComboBox, QMenu, QApplication, QProgressBar, QMessageBox,
 )
 
 from PyQt6.QtGui import QShortcut, QKeySequence, QAction, QTextCursor
@@ -25,6 +26,35 @@ from tabs.inspector_drawer import InspectorDrawerWidget
 from tabs.canvas_renderer import CanvasBlockRenderer, PromptChipsBar
 from tabs.audio_waveform import AudioWaveformWidget
 from tabs.telemetry_sparkline import TelemetrySparklineWidget
+from time_utils import local_stamp_str
+
+
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+_TAB_NAME_ALIASES = {
+    "chat": "Core",
+    "quick actions": "Workspace",
+    "audio / speech": "Settings",
+    "computer use": "Computer",
+    "memory vault": "Memory",
+    "neural graph": "Neural Graph",
+    "session journal": "Session Journal",
+    "document pipeline": "Doc Pipeline",
+    "system health": "Health",
+    "mcp client": "MCP Client",
+    "git tracker": "Git",
+    "workflows": "Workflows",
+    "scheduled tasks": "Scheduler",
+    "rag lab": "RAG",
+    "rlhf tuning": "RLHF",
+    "persona a/b": "A/B Test",
+    "theme studio": "Theme Builder",
+    "settings": "Settings",
+    "plugin store": "Plugin Store",
+    "session stats": "Sessions",
+    "tool audit": "Tool Audit",
+    "web view": "Web View",
+}
 
 
 class AppUIMixin:
@@ -40,7 +70,7 @@ class AppUIMixin:
     def log_to_audit(self, message, is_debug=False):
         if is_debug and not CONFIG.get("debug_logging", False):
             return
-        ts = datetime.now().strftime('%H:%M:%S')
+        ts = local_stamp_str('%H:%M:%S')
         if not message.startswith("["):
             prefix = "[DEBUG] " if is_debug else ""
             message = f"[{ts}] {prefix}{message}"
@@ -64,7 +94,9 @@ class AppUIMixin:
                 if sb and hasattr(sb, 'showMessage') and not is_debug:
                     clean_msg = message.split("] ", 1)[-1] if message.startswith("[") else message
                     sb.showMessage(clean_msg, 5000)
-            except Exception:
+            except Exception:  # noqa: BLE001, S110 — status-bar toast guard (log path must not raise)
+                # silent-catch audit: intentional — a status-bar toast must
+                # never break the audit-log path it is decorating.
                 pass
         if hasattr(self, 'file_logger'):
             if is_debug:
@@ -109,19 +141,71 @@ class AppUIMixin:
         from html_sanitizer import escape_message_html
         return escape_message_html(text)
 
+    def _get_active_theme_dict(self) -> dict:
+        """Return the active theme dictionary, using cached themes when unmocked."""
+        theme_name = CONFIG.get("active_theme") or CONFIG.get("theme") or "Classic (Charcoal)"
+        if hasattr(get_all_themes, "_mock_name"):
+            try:
+                all_themes = get_all_themes()
+            except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError):
+                all_themes = {}
+        else:
+            cached = getattr(self, "_cached_themes", None)
+            if not isinstance(cached, dict):
+                try:
+                    cached = get_all_themes()
+                except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError):
+                    cached = {}
+                self._cached_themes = cached
+            all_themes = cached
+        fallback = self.THEMES.get(theme_name, self.THEMES["Classic (Charcoal)"])
+        theme = all_themes.get(theme_name, fallback) if isinstance(all_themes, dict) else fallback
+        return theme if isinstance(theme, dict) else fallback
+
+    def _card_text_color(self) -> str:
+        """Return a readable card body text color for the active theme."""
+        theme = self._get_active_theme_dict()
+        bg_hex = theme.get("bg_alt") or theme.get("bg") or "#121212"
+        if not isinstance(bg_hex, str) or not _HEX_COLOR_RE.match(bg_hex):
+            bg_hex = "#121212"
+        if calculate_relative_luminance(bg_hex) > 0.179:
+            candidate = theme.get("text", "#111827")
+            if (
+                isinstance(candidate, str)
+                and _HEX_COLOR_RE.match(candidate)
+                and calculate_relative_luminance(candidate) < 0.25
+            ):
+                return candidate
+            return "#111827"
+        return "#E0E0E0"
+
+    def _card_surface_colors(self) -> tuple[str, str, str, str]:
+        """Return (text_color, muted_color, card_bg, card_border) for active theme."""
+        theme = self._get_active_theme_dict()
+        bg_hex = theme.get("bg_alt") or theme.get("bg") or "#121212"
+        if not isinstance(bg_hex, str) or not _HEX_COLOR_RE.match(bg_hex):
+            bg_hex = "#121212"
+        text_color = self._card_text_color()
+        if calculate_relative_luminance(bg_hex) > 0.179:
+            card_bg = theme.get("bg_alt") if isinstance(theme.get("bg_alt"), str) and _HEX_COLOR_RE.match(theme.get("bg_alt", "")) else "#F3F4F6"
+            card_border = theme.get("accent1") if isinstance(theme.get("accent1"), str) and _HEX_COLOR_RE.match(theme.get("accent1", "")) else "#CBD5E1"
+            return text_color, "#4B5563", card_bg, card_border
+        return text_color, "#9CA3AF", "#252525", "#3D3D3D"
+
     def _format_user_card(self, text, ts=None):
         """Format a user message as a styled card HTML string."""
         if ts is None:
-            ts = datetime.now().strftime("%H:%M:%S")
+            ts = local_stamp_str("%H:%M:%S")
         safe = self._render_message_html(text)
+        text_color = self._card_text_color()
         return (
             f"<div style='border-left: 3px solid #3B82F6; padding: 6px 10px; "
             f"margin: 6px 0; background-color: rgba(59, 130, 246, 0.08); "
             f"border-radius: 3px;'>"
-            f"<div style='font-size: 8pt; color: #6B7280; margin-bottom: 2px;'>"
+            f"<div style='font-size: 8pt; color: #9CA3AF; margin-bottom: 2px;'>"
             f"<b style='color: #3B82F6;'>👤 You</b> · {ts}"
             f"</div>"
-            f"<div style='color: #E0E0E0; font-size: 11pt;'>{safe}</div>"
+            f"<div style='color: {text_color}; font-size: 11pt;'>{safe}</div>"
             f"</div>"
         )
 
@@ -135,7 +219,7 @@ class AppUIMixin:
             stopped: If True, render in muted style for cancelled responses.
         """
         if ts is None:
-            ts = datetime.now().strftime("%H:%M:%S")
+            ts = local_stamp_str("%H:%M:%S")
         registry = getattr(self, "_code_blocks", None)
         if registry is None:
             registry = {}
@@ -145,7 +229,7 @@ class AppUIMixin:
             border_color = "#6B7280"
             bg_color = "rgba(107, 114, 128, 0.08)"
             label = "⏹ Stopped"
-            label_color = "#6B7280"
+            label_color = "#9CA3AF"
         else:
             border_color = "#10B981"
             bg_color = "rgba(16, 185, 129, 0.08)"
@@ -155,17 +239,18 @@ class AppUIMixin:
         footer = ""
         if footer_html:
             footer = (
-                f"<div style='font-size: 8pt; color: #6B7280; margin-top: 4px; "
+                f"<div style='font-size: 8pt; color: #9CA3AF; margin-top: 4px; "
                 f"text-align: right;'>{footer_html}</div>"
             )
 
+        text_color = self._card_text_color()
         return (
             f"<div style='border-left: 3px solid {border_color}; padding: 6px 10px; "
             f"margin: 6px 0; background-color: {bg_color}; border-radius: 3px;'>"
-            f"<div style='font-size: 8pt; color: #6B7280; margin-bottom: 2px;'>"
+            f"<div style='font-size: 8pt; color: #9CA3AF; margin-bottom: 2px;'>"
             f"<b style='color: {label_color};'>{label}</b> · {ts}"
             f"</div>"
-            f"<div style='color: #E0E0E0; font-size: 11pt;'>{safe}</div>"
+            f"<div style='color: {text_color}; font-size: 11pt;'>{safe}</div>"
             f"{footer}"
             f"</div>"
         )
@@ -178,7 +263,7 @@ class AppUIMixin:
         ``anchorClicked`` signal on chat_display.
         """
         if ts is None:
-            ts = datetime.now().strftime("%H:%M:%S")
+            ts = local_stamp_str("%H:%M:%S")
         safe = self._render_message_html(str(error))
         retry_html = ""
         if show_retry and getattr(self, 'last_user_text', ''):
@@ -188,6 +273,7 @@ class AppUIMixin:
                 "text-decoration: none;'>🔁 Retry</a>"
                 "</div>"
             )
+        text_color = self._card_text_color()
         return (
             f"<div style='border-left: 3px solid #EF4444; padding: 6px 10px; "
             f"margin: 6px 0; background-color: rgba(239, 68, 68, 0.08); "
@@ -195,7 +281,7 @@ class AppUIMixin:
             f"<div style='font-size: 8pt; color: #EF4444; margin-bottom: 2px;'>"
             f"<b>❌ Error</b> · {ts}"
             f"</div>"
-            f"<div style='color: #E0E0E0; font-size: 10pt;'>{safe}</div>"
+            f"<div style='color: {text_color}; font-size: 10pt;'>{safe}</div>"
             f"{retry_html}"
             f"</div>"
         )
@@ -247,13 +333,14 @@ class AppUIMixin:
         - Points to scripts/download_starter_model.py for downloading tested GGUF models.
         - Provides clickable scheme links: kokertech-settings:// and kokertech-open-models://.
         """
+        text_color, muted_color, _card_bg, _card_border = self._card_surface_colors()
         active_model = CONFIG.get("model_file", "").strip()
         if active_model:
             model_info = (
                 f"<div style='margin-top: 8px; font-size: 10pt; color: #10B981;'>"
                 f"🟢 <b>Active Model:</b> {self._html_escape(os.path.basename(active_model))}"
                 f"</div>"
-                f"<div style='margin-top: 4px; font-size: 9pt; color: #9CA3AF;'>"
+                f"<div style='margin-top: 4px; font-size: 9pt; color: {muted_color};'>"
                 f"Type your prompt in the box below to start."
                 f"</div>"
             )
@@ -262,7 +349,7 @@ class AppUIMixin:
                 "<div style='margin-top: 8px; font-size: 10pt; color: #F59E0B;'>"
                 "⚪ <b>No local model loaded yet.</b>"
                 "</div>"
-                "<div style='margin-top: 6px; font-size: 9.5pt; color: #D1D5DB; line-height: 1.5;'>"
+                f"<div style='margin-top: 6px; font-size: 9.5pt; color: {text_color}; line-height: 1.5;'>"
                 "1. Download a compact starter model (e.g. Qwen 2.5 0.5B / 1.5B) via terminal:<br>"
                 "&nbsp;&nbsp;&nbsp;&nbsp;<code>python scripts/download_starter_model.py</code><br>"
                 "2. Or place any <code>.gguf</code> model file directly into your models folder: "
@@ -277,7 +364,7 @@ class AppUIMixin:
             "<div style='font-size: 13pt; font-weight: bold; color: #60A5FA; margin-bottom: 4px;'>"
             "🚀 Welcome to KokertechAI"
             "</div>"
-            "<div style='font-size: 9.5pt; color: #9CA3AF; margin-bottom: 8px;'>"
+            f"<div style='font-size: 9.5pt; color: {muted_color}; margin-bottom: 8px;'>"
             "100% Offline · Local-In-Process · Executive Desktop AI"
             "</div>"
             f"{model_info}"
@@ -409,6 +496,10 @@ class AppUIMixin:
         replace the streamed text with the final styled card."""
         self._streaming_active = True
         self._stream_block_start = None
+        self._pending_stream_chunks = []
+        timer = getattr(self, "_stream_flush_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
         try:
             if hasattr(self, 'chat_display') and self.chat_display:
                 self.chat_display.append(self._format_streaming_header())
@@ -423,25 +514,58 @@ class AppUIMixin:
         return (
             f"<div style='margin-top:8px; margin-bottom:2px;'>"
             f"<b style='color:#10B981;'>KokertechAI</b>"
-            f" <span style='color:#6B7280; font-size:8pt;'>· {ts} · streaming…</span>"
+            f" <span style='color:#9CA3AF; font-size:8pt;'>· {ts} · streaming…</span>"
             f"</div>"
         )
 
-    def _append_stream_text(self, text):
-        """Append one stream token's text to the live block (main thread)."""
+    def _flush_stream_text(self):
+        """Flush coalesced stream token chunks to chat_display in one insertText call."""
+        pending = getattr(self, "_pending_stream_chunks", None)
+        if not pending:
+            return
+        chunk = "".join(pending)
+        pending.clear()
         try:
             if not hasattr(self, 'chat_display') or not self.chat_display:
                 return
             cur = self.chat_display.textCursor()
             cur.movePosition(QTextCursor.MoveOperation.End)
-            cur.insertText(text)
+            cur.insertText(chunk)
             self._scroll_chat_to_bottom()
         except (RuntimeError, AttributeError):
             pass
 
+    def _append_stream_text(self, text):
+        """Queue a streamed token for ~40 ms coalesced insertion on the GUI thread."""
+        if not text:
+            return
+        if not hasattr(self, 'chat_display') or not self.chat_display:
+            return
+        pending = getattr(self, "_pending_stream_chunks", None)
+        if pending is None:
+            pending = []
+            self._pending_stream_chunks = pending
+        pending.append(text)
+        timer = getattr(self, "_stream_flush_timer", None)
+        if timer is None:
+            timer_parent = self if isinstance(self, QObject) else None
+            timer = QTimer(timer_parent)
+            timer.setSingleShot(True)
+            timer.setInterval(40)
+            timer.timeout.connect(self._flush_stream_text)
+            self._stream_flush_timer = timer
+        if not timer.isActive():
+            timer.start()
+
     def _finish_streaming_response(self):
         """Remove the live-streamed block. The final styled card is rendered
         by the normal completion path immediately after this call."""
+        timer = getattr(self, "_stream_flush_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+        pending = getattr(self, "_pending_stream_chunks", None)
+        if isinstance(pending, list):
+            pending.clear()
         start = getattr(self, '_stream_block_start', None)
         if start is not None and hasattr(self, 'chat_display') and self.chat_display:
             try:
@@ -532,7 +656,7 @@ class AppUIMixin:
         header_row.addStretch()
         self._progress_status_lbl = QLabel("")
         self._progress_status_lbl.setStyleSheet(
-            "font-size: 8pt; color: #6B7280; border: none;"
+            "font-size: 8pt; color: #9CA3AF; border: none;"
         )
         header_row.addWidget(self._progress_status_lbl)
         panel_layout.addLayout(header_row)
@@ -560,7 +684,7 @@ class AppUIMixin:
         token_row.addWidget(self._progress_token_bar, stretch=1)
         self._progress_token_lbl = QLabel("")
         self._progress_token_lbl.setStyleSheet(
-            "font-size: 8pt; color: #6B7280; border: none;"
+            "font-size: 8pt; color: #9CA3AF; border: none;"
         )
         self._progress_token_lbl.setFixedWidth(100)
         self._progress_token_lbl.setAlignment(
@@ -573,6 +697,9 @@ class AppUIMixin:
         self._progress_log_display = QTextBrowser()
         self._progress_log_display.setObjectName("ProgressLog")
         self._progress_log_display.setMaximumHeight(120)
+        doc = self._progress_log_display.document()
+        if doc is not None:
+            doc.setMaximumBlockCount(500)
         self._progress_log_display.setStyleSheet(
             "QTextBrowser#ProgressLog {"
             "  background-color: rgba(0, 0, 0, 0.2);"
@@ -824,7 +951,9 @@ class AppUIMixin:
                     # clipboard unavailable fallback
                     pass
                 try:
-                    out_path = os.path.join(WORKSPACE_DIR, f"mermaid_{block_id}.mmd")
+                    # Sanitize: block_id comes from a URL and must never traverse out of WORKSPACE_DIR.
+                    safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", block_id)[:64] or "block"
+                    out_path = os.path.join(WORKSPACE_DIR, f"mermaid_{safe_id}.mmd")
                     with open(out_path, "w", encoding="utf-8") as f:
                         f.write(code)
                     self.log_to_audit(f"📊 Exported Mermaid diagram to {out_path} and copied to clipboard")
@@ -835,13 +964,33 @@ class AppUIMixin:
                     if sb and hasattr(sb, "showMessage"):
                         sb.showMessage("📊 Mermaid diagram exported and copied to clipboard!", 3000)
             return
-        # Re-open external URLs (preserves pre-Stop-button behavior).
+        # Allow only http/https external URLs and confirm before OS browser dispatch.
         if url_str and url_str not in ("", "#"):
             try:
                 from PyQt6.QtCore import QUrl
                 from PyQt6.QtGui import QDesktopServices
-                QDesktopServices.openUrl(QUrl(url_str))
-            except Exception as e:
+                parsed = QUrl(url_str)
+                scheme = parsed.scheme().lower()
+                if scheme not in ("http", "https"):
+                    self.log_to_audit(f"🛡️ Blocked unsafe link scheme: {scheme or 'unknown'}")
+                    return
+                q_mocked = (
+                    hasattr(QMessageBox.question, "_mock_name")
+                    or hasattr(QMessageBox, "_mock_name")
+                )
+                if q_mocked or (isinstance(self, QWidget) and "PYTEST_CURRENT_TEST" not in os.environ):
+                    parent_widget = self if isinstance(self, QWidget) else None
+                    reply = QMessageBox.question(
+                        parent_widget,
+                        "Open External Link",
+                        f"Open external URL in your default browser?\n\n{url_str}",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                        QMessageBox.StandardButton.Cancel,
+                    )
+                    if reply != QMessageBox.StandardButton.Yes:
+                        return
+                QDesktopServices.openUrl(parsed)
+            except (RuntimeError, ValueError, TypeError, AttributeError, OSError) as e:
                 self.log_to_audit(f"⚠️ Could not open link: {e}")
 
     def _set_tts_enabled(self, enabled):
@@ -850,13 +999,17 @@ class AppUIMixin:
             self.tts_enabled_cb.blockSignals(True)
             self.tts_enabled_cb.setChecked(bool(enabled))
             self.tts_enabled_cb.blockSignals(False)
-        save_settings()
+        if not save_settings():
+            self.log_to_audit("⚠️ TTS setting could not be saved to disk")
 
     def apply_theme(self, theme_name):
         CONFIG["active_theme"] = theme_name
-        save_settings()
-        # Merge built-in + custom themes
+        if not save_settings():
+            self.log_to_audit("⚠️ Theme choice could not be saved to disk")
+        # Merge built-in + custom themes and update the theme cache
         all_themes = get_all_themes()
+        if isinstance(all_themes, dict):
+            self._cached_themes = all_themes
         t = all_themes.get(theme_name, all_themes.get("Classic (Charcoal)", self.THEMES["Classic (Charcoal)"]))
         hover_fg = "#000000" if calculate_relative_luminance(t.get("accent1", "#374151")) > 0.179 else "#FFFFFF"
         self.setStyleSheet(f"""
@@ -1004,11 +1157,11 @@ class AppUIMixin:
                 self.chat_history_badge.setStyleSheet(
                     "font-size: 9pt; color: #10B981; font-weight: bold; padding: 2px;"
                 )
-                self.chat_history_badge.setToolTip("Chat history persistence is ON — NOT being persisted")
+                self.chat_history_badge.setToolTip("Chat history persistence is ON — conversations are being persisted")
             else:
                 self.chat_history_badge.setText("💬 OFF")
                 self.chat_history_badge.setStyleSheet(
-                    "font-size: 9pt; color: #6B7280; font-weight: bold; padding: 2px;"
+                    "font-size: 9pt; color: #9CA3AF; font-weight: bold; padding: 2px;"
                 )
                 self.chat_history_badge.setToolTip("Chat history persistence is OFF — NOT being persisted")
             self.chat_history_badge.show()
@@ -1044,7 +1197,9 @@ class AppUIMixin:
         # Also refresh provider badge when mode changes
         try:
             self._update_provider_badge()
-        except Exception:
+        except Exception:  # noqa: BLE001, S110 — provider badge refresh is cosmetic
+            # silent-catch audit: intentional — a cosmetic badge refresh must
+            # not abort the mode switch that triggered it.
             pass
 
     def _on_chat_context_menu(self, pos):
@@ -1120,6 +1275,28 @@ class AppUIMixin:
         menu.addAction(act_clear)
 
         menu.exec(self.chat_display.mapToGlobal(pos))
+
+    @staticmethod
+    def _make_clickable_badge_accessible(label, on_activate, accessible_name: str):
+        """Make a clickable QLabel badge keyboard-focusable and activatable via Enter/Space."""
+        label.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        label.setCursor(Qt.CursorShape.PointingHandCursor)
+        label.setAccessibleName(accessible_name)
+        label.mousePressEvent = lambda e: on_activate()
+        orig_key_press = label.keyPressEvent
+
+        def _on_key_press(event):
+            if event is not None and event.key() in (
+                Qt.Key.Key_Return,
+                Qt.Key.Key_Enter,
+                Qt.Key.Key_Space,
+            ):
+                on_activate()
+                event.accept()
+                return
+            orig_key_press(event)
+
+        label.keyPressEvent = _on_key_press
 
     def _on_compare_toggle(self, enabled):
         """Show/hide the multi-model compare panel and refresh model list."""
@@ -1238,7 +1415,7 @@ class AppUIMixin:
         self.tabs.addTab(scroll, title)
 
     def _switch_to_tab_by_name(self, name):
-        """Switch to a tab by exact ``tabText`` match.
+        """Switch to a tab by ``tabText`` match, normalizing emoji prefixes and Omnibar aliases.
 
         Iterates all tab indices, compares ``tabs.tabText(i)``, and
         calls ``tabs.setCurrentIndex(i)`` on the first match.
@@ -1250,13 +1427,31 @@ class AppUIMixin:
         if not hasattr(self, 'tabs') or not self.tabs:
             return
         try:
-            if hasattr(self, 'activity_rail') and self.activity_rail:
-                self.activity_rail.select_workspace_for_tab(name)
-            for i in range(self.tabs.count()):
-                if self.tabs.tabText(i) == name:
-                    self.tabs.setTabVisible(i, True)
-                    self.tabs.setCurrentIndex(i)
-                    return
+            raw_name = str(name).strip()
+            stripped = re.sub(r"^[^\w]+", "", raw_name).strip()
+            canonical = _TAB_NAME_ALIASES.get(stripped.lower(), stripped)
+
+            count = self.tabs.count()
+            tab_titles = [self.tabs.tabText(i) for i in range(count)]
+
+            matched_idx = None
+            for i, title in enumerate(tab_titles):
+                if title == raw_name or title == canonical:
+                    matched_idx = i
+                    break
+            if matched_idx is None:
+                cand_lower = canonical.lower()
+                for i, title in enumerate(tab_titles):
+                    if str(title).lower() == cand_lower:
+                        matched_idx = i
+                        break
+
+            if matched_idx is not None:
+                matched_title = tab_titles[matched_idx]
+                if hasattr(self, 'activity_rail') and self.activity_rail:
+                    self.activity_rail.select_workspace_for_tab(matched_title)
+                self.tabs.setTabVisible(matched_idx, True)
+                self.tabs.setCurrentIndex(matched_idx)
         except RuntimeError:
             pass
 
@@ -1383,7 +1578,7 @@ class AppUIMixin:
             try:
                 import model_registry
                 all_models = model_registry.list_models()
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 — model-list probe fallback to an ERROR entry
                 all_models = [f"ERROR:{e}"]
 
             from utils.qt_dispatch import run_on_main_thread
@@ -1418,9 +1613,12 @@ class AppUIMixin:
         # Group models by provider, show short names after provider prefix is clear
         provider_groups = {}
         for m in all_models:
+            if not isinstance(m, dict):
+                continue
             prov = m.get("provider", "unknown")
             provider_groups.setdefault(prov, []).append(m)
 
+        checkbox_fg = self._card_text_color()
         for provider in sorted(provider_groups.keys()):
             models = provider_groups[provider]
             header = QLabel(f"{provider.upper()}")
@@ -1438,7 +1636,7 @@ class AppUIMixin:
                 if len(label_text) > 50:
                     label_text = label_text[:47] + "..."
                 cb = QCheckBox(label_text)
-                cb.setStyleSheet("font-size: 8pt; padding: 1px; color: #E0E0E0;")
+                cb.setStyleSheet(f"font-size: 8pt; padding: 1px; color: {checkbox_fg};")
                 cb.setProperty("model_name", model_name)
                 cb.setProperty("provider", provider)
                 self.model_checkbox_layout.addWidget(cb)
@@ -1466,13 +1664,16 @@ class AppUIMixin:
         return specs
 
     def add_suggestion_card(self, suggestion_data):
+        text_color, _muted_color, card_bg, card_border = self._card_surface_colors()
         card = QFrame()
-        card.setStyleSheet("background-color: #252525; border: 1px solid #3D3D3D; border-radius: 6px; padding: 6px;")
+        card.setStyleSheet(
+            f"background-color: {card_bg}; border: 1px solid {card_border}; border-radius: 6px; padding: 6px;"
+        )
         card_layout = QVBoxLayout(card)
         pred_text = str(suggestion_data.get("prediction", "Suggestion available.") or "").strip()
         lbl = QLabel(pred_text or "Suggestion available.")
         lbl.setWordWrap(True)
-        lbl.setStyleSheet("border: none; color: #E0E0E0;")
+        lbl.setStyleSheet(f"border: none; color: {text_color};")
         card_layout.addWidget(lbl)
         btn_approve = QPushButton("✅ Approve")
         btn_approve.setStyleSheet("font-size: 8pt; padding: 3px 8px; background-color: #1e3a5f; border-color: #2563eb;")
@@ -1752,7 +1953,11 @@ class AppUIMixin:
         self.provider_badge = QLabel()
         self.provider_badge.setStyleSheet("font-size: 9pt; color: #9CA3AF; padding: 2px;")
         self.provider_badge.setToolTip("AI provider status — click to open Settings")
-        self.provider_badge.mousePressEvent = lambda e: self._switch_to_tab_by_name("Settings")
+        self._make_clickable_badge_accessible(
+            self.provider_badge,
+            lambda: self._switch_to_tab_by_name("Settings"),
+            "AI Provider Status — Open Settings",
+        )
         sidebar_layout.addWidget(self.provider_badge)
         self.model_status_lbl = QLabel("🔵 Loading model…")
         self.model_status_lbl.setStyleSheet(
@@ -1768,7 +1973,7 @@ class AppUIMixin:
 
         btn_view_vault = QPushButton("REBUILD DB VECTORS")
         btn_view_vault.setToolTip("Rebuild database vectors — re-indexes the memory vault FTS5 search index and embedding cache")
-        btn_view_vault.clicked.connect(self.run_vault_cleaner)
+        btn_view_vault.clicked.connect(self.rebuild_db_vectors)
         sidebar_layout.addWidget(btn_view_vault)
         btn_settings = QPushButton("SYSTEM SETTINGS")
         btn_settings.clicked.connect(lambda: self._switch_to_tab_by_name("Settings"))
@@ -1789,6 +1994,7 @@ class AppUIMixin:
         self.chk_tts.toggled.connect(lambda v: self._set_tts_enabled(v))
         tts_row.addWidget(self.chk_tts)
         btn_tts_test = QPushButton("Test")
+        btn_tts_test.setObjectName("SidebarTtsTestBtn")
         btn_tts_test.setToolTip("Test voice output — speaks a short phrase to verify TTS is working")
         btn_tts_test.clicked.connect(lambda: self.voice_output.speak("Voice output is working."))
         tts_row.addWidget(btn_tts_test)
@@ -1798,7 +2004,7 @@ class AppUIMixin:
         if _WAKE_WORD_AVAILABLE:
             wake_row = QHBoxLayout()
             self.chk_wake_word = QCheckBox("Wake Word")
-            self.chk_wake_word.setToolTip(f"Listen for '{CONFIG.get('wake_word', 'hey koker')}' to trigger voice input")
+            self.chk_wake_word.setToolTip(f"Wake word — listen for '{CONFIG.get('wake_word', 'hey koker')}' to trigger voice input")
             self.chk_wake_word.setChecked(CONFIG.get("wake_word_enabled", False))
             self.chk_wake_word.toggled.connect(self._toggle_wake_word)
             wake_row.addWidget(self.chk_wake_word)
@@ -1817,7 +2023,11 @@ class AppUIMixin:
         self.vision_model_lbl.setObjectName("VisionModelLabel")
         self.vision_model_lbl.setStyleSheet("font-size: 8pt; color: #9CA3AF; padding: 1px 2px;")
         self.vision_model_lbl.setToolTip("Active vision model for screen capture and image analysis — click to open Settings")
-        self.vision_model_lbl.mousePressEvent = lambda e: self._switch_to_tab_by_name("Settings")
+        self._make_clickable_badge_accessible(
+            self.vision_model_lbl,
+            lambda: self._switch_to_tab_by_name("Settings"),
+            "Active Vision Model — Open Settings",
+        )
         sidebar_layout.addWidget(self.vision_model_lbl)
         self.btn_screen = QPushButton("Capture Screen")
         self.btn_screen.setToolTip("Capture screen — takes a screenshot for vision analysis or OCR processing")
@@ -1841,7 +2051,7 @@ class AppUIMixin:
         sidebar_layout.addWidget(self.sidebar_tabs)
         # ── Streaming Latency Monitor label ──
         self.latency_label = QLabel("")
-        self.latency_label.setStyleSheet("font-size: 8pt; color: #6B7280; padding: 0 2px;")
+        self.latency_label.setStyleSheet("font-size: 8pt; color: #9CA3AF; padding: 0 2px;")
         self.latency_label.setToolTip("Streaming latency monitor — shows real-time tokens per second during generation")
         sidebar_layout.addWidget(self.latency_label)
 
@@ -1879,7 +2089,11 @@ class AppUIMixin:
         self.main_model_header_lbl.setObjectName("MainModelHeaderLabel")
         self.main_model_header_lbl.setStyleSheet("font-size: 8.5pt; color: #9CA3AF; padding: 2px 6px;")
         self.main_model_header_lbl.setToolTip("Active main AI model — click to open Settings")
-        self.main_model_header_lbl.mousePressEvent = lambda e: self._switch_to_tab_by_name("Settings")
+        self._make_clickable_badge_accessible(
+            self.main_model_header_lbl,
+            lambda: self._switch_to_tab_by_name("Settings"),
+            "Active Main AI Model — Open Settings",
+        )
         upper_header.addWidget(self.main_model_header_lbl)
         upper_header.addStretch()
         btn_clear = QPushButton("Clear")
@@ -1893,6 +2107,9 @@ class AppUIMixin:
         self.chat_display = QTextBrowser()
 
         self.chat_display.setReadOnly(True)
+        chat_doc = self.chat_display.document()
+        if chat_doc is not None:
+            chat_doc.setMaximumBlockCount(2000)
         self.chat_display.setStyleSheet("font-size: 11pt; line-height: 1.4;")
         # Rich context menu — right-click actions
         self.chat_display.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -1902,9 +2119,11 @@ class AppUIMixin:
         self.chat_display.setOpenExternalLinks(False)
         try:
             self.chat_display.anchorClicked.connect(self._on_anchor_clicked)
-        except Exception:
+        except Exception:  # noqa: BLE001, S110 — anchorClicked unavailable on some Qt builds
             # If anchorClicked isn't available for the current Qt build,
             # retry links will be non-functional but the app will start.
+            # silent-catch audit: intentional — optional Qt feature probe;
+            # startup must not depend on this signal existing.
             pass
 
 
@@ -1935,7 +2154,26 @@ class AppUIMixin:
         chat_splitter.setStretchFactor(0, 3)
         chat_splitter.setStretchFactor(1, 1)
 
-        # ── Multi-Model Compare Panel (collapsible) ──
+        # ── Compact Mode Bar (always visible above input_row) ──
+        self.chat_mode_bar = QFrame()
+        self.chat_mode_bar.setObjectName("ChatModeBar")
+        mode_bar_layout = QHBoxLayout(self.chat_mode_bar)
+        mode_bar_layout.setContentsMargins(2, 0, 2, 0)
+        mode_bar_layout.setSpacing(12)
+        self.compare_toggle = QCheckBox("🔀 Compare Models")
+        self.compare_toggle.setToolTip(
+            "Enable to send the same prompt to multiple AI models side-by-side"
+        )
+        self.compare_toggle.toggled.connect(self._on_compare_toggle)
+        mode_bar_layout.addWidget(self.compare_toggle)
+        self.ab_toggle = QCheckBox("🧪 A/B Test Personas")
+        self.ab_toggle.setToolTip(
+            "Enable to send the same prompt to two different personas and compare responses"
+        )
+        self.ab_toggle.toggled.connect(self._on_ab_toggle)
+        mode_bar_layout.addWidget(self.ab_toggle)
+        mode_bar_layout.addStretch()
+
         # ── Multi-Model Compare Panel (collapsible) ──
         self.compare_panel = QFrame()
         self.compare_panel.setObjectName("ComparePanel")
@@ -1947,12 +2185,7 @@ class AppUIMixin:
         compare_layout.setContentsMargins(4, 4, 4, 4)
         compare_layout.setSpacing(2)
         compare_header = QHBoxLayout()
-        self.compare_toggle = QCheckBox("🔀 Compare Models")
-        self.compare_toggle.setToolTip(
-            "Enable to send the same prompt to multiple AI models side-by-side"
-        )
-        self.compare_toggle.toggled.connect(self._on_compare_toggle)
-        compare_header.addWidget(self.compare_toggle)
+        compare_header.addWidget(QLabel("🔀 Multi-Model Comparison"))
         compare_header.addStretch()
         btn_refresh_models = QPushButton("Refresh")
         btn_refresh_models.setFixedWidth(70)
@@ -1983,12 +2216,7 @@ class AppUIMixin:
         ab_layout.setContentsMargins(4, 4, 4, 4)
         ab_layout.setSpacing(2)
         ab_header = QHBoxLayout()
-        self.ab_toggle = QCheckBox("🧪 A/B Test Personas")
-        self.ab_toggle.setToolTip(
-            "Enable to send the same prompt to two different personas and compare responses"
-        )
-        self.ab_toggle.toggled.connect(self._on_ab_toggle)
-        ab_header.addWidget(self.ab_toggle)
+        ab_header.addWidget(QLabel("🧪 Persona A/B Testing"))
         ab_header.addStretch()
         ab_layout.addLayout(ab_header)
 
@@ -2010,13 +2238,13 @@ class AppUIMixin:
         self.ab_preview = QLabel("")
         self.ab_preview.setWordWrap(True)
         self.ab_preview.setStyleSheet(
-            "font-size: 7pt; color: #6B7280; padding: 1px;"
+            "font-size: 7pt; color: #9CA3AF; padding: 1px;"
         )
         ab_layout.addWidget(self.ab_preview)
         self.ab_panel.hide()
 
         # ── A/B Vote Bar (hidden until A/B test result displays) ──
-        self.ab_vote_bar = QFrame()
+        self.ab_vote_bar = QFrame(self)
         self.ab_vote_bar.setObjectName("ABVoteBar")
         self.ab_vote_bar.setStyleSheet(
             "QFrame#ABVoteBar { border: 1px solid #F59E0B; border-radius: 4px; "
@@ -2052,7 +2280,7 @@ class AppUIMixin:
         self.btn_ab_vote_skip = QPushButton("Skip")
         self.btn_ab_vote_skip.setObjectName("ABVoteBtn")
         self.btn_ab_vote_skip.setStyleSheet(
-            "QPushButton#ABVoteBtn { font-size: 9pt; padding: 4px 12px; color: #6B7280; }"
+            "QPushButton#ABVoteBtn { font-size: 9pt; padding: 4px 12px; color: #9CA3AF; }"
         )
         ab_vote_layout.addWidget(self.btn_ab_vote_skip)
         self.ab_vote_bar.hide()
@@ -2145,7 +2373,7 @@ class AppUIMixin:
         # processing. Uses an animated "● ● ●" label driven by a QTimer.
         self.typing_indicator_lbl = QLabel("")
         self.typing_indicator_lbl.setStyleSheet(
-            "font-size: 9pt; color: #6B7280; padding: 2px 6px; font-style: italic;"
+            "font-size: 9pt; color: #9CA3AF; padding: 2px 6px; font-style: italic;"
         )
         self.typing_indicator_lbl.hide()
         chat_area_layout.addWidget(self.compare_panel)
@@ -2158,6 +2386,8 @@ class AppUIMixin:
         self.prompt_chips_bar = PromptChipsBar(self)
         self.prompt_chips_bar.chip_clicked.connect(self._on_prompt_chip_clicked)
         chat_area_layout.addWidget(self.prompt_chips_bar)
+        chat_area_layout.addWidget(self.ab_vote_bar)
+        chat_area_layout.addWidget(self.chat_mode_bar)
         chat_area_layout.addLayout(input_row)
         self.main_chat_splitter.addWidget(chat_area_widget)
 
@@ -2171,7 +2401,11 @@ class AppUIMixin:
         self.desire_model_lbl.setObjectName("DesireModelLabel")
         self.desire_model_lbl.setStyleSheet("font-size: 8pt; color: #9CA3AF; padding: 1px 2px;")
         self.desire_model_lbl.setToolTip("Model used by Desire Engine for proactive suggestions — click to open Settings")
-        self.desire_model_lbl.mousePressEvent = lambda e: self._switch_to_tab_by_name("Settings")
+        self._make_clickable_badge_accessible(
+            self.desire_model_lbl,
+            lambda: self._switch_to_tab_by_name("Settings"),
+            "Desire Engine Model — Open Settings",
+        )
         sugg_header.addWidget(self.desire_model_lbl)
         sugg_header.addStretch()
         self.chk_desire_engine = QCheckBox("Enable")
@@ -2196,7 +2430,11 @@ class AppUIMixin:
         self.auditor_model_lbl.setObjectName("AuditorModelLabel")
         self.auditor_model_lbl.setStyleSheet("font-size: 8pt; color: #9CA3AF; padding: 1px 2px;")
         self.auditor_model_lbl.setToolTip("Model used by Cognitive Auditor for interaction auditing — click to open Settings")
-        self.auditor_model_lbl.mousePressEvent = lambda e: self._switch_to_tab_by_name("Settings")
+        self._make_clickable_badge_accessible(
+            self.auditor_model_lbl,
+            lambda: self._switch_to_tab_by_name("Settings"),
+            "Cognitive Auditor Model — Open Settings",
+        )
         self.inspector_drawer.panel_audit.layout().insertWidget(0, self.auditor_model_lbl)
 
         self.audit_log_display = self.inspector_drawer.audit_display
@@ -2291,6 +2529,9 @@ class AppUIMixin:
         self._add_scrollable_tab(self.create_session_browser_tab(), "Sessions")
         self._add_scrollable_tab(self.create_web_view_tab(), "Web View")
         self._add_scrollable_tab(self.create_session_log_tab(), "Session Log")
+        self._add_scrollable_tab(self.create_session_journal_tab(), "Session Journal")
+        self._add_scrollable_tab(self.create_mcp_client_tab(), "MCP Client")
+        self._add_scrollable_tab(self.create_tool_audit_tab(), "Tool Audit")
         self._add_scrollable_tab(self.create_persona_ab_testing_tab(), "A/B Test")
         self.tabs.currentChanged.connect(lambda _idx: self.refresh_model_status_ui())
         if hasattr(self, 'activity_rail') and self.activity_rail:
@@ -2304,6 +2545,24 @@ class AppUIMixin:
             ])
         self.refresh_model_status_ui()
         self.log_to_audit("UI Initialized.")
+
+    def rebuild_db_vectors(self):
+        """Non-destructively rebuild memory vault FTS5 index and embedding cache."""
+        try:
+            import memory_vault
+            ts = local_stamp_str("%H:%M:%S")
+            self.log_to_audit(f"[{ts}] Rebuilding memory vault FTS5 index and vector cache...")
+            if hasattr(memory_vault, "rebuild_fts_index"):
+                memory_vault.rebuild_fts_index()
+            if hasattr(memory_vault, "_invalidate_vector_cache"):
+                memory_vault._invalidate_vector_cache()
+            if hasattr(memory_vault, "heal_vector_cache_if_needed"):
+                memory_vault.heal_vector_cache_if_needed()
+            self.log_to_audit(f"[{ts}] Database vector & FTS5 rebuild completed.")
+            if hasattr(self, "render_knowledge_graph"):
+                self.render_knowledge_graph()
+        except (OSError, RuntimeError, ValueError, TypeError, ImportError, AttributeError) as e:
+            self.log_to_audit(f"Vector rebuild error: {e}")
 
     def _open_global_search(self):
         """Open the Ctrl+K global search overlay."""

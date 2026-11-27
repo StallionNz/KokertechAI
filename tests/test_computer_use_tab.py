@@ -98,6 +98,21 @@ class TestComputerUseTabMixin(unittest.TestCase):
         mock_scroll.assert_called_once_with(5)
         self.assertIn("Scrolled OK", obj.cu_log.toPlainText())
 
+    def test_scroll_down_button_sends_negative_clicks(self):
+        """The Scroll ↓ button must request a negative delta (pyautogui: + up, − down)."""
+        from PyQt6.QtWidgets import QPushButton
+        from tabs.computer_use_tab import ComputerUseTabMixin
+        obj = ComputerUseTabMixin()
+        with patch("computer_use.set_confirm_callback"):
+            obj._tab = obj.create_computer_use_tab()
+        down_buttons = [
+            b for b in obj._tab.findChildren(QPushButton) if "↓" in b.text()
+        ]
+        self.assertEqual(len(down_buttons), 1, "exactly one Scroll ↓ button expected")
+        with patch("computer_use.scroll", return_value="Scrolled OK") as mock_scroll:
+            down_buttons[0].click()
+        mock_scroll.assert_called_once_with(-3)
+
     def test_cu_screenshot_calls_computer_use(self):
         from tabs.computer_use_tab import ComputerUseTabMixin
         obj = ComputerUseTabMixin()
@@ -124,7 +139,7 @@ class TestComputerUseTabMixin(unittest.TestCase):
         obj = ComputerUseTabMixin()
         with patch("computer_use.set_confirm_callback"):
             obj._tab = obj.create_computer_use_tab()
-        p1 = patch("computer_use.screenshot", return_value="✅ Screenshot saved to /tmp/test.png")
+        p1 = patch("computer_use.screenshot", return_value="Screenshot saved to /tmp/test.png")
         p2 = patch("os.path.exists", return_value=False)
         with p1, p2:
             obj._cu_capture_analyze()
@@ -167,7 +182,7 @@ class TestComputerUseTabMixin(unittest.TestCase):
         with patch("computer_use.set_confirm_callback"):
             obj._tab = obj.create_computer_use_tab()
         p1 = patch("computer_use.screenshot",
-                    return_value="✅ Screenshot saved to /tmp/test.png")
+                    return_value="Screenshot saved to /tmp/test.png")
         p2 = patch("os.path.exists", return_value=True)
         p3 = patch("copilot_features.VisionAnalyzer")
         with p1, p2, p3 as mock_va_cls:
@@ -194,7 +209,7 @@ class TestComputerUseTabMixin(unittest.TestCase):
         with patch("computer_use.set_confirm_callback"):
             obj._tab = obj.create_computer_use_tab()
         p1 = patch("computer_use.screenshot",
-                    return_value="✅ Screenshot saved to /tmp/test.png")
+                    return_value="Screenshot saved to /tmp/test.png")
         p2 = patch("os.path.exists", return_value=True)
         p3 = patch("copilot_features.VisionAnalyzer")
         with p1, p2, p3 as mock_va_cls:
@@ -220,7 +235,7 @@ class TestComputerUseTabMixin(unittest.TestCase):
         with patch("computer_use.set_confirm_callback"):
             obj._tab = obj.create_computer_use_tab()
         p1 = patch("computer_use.screenshot",
-                    return_value="✅ Screenshot saved to /tmp/test.png")
+                    return_value="Screenshot saved to /tmp/test.png")
         p2 = patch("os.path.exists", return_value=True)
         p3 = patch("copilot_features.VisionAnalyzer",
                     side_effect=ImportError("No module 'copilot_features'"))

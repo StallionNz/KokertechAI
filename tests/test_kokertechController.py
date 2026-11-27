@@ -19,7 +19,6 @@ import shutil
 import logging
 
 
-import sys
 
 
 import threading
@@ -32,7 +31,7 @@ import sqlite3
 import unittest
 
 
-from unittest.mock import patch, MagicMock, ANY
+from unittest.mock import patch, MagicMock
 
 
 import memory_vault
@@ -1495,7 +1494,7 @@ class TestProtocolOverrideSettingsTab(unittest.TestCase):
         self.obj.log_to_audit = MagicMock()
 
 
-        with patch("tabs.settings_tab.save_settings") as mock_save:
+        with patch("tabs.settings_tab.save_settings"):
 
 
             with patch("tabs.settings_tab.save_identity"):
@@ -2230,7 +2229,7 @@ class TestLoadCachedJsonHelpers(unittest.TestCase):
         with patch.object(self.ctrl, "_read_cached_json",
 
 
-                          return_value={"model_name": "model-A"}) as mock_read:
+                          return_value={"model_name": "model-A"}):
 
 
             with patch("ai_base.invalidate_provider") as mock_invalidate:
@@ -3018,7 +3017,7 @@ class TestControllerInit(unittest.TestCase):
             with patch("kokertechController.get_provider") as mock_get_provider:
 
 
-                ctrl = KokertechController()
+                KokertechController()
 
 
                 mock_get_provider.assert_called_once()
@@ -3054,7 +3053,7 @@ class TestControllerInit(unittest.TestCase):
             with patch("kokertechController.AgenticRAGEngine") as mock_rag:
 
 
-                ctrl = KokertechController()
+                KokertechController()
 
 
                 mock_rag.assert_called_once_with(
@@ -3093,7 +3092,7 @@ class TestControllerInit(unittest.TestCase):
                 mock_get_logger.return_value = mock_log
 
 
-                ctrl = KokertechController()
+                KokertechController()
 
 
                 mock_log.warning.assert_any_call(
@@ -3120,7 +3119,7 @@ class TestControllerInit(unittest.TestCase):
         from kokertechController import KokertechController
 
 
-        ctrl = KokertechController()
+        KokertechController()
 
 
         self.assertGreaterEqual(mock_session.call_count, 1)  # called in __init__
@@ -3150,7 +3149,7 @@ class TestControllerInit(unittest.TestCase):
             with patch("kokertechController.get_provider") as mock_get_provider:
 
 
-                ctrl = KokertechController()
+                KokertechController()
 
 
                 mock_get_provider.assert_called_once()
@@ -3383,7 +3382,7 @@ class TestControllerUtilityMethods(unittest.TestCase):
     def test_get_vram_usage_returns_zero_on_error(self, mock_subprocess):
 
 
-        with patch.object(self.ctrl.logger, "warning") as mock_warn:
+        with patch.object(self.ctrl.logger, "warning"):
 
 
             result = self.ctrl.get_vram_usage()
@@ -3498,7 +3497,7 @@ class TestControllerUtilityMethods(unittest.TestCase):
         import tempfile
 
 
-        tmp = tempfile.mktemp(suffix=".txt")
+        tmp = os.path.join(tempfile.mkdtemp(), "summary.txt")
 
 
         try:
@@ -3529,6 +3528,8 @@ class TestControllerUtilityMethods(unittest.TestCase):
 
 
                 os.remove(tmp)
+                if os.path.isdir(os.path.dirname(tmp)):
+                    os.rmdir(os.path.dirname(tmp))
 
 
 # =============================================================================
@@ -4023,7 +4024,7 @@ class TestControllerProcessInputRag(unittest.TestCase):
         }
 
 
-        result = ctrl.process_input("<<RAG:Tell me about AI>>", log_callback=lambda x: None)
+        ctrl.process_input("<<RAG:Tell me about AI>>", log_callback=lambda x: None)
 
 
         ctrl.rag_engine.answer.assert_called_once()
@@ -4065,7 +4066,7 @@ class TestControllerProcessInputRag(unittest.TestCase):
         query = "research " * 30  # 30 words, well above 25 min
 
 
-        result = ctrl.process_input(query, log_callback=lambda x: None)
+        ctrl.process_input(query, log_callback=lambda x: None)
 
 
         ctrl.rag_engine.answer.assert_called_once()
@@ -7123,3 +7124,59 @@ class TestControllerApiUrlResolution(unittest.TestCase):
              patch.dict(CONFIG, {"api_port": 9090, "api_url": "http://config-host:9090/v1/chat/completions"}):
             ctrl = KokertechController()
             self.assertEqual(ctrl.api_url, "http://custom-host:8888/v1/chat/completions")
+
+
+class TestMode2GodReviewerRouting(unittest.TestCase):
+    """REGRESSION GUARD (Batch 2B): Explicit audit: prefix or --review flag delegates to sub_agents.run_mode2_workflow."""
+
+    def test_audit_prefix_delegates_to_run_mode2_workflow(self):
+        from kokertechController import KokertechController
+        ctrl = KokertechController()
+        fake_res = {
+            "status": "approved",
+            "plan": "Step 1: check invariants",
+            "code": "def ok(): return True",
+            "audit": "APPROVED — zero issues",
+            "retries": 0,
+        }
+        with patch("sub_agents.run_mode2_workflow", return_value=fake_res) as mock_m2:
+            out = ctrl.process_input("audit: Verify auth token parser")
+        mock_m2.assert_called_once_with("Verify auth token parser", max_retries=2)
+        self.assertIn("APPROVED", out["final"])
+        self.assertEqual(out["mode2_result"], fake_res)
+
+    def test_review_flag_delegates_to_run_mode2_workflow(self):
+        from kokertechController import KokertechController
+        ctrl = KokertechController()
+        fake_res = {
+            "status": "approved",
+            "plan": "Plan A",
+            "code": "Code A",
+            "audit": "APPROVED",
+            "retries": 1,
+        }
+        with patch("sub_agents.run_mode2_workflow", return_value=fake_res) as mock_m2:
+            out = ctrl.process_input("Check SQL query safety --review")
+        mock_m2.assert_called_once_with("Check SQL query safety", max_retries=2)
+        self.assertIn("Mode 2 God Reviewer Audit", out["final"])
+
+    def test_mode2_deadlock_returns_error_and_reverts_history(self):
+        from kokertechController import KokertechController
+        from sub_agents import Mode2DeadlockError
+        ctrl = KokertechController()
+        ctrl.history.clear()
+        before_len = len(ctrl.history)
+        with patch("sub_agents.run_mode2_workflow", side_effect=Mode2DeadlockError("Rejected twice")):
+            out = ctrl.process_input("audit: Broken code")
+        self.assertIn("error", out)
+        self.assertIn("Rejected twice", out["error"])
+        self.assertEqual(len(ctrl.history), before_len)
+
+    def test_normal_chat_does_not_trigger_mode2(self):
+        from config import CONFIG
+        from kokertechController import KokertechController
+        ctrl = KokertechController()
+        with patch("sub_agents.run_mode2_workflow") as mock_m2, \
+             patch.dict(CONFIG, {"mock_mode": True, "freeform_mode": True}, clear=False):
+            ctrl.process_input("Hello, tell me about audits in general")
+        mock_m2.assert_not_called()

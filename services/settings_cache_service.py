@@ -48,7 +48,10 @@ _DEFAULT_PROFILE = "No specific personal identity layer configured yet."
 class SettingsCacheService:
     """Own the mtime-keyed TTL cache + profile/model loaders for the facade."""
 
-    def __init__(self, workspace: str = r"C:\KokertechAI") -> None:
+    def __init__(self, workspace: Optional[str] = None) -> None:
+        if workspace is None:
+            from config import WORKSPACE_DIR
+            workspace = WORKSPACE_DIR
         self.workspace: str = workspace
         self._json_cache: dict = {}
         self._json_cache_lock = threading.RLock()
@@ -119,7 +122,7 @@ class SettingsCacheService:
         base = workspace if workspace is not None else self.workspace
         pil_path = os.path.join(base, "user_identity.json")
         data = reader(pil_path)
-        if not data:
+        if not isinstance(data, dict) or not data:
             return _DEFAULT_PROFILE
         return (
             f"Preferred Name: {data.get('name', 'User')}\n"
@@ -162,7 +165,7 @@ class SettingsCacheService:
         else:
             settings_path = os.path.join(base, "app_settings.json")
         data = reader(settings_path)
-        if not data:
+        if not isinstance(data, dict) or not data:
             return _DEFAULT_MODEL, last_loaded_model
         new_model = data.get("model_name", _DEFAULT_MODEL)
         self.invalidate_if_model_changed(new_model, last_loaded_model)

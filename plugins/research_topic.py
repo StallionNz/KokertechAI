@@ -1,4 +1,5 @@
 import os
+import urllib.parse
 import requests
 from bs4 import BeautifulSoup
 from ai_base import get_provider
@@ -29,7 +30,8 @@ def execute(intent_json):
     # Step 1: Scrape live context to ground the LLM
     search_text = ""
     try:
-        url = f"https://html.duckduckgo.com/html/?q={topic}"
+        encoded_topic = urllib.parse.quote_plus(str(topic))
+        url = f"https://html.duckduckgo.com/html/?q={encoded_topic}"
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
         res = requests.get(url, headers=headers, timeout=10)
         soup = BeautifulSoup(res.text, 'html.parser')
@@ -67,9 +69,13 @@ def execute(intent_json):
             max_tokens=payload["max_tokens"],
             timeout=120,
         )
+        if not isinstance(result, dict):
+            return f"❌ Research synthesis failed: provider returned {type(result).__name__}"
         if result.get("error"):
             return f"❌ Research synthesis failed: {result['error']}"
-        report = result["content"].strip()
+        report = str(result.get("content") or "").strip()
+        if not report:
+            return "❌ Research synthesis failed: empty response from provider"
         return f"✅ Research Briefing on '{topic}':\n\n{report}"
     except (RuntimeError, OSError, ValueError, KeyError, TypeError) as e:
         return f"❌ Research synthesis failed: {str(e)}"

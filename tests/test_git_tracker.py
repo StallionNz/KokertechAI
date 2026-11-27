@@ -4,6 +4,7 @@ import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
+import git_tracker
 from git_tracker import FileChange, GitStatus, GitTracker
 
 
@@ -155,7 +156,7 @@ class TestGitTrackerGetGitStatusConsolidated(unittest.TestCase):
         # Must invoke git status --porcelain -b in exactly ONE subprocess call
         self.assertEqual(mock_run.call_count, 1)
         args = mock_run.call_args[0][0]
-        self.assertEqual(args, ["git", "status", "--porcelain", "-b"])
+        self.assertEqual(args, [git_tracker.GIT_EXECUTABLE, "status", "--porcelain", "-b"])
 
         self.assertEqual(status.branch, "master")
         self.assertEqual(status.ahead, 2)

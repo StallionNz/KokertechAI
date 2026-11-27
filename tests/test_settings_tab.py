@@ -5,9 +5,8 @@ API key loading, and provider-specific labels.
 All PyQt widgets are mocked via MagicMock.
 """
 
-import sys
 import unittest
-from unittest.mock import MagicMock, patch, call
+from unittest.mock import MagicMock, patch
 
 # QApplication provided by conftest.py (session-scoped qapp fixture)
 
@@ -826,6 +825,28 @@ class TestDiscoveryUrlField(unittest.TestCase):
                 "save_settings did not honor the typed URL",
             )
 
+    @patch("tabs.settings_tab.save_settings", return_value=False)
+    @patch("tabs.settings_tab.save_identity", return_value=True)
+    def test_save_reports_a_failed_write_instead_of_success(self, _ident, _save):
+        """A False return from save_settings() is a failure, not a success.
+
+        config.save_settings() now logs the error and returns False rather than
+        raising, so the tab must check the result -- otherwise a full disk or a
+        locked file is still announced as "saved successfully" while CONFIG
+        never reached disk.
+        """
+        obj = self._stub_widgets(for_sync=False)
+        obj.context = MagicMock()
+        with patch.dict("tabs.settings_tab.CONFIG", clear=False):
+            obj.save_settings()
+        messages = [c.args[0] for c in obj.context.log.call_args_list if c.args]
+        self.assertTrue(
+            any("Failed to save settings" in m for m in messages), messages
+        )
+        self.assertFalse(
+            any("saved to JSON successfully" in m for m in messages), messages
+        )
+
     @patch("tabs.settings_tab.save_settings")
     @patch("tabs.settings_tab.save_identity")
     @patch("tabs.settings_tab.QMessageBox")
@@ -1136,7 +1157,7 @@ class TestResourceThresholdSpinboxes(unittest.TestCase):
     ):
         """save_settings() writes each spinbox.value() to its CONFIG key."""
         import tabs.settings_tab as st
-        for i, (attr, key, _) in enumerate(self._SPINS):
+        for i, (attr, _key, _) in enumerate(self._SPINS):
             getattr(self.obj, attr).value.return_value = 50 + i
         with patch.dict("tabs.settings_tab.CONFIG", {}, clear=False):
             self.obj.save_settings()
@@ -1160,7 +1181,7 @@ class TestResourceThresholdSpinboxes(unittest.TestCase):
         """Absent CONFIG keys fall back to the documented defaults."""
         with patch.dict("tabs.settings_tab.CONFIG", {}, clear=True):
             self.obj._sync_ui_from_config()
-        for attr, key, default in self._SPINS:
+        for attr, _key, default in self._SPINS:
             getattr(self.obj, attr).setValue.assert_called_with(default)
 
     def test_sync_ui_survives_non_int_config_values(self):
@@ -1177,7 +1198,7 @@ class TestResourceThresholdSpinboxes(unittest.TestCase):
                 self.fail(
                     f"_sync_ui_from_config raised on non-int CONFIG: {exc!r}"
                 )
-        for attr, key, default in self._SPINS:
+        for attr, _key, default in self._SPINS:
             getattr(self.obj, attr).setValue.assert_called_with(default)
 
     def test_create_prefs_group_seeds_all_threshold_spinboxes(self):
@@ -1204,7 +1225,7 @@ class TestResourceThresholdSpinboxes(unittest.TestCase):
         setvalues = [
             c.args[0] for m in spins for c in m.setValue.call_args_list
         ]
-        for attr, key, default in self._SPINS:
+        for _attr, key, default in self._SPINS:
             self.assertIn(
                 default, setvalues,
                 f"no spinbox seeded with {key} default {default}",
@@ -1820,6 +1841,295 @@ class TestSpeculativeDraftingSettings(unittest.TestCase):
             self.assertEqual(self.obj.speculative_draft_model_input.text(), "test-draft-model")
             self.assertEqual(self.obj.speculative_draft_provider_combo.currentData(), "local_llm")
             self.assertEqual(self.obj.speculative_verifier_provider_combo.currentData(), "local_llm")
+
+
+class TestSettingsTabHardeningAndAccessibility(unittest.TestCase):
+    """Regression tests for Track 4 settings_tab findings."""
+
+    def test_provider_combo_enabled_and_refresh_buttons_accessible(self):
+        from PyQt6.QtWidgets import QPushButton
+        from tabs.settings_tab import SettingsTabMixin
+        obj = SettingsTabMixin()
+        with patch.dict("tabs.settings_tab.CONFIG", {"freeform_mode": False, "mock_mode": False}, clear=False):
+            group = obj._create_sys_config_group()
+        self.assertTrue(obj.provider_combo.isEnabled())
+        refresh_btns = [b for b in group.findChildren(QPushButton) if b.text() == "🔄"]
+        names = {b.accessibleName() for b in refresh_btns}
+        self.assertIn("Refresh GGUF models directory", names)
+        self.assertIn("Refresh vision models directory", names)
+
+    def test_web_settings_group_relabeled_for_fastapi(self):
+        from tabs.settings_tab import SettingsTabMixin
+        obj = SettingsTabMixin()
+        group = obj._create_web_settings_group()
+        self.assertIn("FastAPI", group.title())
+
+    def test_allow_network_tools_checkbox_persisted(self):
+        import tabs.settings_tab as st
+        obj = TestDiscoveryUrlField._stub_widgets()
+        obj.chk_allow_network_tools = MagicMock()
+        obj.chk_allow_network_tools.isChecked.return_value = False
+        with patch.dict("tabs.settings_tab.CONFIG", {"freeform_mode": False, "mock_mode": False, "allow_network_tools": True}, clear=False), \
+             patch("tabs.settings_tab.save_settings"), \
+             patch("tabs.settings_tab.save_identity"):
+            obj.save_settings()
+            self.assertFalse(st.CONFIG["allow_network_tools"])
+
+    def test_deferred_tts_voice_catalog_loads_asynchronously(self):
+        import threading
+        import time as _t
+        from tabs.settings_tab import SettingsTabMixin
+        obj = SettingsTabMixin()
+        obj._update_provider_fields = MagicMock()
+        obj._test_docker_sandbox = MagicMock()
+        obj._refresh_provider_status = MagicMock()
+        obj.tts_voice_combo = MagicMock()
+        done = threading.Event()
+
+        def _slow_voices():
+            _t.sleep(0.35)
+            done.set()
+            return ["Voice A"]
+
+        mock_vo = MagicMock()
+        mock_vo.get_voices = _slow_voices
+        obj.voice_output = mock_vo
+
+        t0 = _t.perf_counter()
+        obj._deferred_init_settings_tab()
+        elapsed_ms = (_t.perf_counter() - t0) * 1000.0
+        self.assertLess(elapsed_ms, 50.0, f"_deferred_init_settings_tab blocked for {elapsed_ms:.1f}ms")
+        self.assertTrue(done.wait(timeout=2.0))
+
+    def test_purge_user_vault_clears_chat_thinking_and_controller_memory(self):
+        from PyQt6.QtWidgets import QMessageBox
+        from tabs.settings_tab import SettingsTabMixin
+        obj = SettingsTabMixin()
+        obj.controller = MagicMock()
+        obj.chat_display = MagicMock()
+        obj.thinking_display = MagicMock()
+        obj._clear_chat_history = MagicMock()
+        obj.log_to_audit = MagicMock()
+
+        with patch("tabs.settings_tab.QMessageBox.warning", return_value=QMessageBox.StandardButton.Yes), \
+             patch("vault_cleaner.run"), \
+             patch("memory_vault.clear_all_memories", create=True):
+            obj._purge_user_vault()
+
+        obj.controller.wipe_memory.assert_called_once()
+        obj.chat_display.clear.assert_called_once()
+        obj.thinking_display.clear.assert_called_once()
+        obj._clear_chat_history.assert_called_once()
+
+
+class _InlineThread:
+    """Run a Thread target synchronously so kill assertions are deterministic."""
+
+    def __init__(self, target=None, daemon=None, args=(), kwargs=None, **_):
+        self._target = target
+        self._args = args
+        self._kwargs = kwargs or {}
+
+    def start(self):
+        if self._target:
+            self._target(*self._args, **self._kwargs)
+
+
+class TestKillProviderProcessOwnership(unittest.TestCase):
+    """The settings kill button terminates only processes this app spawned.
+
+    ANTI-FRAGILITY: ownership is taken from the controller's ``Popen`` handle.
+    The replaced implementation swept ``psutil.process_iter`` for anything named
+    ``llama-server`` and killed it, so pressing the button terminated a server
+    the user had started by hand, one owned by another application, or one
+    belonging to a second KokertechAI window. The ``psutil.process_iter``
+    patches below raise if a name sweep is reintroduced, which is the property
+    these tests exist to hold.
+    """
+
+    @staticmethod
+    def _sweep_guard():
+        return patch(
+            "psutil.process_iter",
+            side_effect=AssertionError(
+                "the kill path must not sweep the OS process table"
+            ),
+        )
+
+    def _settings(self, proc):
+        from tabs.settings_tab import SettingsTabMixin
+
+        obj = SettingsTabMixin()
+        obj.controller = MagicMock()
+        obj.controller.api_process = proc
+        obj.log_to_audit = MagicMock()
+        return obj
+
+    def test_terminates_the_handle_the_app_spawned(self):
+        from PyQt6.QtWidgets import QMessageBox
+
+        proc = MagicMock(name="api_process")
+        proc.poll.return_value = None  # still running
+        proc.args = ["llama-server.exe", "--port", "8080"]
+        proc.pid = 4321
+
+        with patch("tabs.settings_tab.threading.Thread", _InlineThread), \
+             patch("utils.qt_dispatch.run_on_main_thread",
+                   side_effect=lambda fn: fn()), \
+             self._sweep_guard(), \
+             patch("PyQt6.QtWidgets.QMessageBox.question",
+                   return_value=QMessageBox.StandardButton.Yes) as asked:
+            self._settings(proc)._kill_provider_process()
+
+        asked.assert_called_once()
+        proc.terminate.assert_called_once()
+        proc.wait.assert_called_once_with(timeout=5)
+        proc.kill.assert_not_called()
+
+    def test_refuses_when_the_app_spawned_nothing(self):
+        with patch("tabs.settings_tab.threading.Thread", _InlineThread), \
+             self._sweep_guard(), \
+             patch("PyQt6.QtWidgets.QMessageBox.question") as asked, \
+             patch("PyQt6.QtWidgets.QMessageBox.information") as informed:
+            self._settings(None)._kill_provider_process()
+
+        asked.assert_not_called()
+        informed.assert_called_once()
+
+    def test_reports_an_already_exited_provider(self):
+        proc = MagicMock(name="api_process")
+        proc.poll.return_value = 0  # exited; its PID may already be reused
+
+        with self._sweep_guard(), \
+             patch("PyQt6.QtWidgets.QMessageBox.question") as asked, \
+             patch("PyQt6.QtWidgets.QMessageBox.information") as informed:
+            self._settings(proc)._kill_provider_process()
+
+        proc.terminate.assert_not_called()
+        asked.assert_not_called()
+        informed.assert_called_once()
+
+
+class TestPerToggleSaveFailureIndicator(unittest.TestCase):
+    """Every per-toggle write routes through _persist_settings, so a failed
+    write flips the shared indicator instead of leaving the UI looking saved.
+
+    Regression contract: before this, each handler called save_settings() in a
+    bare try/except that only caught exceptions — with save_settings() now
+    returning False, a full disk or locked file was still silent.
+    """
+
+    @staticmethod
+    def _obj():
+        from tabs.settings_tab import SettingsTabMixin
+        obj = SettingsTabMixin()
+        obj.log_to_audit = MagicMock()
+        obj.context = MagicMock()
+        obj.settings_save_status_label = MagicMock()
+        return obj
+
+    @staticmethod
+    def _log_messages(obj):
+        return [c.args[0] for c in obj.context.log.call_args_list if c.args]
+
+    def test_toggle_failure_raises_the_shared_indicator(self):
+        obj = self._obj()
+        with patch("tabs.settings_tab.save_settings", return_value=False), \
+                patch.dict("tabs.settings_tab.CONFIG", clear=False):
+            obj._on_notifications_toggle(True)
+
+        label = obj.settings_save_status_label
+        label.setVisible.assert_called_with(True)
+        self.assertIn(
+            "desktop notifications", label.setText.call_args[0][0]
+        )
+        messages = self._log_messages(obj)
+        self.assertTrue(
+            any("Failed to save desktop notifications" in m for m in messages),
+            messages,
+        )
+
+    def test_a_later_success_clears_the_indicator(self):
+        obj = self._obj()
+        with patch.dict("tabs.settings_tab.CONFIG", clear=False):
+            with patch("tabs.settings_tab.save_settings", return_value=False):
+                obj._on_always_on_top_toggle(True)
+            with patch("tabs.settings_tab.save_settings", return_value=True):
+                obj._on_always_on_top_toggle(False)
+
+        label = obj.settings_save_status_label
+        label.clear.assert_called()
+        label.setVisible.assert_called_with(False)
+
+    def test_a_raised_writer_names_the_control(self):
+        obj = self._obj()
+        with patch(
+            "tabs.settings_tab.save_settings", side_effect=OSError("disk full")
+        ), patch.dict("tabs.settings_tab.CONFIG", clear=False):
+            obj._on_threshold_pct_changed("ram_warning_pct", 50)
+
+        label = obj.settings_save_status_label
+        label.setVisible.assert_called_with(True)
+        self.assertIn("RAM warning threshold", label.setText.call_args[0][0])
+
+    def test_spinbox_and_hotkey_handlers_share_the_indicator(self):
+        for call in (
+            lambda o: o._apply_hotkeys(),
+            lambda o: o._on_chat_history_toggle(True),
+        ):
+            obj = self._obj()
+            # _apply_hotkeys reads the hotkey inputs off the instance.
+            from PyQt6.QtWidgets import QLineEdit
+            obj.hotkey_trigger_input = QLineEdit()
+            obj.hotkey_read_input = QLineEdit()
+            obj.hotkey_voice_input = QLineEdit()
+            with patch("tabs.settings_tab.save_settings", return_value=False), \
+                    patch.dict("tabs.settings_tab.CONFIG", clear=False):
+                call(obj)
+            obj.settings_save_status_label.setVisible.assert_called_with(True)
+
+
+class TestBackupListListingFailure(unittest.TestCase):
+    """An unreadable backup folder must not be shown as "No backups yet".
+
+    list_backups() returns [] for both cases, so the tab has to ask for the
+    error explicitly or it tells a user with permission problems that no backup
+    exists -- sending them off to reconfigure a state a restore could recover.
+    """
+
+    def _obj(self):
+        from tabs.settings_tab import SettingsTabMixin
+        obj = SettingsTabMixin()
+        obj.backup_list = MagicMock()
+        obj.backup_count_label = MagicMock()
+        obj.btn_restore_backup = MagicMock()
+        obj.backup_restore_status = MagicMock()
+        obj.context = MagicMock()
+        return obj
+
+    def test_unreadable_folder_is_reported_as_a_failure(self):
+        obj = self._obj()
+        with patch("tabs.settings_tab.list_backups_with_error",
+                   return_value=([], "Permission denied")):
+            obj._refresh_backups_list()
+
+        obj.backup_list.setPlaceholderText.assert_called_once()
+        self.assertIn(
+            "unreadable", obj.backup_count_label.setText.call_args[0][0].lower()
+        )
+        obj.btn_restore_backup.setEnabled.assert_called_once_with(False)
+        obj.backup_restore_status.setText.assert_called_once_with("")
+
+    def test_empty_folder_still_says_no_backups(self):
+        obj = self._obj()
+        with patch("tabs.settings_tab.list_backups_with_error",
+                   return_value=([], None)):
+            obj._refresh_backups_list()
+
+        obj.backup_list.setPlaceholderText.assert_called_once_with("No backups found")
+        self.assertIn(
+            "no backups", obj.backup_count_label.setText.call_args[0][0].lower()
+        )
 
 
 if __name__ == "__main__":

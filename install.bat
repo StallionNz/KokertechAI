@@ -13,18 +13,27 @@ set "SCRIPT_DIR=%~dp0"
 if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"
 cd /d "%SCRIPT_DIR%"
 
-:: 1. Verify Python availability
+:: 1. Verify Python availability and version floor (>= 3.11)
 python --version >nul 2>&1
 if %ERRORLEVEL% neq 0 (
     color 0C
     echo [ERROR] Python is not installed or not in your system PATH.
     echo.
-    echo Please install Python 3.10+ (recommended: Python 3.11 or 3.12):
+    echo Please install Python 3.11+ (recommended: Python 3.11 or 3.12^):
     echo   winget install Python.Python.3.11
     echo   or download from: https://www.python.org/downloads/
     echo.
     echo Make sure to check "Add Python to PATH" during installation.
     echo.
+    pause
+    exit /b 1
+)
+
+python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"
+if %ERRORLEVEL% neq 0 (
+    color 0C
+    echo [ERROR] Python 3.11 or newer is required.
+    python --version
     pause
     exit /b 1
 )
@@ -47,17 +56,18 @@ if not exist "%SCRIPT_DIR%\.venv\Scripts\python.exe" (
     echo [OK] Existing virtual environment found in .venv.
 )
 
-:: 3. Activate and Install Dependencies
-echo [..] Installing dependencies from requirements.txt ...
+:: 3. Activate and Install Dependencies from Hash-Verified Lockfile
+echo [..] Installing locked dependencies from requirements.lock ...
 call "%SCRIPT_DIR%\.venv\Scripts\activate.bat"
-python -m pip install --upgrade pip --quiet
-pip install -r requirements.txt --quiet
+python -m pip install --require-hashes --no-deps -r "%SCRIPT_DIR%\requirements.lock"
 if %ERRORLEVEL% neq 0 (
-    color 0E
-    echo [WARNING] Some dependencies had warnings during install.
-) else (
-    echo [OK] Dependencies installed successfully.
+    color 0C
+    echo [ERROR] Failed to install dependencies from requirements.lock.
+    echo         Check your Python build tools and network connection, then retry.
+    pause
+    exit /b 1
 )
+echo [OK] Dependencies installed and hash-verified successfully.
 
 :: 4. Create Desktop Shortcut
 echo.

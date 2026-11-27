@@ -154,15 +154,6 @@ class TestSessionBrowserTabMixin(unittest.TestCase):
         from tabs.session_browser_tab import SessionBrowserTabMixin
         obj = SessionBrowserTabMixin()
         self._mk(obj)
-        obj._session_selected_session_id = chr(34)+chr(115)+chr(101)+chr(115)+chr(115)+chr(45)+chr(49)+chr(34)
-        e1 = dict(id=1, timestamp=chr(34)+chr(49)+chr(48)+chr(58)+chr(48)+chr(48)+chr(34), importance_score=5, summary=chr(34)+chr(69)+chr(110)+chr(116)+chr(114)+chr(121)+chr(32)+chr(111)+chr(110)+chr(101)+chr(34), tags=chr(34)+chr(91)+chr(93)+chr(34))
-        e2 = dict(id=2, timestamp=chr(34)+chr(49)+chr(48)+chr(58)+chr(48)+chr(53)+chr(34), importance_score=3, summary=chr(34)+chr(69)+chr(110)+chr(116)+chr(114)+chr(121)+chr(32)+chr(116)+chr(119)+chr(111)+chr(34), tags=chr(34)+chr(91)+chr(92)+chr(34)+chr(114)+chr(97)+chr(103)+chr(92)+chr(34)+chr(93)+chr(34))
-        obj._session_render_entries([e1, e2])
-        self.assertEqual(obj.session_entries_list.count(), 2)
-    def test_render_entries_populates(self):
-        from tabs.session_browser_tab import SessionBrowserTabMixin
-        obj = SessionBrowserTabMixin()
-        self._mk(obj)
         obj._session_selected_session_id = "sess-1"
         e1 = {"id": 1, "timestamp": "10:00", "importance_score": 5, "summary": "Entry one", "tags": "[]"}
         e2 = {"id": 2, "timestamp": "10:05", "importance_score": 3, "summary": "Entry two", "tags": '["rag"]'}

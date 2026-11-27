@@ -6,7 +6,6 @@ plus mixin helper methods using lightweight mock parents.
 """
 
 import os
-import sys
 import sqlite3
 import tempfile
 import unittest
@@ -54,7 +53,7 @@ class TestNodeTypeColors(unittest.TestCase):
 
     def test_all_colors_are_valid_hex(self):
         import re
-        for type_name, (color, display_name) in NODE_TYPE_COLORS.items():
+        for type_name, (color, _display_name) in NODE_TYPE_COLORS.items():
             self.assertTrue(
                 re.match(r"^#[0-9A-Fa-f]{6}$", color),
                 f"{type_name} color {color!r} is not a valid 6-digit hex",
@@ -422,7 +421,7 @@ class TestOnNodeDragged(unittest.TestCase):
     def test_throttles_db_writes_every_10th_call(self):
         """_save_node_position should only be called every 10th drag."""
         parent = self.parent
-        for i in range(9):
+        for _i in range(9):
             NeuralGraphTabMixin._on_node_dragged(parent, 1, 50.0, 0.0)
         parent._save_node_position.assert_not_called()
         # 10th call should persist

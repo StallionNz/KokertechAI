@@ -16,7 +16,6 @@ NOTE: Historical cross-file QApplication singleton issue (conftest.py) — now r
 import unittest
 import os
 import tempfile
-import sys
 from unittest.mock import MagicMock, patch, call
 
 # ═══════════════════════════════════════════════════════════════════════════

@@ -7,7 +7,6 @@ import json
 import datetime
 from contextlib import closing
 from unittest.mock import patch, MagicMock
-import requests
 import numpy as np
 import memory_vault
 
@@ -146,6 +145,38 @@ class TestEpisodicJournal(unittest.TestCase):
         mem_id = memory_vault.store_episodic("Test journal entry", session_id="test-session")
         self.assertGreater(mem_id, 0)
 
+    def test_store_episodic_rolls_back_when_fts_sync_fails(self):
+        """ANTI-FRAGILITY: the journal row and its FTS entry commit together.
+
+        The 2026-11-19 audit found ``store_episodic`` committing the
+        ``episodic_journal`` row BEFORE the FTS sync, whose helper swallowed
+        ``sqlite3.OperationalError``. A failed sync therefore left an entry
+        stored but permanently unsearchable: present in recent-episodic reads,
+        absent from every FTS-backed search, and never repaired.
+
+        The ``assertEqual`` fires if the commit moves back in front of the sync
+        or the helper swallows the error again.
+        """
+        import sqlite3
+        from unittest.mock import patch
+
+        before_ids = {e["id"] for e in memory_vault.get_recent_episodic(limit=1000)}
+        with patch.object(
+            memory_vault,
+            "_fts_sync_episodic_insert",
+            side_effect=sqlite3.OperationalError("fts unavailable"),
+        ):
+            with self.assertRaises(sqlite3.OperationalError):
+                memory_vault.store_episodic(
+                    "atomic episode", session_id="s-atomic", importance=8
+                )
+        after_ids = {e["id"] for e in memory_vault.get_recent_episodic(limit=1000)}
+        self.assertEqual(
+            before_ids,
+            after_ids,
+            "the journal row must be rolled back together with its FTS entry",
+        )
+
     def test_store_and_retrieve_episodic(self):
         memory_vault.store_episodic("Entry one", session_id="s1", tags=["tag1"])
         memory_vault.store_episodic("Entry two", session_id="s1", tags=["tag2"])
@@ -270,6 +301,21 @@ class TestWeightedEpisodicContext(unittest.TestCase):
         crit_idx = ctx.index("Old but critical")
         triv_idx = ctx.index("Recent but trivial")
         self.assertLess(crit_idx, triv_idx, "High-importance old entry should rank higher")
+
+    def test_old_high_importance_entry_outside_newest_window_is_scored(self):
+        """ANTI-FRAGILITY: the candidate pool must not be just the newest rows.
+
+        Fetching only ``limit * 2`` rows made the documented importance weight
+        unreachable for older entries: five recent trivial entries pushed the
+        critical one out of the pool before it was ever scored.
+        """
+        for i in range(5):
+            self._insert_entry(f"Recent trivial {i}", importance=1, minutes_ago=i + 1)
+        self._insert_entry("Ancient critical outage", importance=10, minutes_ago=60 * 24 * 30)
+
+        ctx = memory_vault.get_episodic_context(limit=2)
+
+        self.assertIn("Ancient critical outage", ctx)
 
     def test_recency_boost_similar_importance(self):
         """Among entries with similar importance, newer ones rank higher."""
@@ -994,7 +1040,7 @@ class TestCrossEncoderFallbackWarning(unittest.TestCase):
              patch.object(memory_vault.logger, 'debug') as mock_debug, \
              patch.object(memory_vault.logger, 'warning') as mock_warn, \
              patch.object(
-                 memory_vault.importlib.util, 'find_spec') as mock_find_spec:
+                 memory_vault.importlib.util, 'find_spec'):
             returned = memory_vault._cross_encoder_rerank('query', results)
 
         # Env-gate short-circuits BEFORE any log or model code.
@@ -2030,6 +2076,199 @@ class TestNeuralMemoryGraphTemporal(unittest.TestCase):
         for node in res["nodes"]:
             nid = node["id"]
             self.assertEqual(node["path_weight"], res["traversal_weights"][nid])
+
+
+class TestBatchPersistenceAndConsolidationPerf(unittest.TestCase):
+    """ANTI-FRAGILITY: Atomic FTS batch commits in store_memories_batch and batched consolidate_episodic."""
+
+    def test_fts_sync_core_insert_commit_false_stays_in_transaction(self):
+        """_fts_sync_core_insert(..., commit=False) leaves the transaction open for atomic rollback/commit."""
+        import vault.search as vs
+
+        memory_vault.ensure_tables_exist()
+        with memory_vault.get_conn() as conn:
+            cur = conn.execute(
+                "INSERT INTO core_memories (timestamp, content, node_type, importance_score, tags) "
+                "VALUES ('2026-11-18 00:00:00', 'uncommitted atomic row', 'fact', 5, '[]')"
+            )
+            rid = cur.lastrowid
+            memory_vault._fts_sync_core_insert(conn, rid, "uncommitted atomic row", commit=False)
+            self.assertTrue(conn.in_transaction)
+            conn.rollback()
+
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM core_memories WHERE id = ?", (rid,)).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM core_memories_fts WHERE rowid = ?", (rid,)).fetchone()[0],
+                0,
+            )
+
+            # Also verify vault.search._fts_sync_core_insert honors commit=False
+            cur2 = conn.execute(
+                "INSERT INTO core_memories (timestamp, content, node_type, importance_score, tags) "
+                "VALUES ('2026-11-18 00:00:00', 'vault search fts atomic', 'fact', 5, '[]')"
+            )
+            rid2 = cur2.lastrowid
+            vs._fts_sync_core_insert(conn, rid2, "vault search fts atomic", commit=False)
+            self.assertTrue(conn.in_transaction)
+            conn.rollback()
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM core_memories_fts WHERE rowid = ?", (rid2,)).fetchone()[0],
+                0,
+            )
+
+    def test_store_memories_batch_commits_once_with_fts_sync(self):
+        """store_memories_batch commits core_memories and core_memories_fts in ONE SQLite transaction."""
+        memory_vault.ensure_tables_exist()
+
+        class _CommitCountingConn:
+            def __init__(self, real_conn):
+                self._conn = real_conn
+                self.commit_count = 0
+
+            def commit(self):
+                self.commit_count += 1
+                return self._conn.commit()
+
+            def __getattr__(self, name):
+                return getattr(self._conn, name)
+
+        real_conn = memory_vault._get_conn()
+        proxy = _CommitCountingConn(real_conn)
+        orig_return = memory_vault._return_conn
+
+        def _unwrap_return(c):
+            orig_return(c._conn if isinstance(c, _CommitCountingConn) else c)
+
+        items = [f"Batch atomic document chunk {i}" for i in range(10)]
+        with patch.object(memory_vault, "_get_conn", return_value=proxy), \
+             patch.object(memory_vault, "_return_conn", side_effect=_unwrap_return):
+            ids = memory_vault.store_memories_batch(items, precomputed_embeddings=[None] * len(items))
+
+        self.assertEqual(len(ids), 10)
+        self.assertEqual(proxy.commit_count, 1)
+
+        with memory_vault.get_conn() as conn:
+            fts_count = conn.execute(
+                "SELECT COUNT(*) FROM core_memories_fts WHERE rowid IN (SELECT value FROM json_each(?))",
+                (json.dumps(ids),),
+            ).fetchone()[0]
+        self.assertEqual(fts_count, 10)
+
+    def test_consolidate_episodic_batched_embeddings_and_atomic_promotion(self):
+        """consolidate_episodic chunks rows, batches embeddings once per chunk, and commits atomically."""
+        import vault.core as vc
+
+        memory_vault.ensure_tables_exist()
+        for i in range(10):
+            memory_vault.store_episodic(f"High value episode {i}", session_id="s_batch", importance=8)
+        for i in range(2):
+            memory_vault.store_episodic(f"Low value episode {i}", session_id="s_batch", importance=2)
+
+        embed_calls = []
+
+        def _fake_batch_embed(texts):
+            embed_calls.append(len(texts))
+            return [[0.1] * vc._EMBEDDING_DIM for _ in texts]
+
+        env_clean = {k: v for k, v in os.environ.items() if k != "KOKERTECH_SKIP_EMBEDDINGS"}
+        with patch.dict(os.environ, env_clean, clear=True), \
+             patch("vault.core.get_embeddings_batch", side_effect=_fake_batch_embed):
+            promoted = memory_vault.consolidate_episodic(
+                importance_threshold=6, max_age_days=365, batch_size=4
+            )
+
+        self.assertEqual(promoted, 10)
+        self.assertEqual(embed_calls, [4, 4, 2])
+
+        # Second run must be strictly idempotent
+        self.assertEqual(
+            memory_vault.consolidate_episodic(importance_threshold=6, max_age_days=365, batch_size=4),
+            0,
+        )
+
+        with memory_vault.get_conn() as conn:
+            core_rows = conn.execute(
+                "SELECT id, content, embedding FROM core_memories WHERE node_type = 'episodic'"
+            ).fetchall()
+            promoted_count = conn.execute(
+                "SELECT COUNT(*) FROM episodic_journal WHERE promoted = 1"
+            ).fetchone()[0]
+            unpromoted_count = conn.execute(
+                "SELECT COUNT(*) FROM episodic_journal WHERE promoted = 0"
+            ).fetchone()[0]
+            fts_count = conn.execute(
+                "SELECT COUNT(*) FROM core_memories_fts WHERE rowid IN (SELECT id FROM core_memories WHERE node_type = 'episodic')"
+            ).fetchone()[0]
+
+        self.assertEqual(len(core_rows), 10)
+        self.assertTrue(all(r["embedding"] is not None for r in core_rows))
+        self.assertEqual(promoted_count, 10)
+        self.assertEqual(unpromoted_count, 2)
+        self.assertEqual(fts_count, 10)
+
+    def test_consolidate_episodic_respects_skip_embeddings_env(self):
+        """KOKERTECH_SKIP_EMBEDDINGS bypasses get_embeddings_batch during consolidation."""
+        memory_vault.ensure_tables_exist()
+        for i in range(3):
+            memory_vault.store_episodic(f"Skip emb episode {i}", session_id="s_skip", importance=9)
+
+        with patch.dict(os.environ, {"KOKERTECH_SKIP_EMBEDDINGS": "1"}), \
+             patch("vault.core.get_embeddings_batch") as mock_embed:
+            promoted = memory_vault.consolidate_episodic(importance_threshold=6, max_age_days=365)
+
+        self.assertEqual(promoted, 3)
+        mock_embed.assert_not_called()
+
+    def test_consolidate_episodic_rollback_prevents_half_promoted_state(self):
+        """If a batch fails mid-transaction, both core_memories inserts and promoted=1 roll back atomically."""
+        memory_vault.ensure_tables_exist()
+        for i in range(3):
+            memory_vault.store_episodic(f"Atomic rollback episode {i}", session_id="s_rb", importance=9)
+
+        call_num = {"n": 0}
+
+        def _boom_on_second(conn, mem_id, content, commit=True):
+            call_num["n"] += 1
+            if call_num["n"] == 2:
+                raise RuntimeError("simulated mid-batch crash")
+
+        with patch.object(memory_vault, "_fts_sync_core_insert", side_effect=_boom_on_second):
+            promoted = memory_vault.consolidate_episodic(
+                importance_threshold=6, max_age_days=365, batch_size=64
+            )
+
+        self.assertEqual(promoted, 0)
+        with memory_vault.get_conn() as conn:
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM core_memories WHERE node_type = 'episodic'").fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM episodic_journal WHERE promoted = 1").fetchone()[0],
+                0,
+            )
+
+        # Retry succeeds cleanly with zero duplicates
+        self.assertEqual(
+            memory_vault.consolidate_episodic(importance_threshold=6, max_age_days=365, batch_size=64),
+            3,
+        )
+
+    def test_consolidate_episodic_honors_mocked_store_memory(self):
+        """When tests patch memory_vault.store_memory, consolidate_episodic delegates to the mock."""
+        memory_vault.ensure_tables_exist()
+        memory_vault.store_episodic("Mocked store one", session_id="s_mock", importance=8)
+        memory_vault.store_episodic("Mocked store two", session_id="s_mock", importance=9)
+
+        with patch.object(memory_vault, "store_memory", return_value=123) as mock_store:
+            promoted = memory_vault.consolidate_episodic(importance_threshold=6, max_age_days=365)
+
+        self.assertEqual(promoted, 2)
+        self.assertEqual(mock_store.call_count, 2)
+
 
 
 

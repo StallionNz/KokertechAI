@@ -11,7 +11,6 @@ NOTE: Cross-file QApp isolation handled by conftest.py Phase 4.
 """
 
 import unittest
-import sys
 import threading
 from unittest.mock import MagicMock, patch
 
@@ -47,7 +46,7 @@ class _TestDashboard:
         if hasattr(self, "file_logger"):
             try:
                 self.file_logger.info(msg)
-            except Exception:
+            except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
                 pass
 
 def _make_dash():
@@ -255,15 +254,13 @@ class TestWakeWordDetection(unittest.TestCase):
 
     def test_schedules_hotkey_voice(self):
         from app_core import KokertechDashboard
-        with patch("app_hotkeys.QTimer") as mock_qtimer:
+        with patch("app_hotkeys.run_on_main_thread") as mock_dispatch:
             KokertechDashboard._on_wake_word_detected(self.d)
-            mock_qtimer.singleShot.assert_called_once_with(
-                0, self.d._do_hotkey_voice)
+            mock_dispatch.assert_called_once_with(self.d._do_hotkey_voice)
 
     def test_handles_exception_gracefully(self):
         from app_core import KokertechDashboard
-        with patch("app_hotkeys.QTimer") as mock_qtimer:
-            mock_qtimer.singleShot.side_effect = RuntimeError("Timer error")
+        with patch("app_hotkeys.run_on_main_thread", side_effect=RuntimeError("Timer error")):
             KokertechDashboard._on_wake_word_detected(self.d)
             self.d.file_logger.warning.assert_called()
 
@@ -294,9 +291,8 @@ class TestWakeWordCloseEvent(unittest.TestCase):
         d = self._make_bare()
         d._wake_stop = _event()
         d._wake_thread = _thread(alive=False)
-        stop_ref = d._wake_stop  # capture before nullify
         event = MagicMock()
-        with patch("keyboard.unhook_all") as mock_kb, \
+        with patch("keyboard.unhook_all"), \
              patch("app_lifecycle._call_with_timeout", return_value=None), \
              patch("mcp_server.stop_http_server"), \
              patch("app_lifecycle.CONFIG",
@@ -312,7 +308,7 @@ class TestWakeWordCloseEvent(unittest.TestCase):
     def test_close_handles_no_wake_attrs(self):
         d = self._make_bare()
         event = MagicMock()
-        with patch("keyboard.unhook_all") as mock_kb, \
+        with patch("keyboard.unhook_all"), \
              patch("app_lifecycle._call_with_timeout", return_value=None), \
              patch("mcp_server.stop_http_server"), \
              patch("app_lifecycle.CONFIG",
@@ -330,7 +326,7 @@ class TestWakeWordCloseEvent(unittest.TestCase):
         stop_ref = d._wake_stop  # capture before nullify
         thread_ref = d._wake_thread  # capture before nullify
         event = MagicMock()
-        with patch("keyboard.unhook_all") as mock_kb, \
+        with patch("keyboard.unhook_all"), \
              patch("app_lifecycle._call_with_timeout", return_value=None), \
              patch("mcp_server.stop_http_server"), \
              patch("app_lifecycle.CONFIG",

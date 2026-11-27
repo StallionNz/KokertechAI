@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Decompile Python 3.12 .pyc files using marshal-loaded code objects."""
 
-import sys
 import marshal
 import pathlib
 import types
@@ -71,7 +70,7 @@ def _is_empty_body(insts, code_obj, start=0):
     return False
 
 
-def _read_expression(insts, start, code_obj):
+def _read_expression(insts, start, code_obj):  # noqa: C901 — legacy god-function; decomposition tracked in LINT_DEBT_REPORT_KokertechAI_20261125.md §8
     """Read a single expression from the bytecode instruction stream.
 
     Simulates the Python 3.12 stack machine to reconstruct an expression
@@ -484,12 +483,12 @@ def _build_exception_table(code_obj):
             entries = dis._parse_exception_table(code_obj)
             for entry in entries:
                 result[entry.target] = (entry.start, entry.end, entry.depth)
-    except Exception:
+    except Exception:  # noqa: S110, BLE001 — decompiler fallback: an unresolvable construct is skipped, not fatal
         pass
     return result
 
 
-def _build_handler_map(insts, code_obj, offset_to_idx):
+def _build_handler_map(insts, code_obj, offset_to_idx):  # noqa: C901 — legacy god-function; decomposition tracked in LINT_DEBT_REPORT_KokertechAI_20261125.md §8
     """Pre-scan instructions to find try/except handler boundaries.
 
     Python 3.14 bytecode for try/except uses PUSH_EXC_INFO to mark
@@ -540,7 +539,6 @@ def _build_handler_map(insts, code_obj, offset_to_idx):
             continue
 
         # Found a handler group starting at index i
-        group_start = i
         group_handlers = []
 
         # Scan forward through all except clauses in this group
@@ -726,7 +724,7 @@ def _try_emit_import(name, val, prefix):
     return None
 
 
-def decompile_body(code_obj, indent=4, insts=None, is_class_body=False):
+def decompile_body(code_obj, indent=4, insts=None, is_class_body=False):  # noqa: C901 — legacy god-function; decomposition tracked in LINT_DEBT_REPORT_KokertechAI_20261125.md §8
 
     """Decompile a code object's body into Python source statements.
 
@@ -1138,8 +1136,6 @@ def decompile_body(code_obj, indent=4, insts=None, is_class_body=False):
         if op == 'GET_ITER':
             i += 1
             if i < len(insts) and insts[i].opname == 'FOR_ITER':
-                loop_end_offset = insts[i].arg
-
                 # Get the iterable from the stack
                 iterable = expr_stack.pop() if expr_stack else 'None'
 
@@ -1320,7 +1316,7 @@ def _get_docstring(code_obj):
                     val = code_obj.co_consts[prev_load_const.arg]
                     if isinstance(val, str) and len(val) > 3:
                         return val
-        except Exception:
+        except Exception:  # noqa: S110, BLE001 — decompiler fallback: an unresolvable construct is skipped, not fatal
             pass
         return ""
     else:
@@ -1355,7 +1351,7 @@ def load_code(path):
     with open(path, "rb") as f:
         data = f.read()
     hdr = 16
-    return marshal.loads(data[hdr:])
+    return marshal.loads(data[hdr:])  # noqa: S302 — tool purpose: unmarshals a local .pyc
 
 
 # Decorator names detected at class-body bytecode level
@@ -1461,7 +1457,7 @@ def detect_decorators(class_code):
                     code_obj, stmt_name = _find_method_call_in_class(instructions, i + 2)
                     if code_obj is not None:
                         decorators[id(code_obj)] = f'@{instr.argrepr}.{next1.argrepr}'
-    except Exception:
+    except Exception:  # noqa: S110, BLE001 — decompiler fallback: an unresolvable construct is skipped, not fatal
         pass
     return decorators
 
@@ -1509,7 +1505,7 @@ def _deduplicate_methods(class_code):
                 filtered = [i for i in insts
                            if i.opname not in ('RESUME', 'CACHE', 'NOT_TAKEN', 'EXTENDED_ARG')]
                 n_insts = len(filtered)
-            except Exception:
+            except Exception:  # noqa: BLE001 — decompiler fallback: a bad construct is skipped, not fatal
                 n_insts = 0
             
             if name not in groups:
@@ -1563,7 +1559,7 @@ def get_params(code):
     return ", ".join(args)
 
 
-def reconstruct(code, module_name="", skip_properties=False):
+def reconstruct(code, module_name="", skip_properties=False):  # noqa: C901 — legacy god-function; decomposition tracked in LINT_DEBT_REPORT_KokertechAI_20261125.md §8
     lines = []
     is_mod = code.co_name == "<module>"
 
@@ -1674,7 +1670,7 @@ def reconstruct(code, module_name="", skip_properties=False):
                                 body_lines = decompile_body(cc, indent=8, is_class_body=True)
                                 for bl in body_lines:
                                     lines.append(bl)
-                            except Exception:
+                            except Exception:  # noqa: BLE001 — decompiler fallback: a bad construct is skipped, not fatal
                                 lines.append("        pass")
                             lines.append("")
                             methods_found += 1
@@ -1691,7 +1687,7 @@ def reconstruct(code, module_name="", skip_properties=False):
                             body_lines = decompile_body(cc, indent=8)
                             for bl in body_lines:
                                 lines.append(bl)
-                        except Exception:
+                        except Exception:  # noqa: BLE001 — decompiler fallback: a bad construct is skipped, not fatal
                             lines.append("        pass")
                         lines.append("")
                         methods_found += 1
@@ -1714,7 +1710,7 @@ def reconstruct(code, module_name="", skip_properties=False):
                     body_lines = decompile_body(c, indent=4)
                     for bl in body_lines:
                         lines.append(bl)
-                except Exception:
+                except Exception:  # noqa: BLE001 — decompiler fallback: a bad construct is skipped, not fatal
                     lines.append("    raise NotImplementedError()")
                 lines.append("")
 

@@ -90,7 +90,6 @@ class TestMixinGetColor(unittest.TestCase):
     """Test _tb_get_color -- hex color retrieval with validation."""
 
     def setUp(self):
-        from unittest.mock import patch
         # No pyqtSignal in this module - mixin has no signals
         from tabs.theme_builder_tab import ThemeBuilderTabMixin, THEME_SLOTS
         self.mixin = ThemeBuilderTabMixin()
@@ -148,7 +147,7 @@ class TestMixinGetCurrentColors(unittest.TestCase):
         from tabs.theme_builder_tab import ThemeBuilderTabMixin, THEME_SLOTS
         self.mixin = ThemeBuilderTabMixin()
         self.mixin.tb_color_inputs = {}
-        for slot_key, _label, default in THEME_SLOTS:
+        for slot_key, _label, _default in THEME_SLOTS:
             hex_input = MagicMock()
             hex_input.text.return_value = "#FF0000"
             swatch = MagicMock()

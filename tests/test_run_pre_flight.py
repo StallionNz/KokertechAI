@@ -136,7 +136,7 @@ def _invoke(wrapper_path, *, json_mode=False, timeout=120):
     if sys.platform == "win32":
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
     try:
-        result = subprocess.run(cmd, **kwargs)
+        result = subprocess.run(cmd, **kwargs)  # noqa: S603 — fixed argv list for the repo script under test; no shell
     finally:
         tmp_out.close()
         tmp_err.close()
@@ -178,8 +178,8 @@ def _bash_works() -> bool:
         )
         if sys.platform == "win32":
             kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-        result = subprocess.run(
-            ["bash", "-c", f'"{sys.executable}" "{stub.as_posix()}"'],
+        result = subprocess.run(  # noqa: S603 — fixed argv list for the repo script under test; no shell
+            [shutil.which("bash") or "bash", "-c", f'"{sys.executable}" "{stub.as_posix()}"'],
             **kwargs,
         )
         tmp_out.close()

@@ -11,7 +11,7 @@ class TestKokertechLogger(unittest.TestCase):
     @patch('os.makedirs')
     def test_init_creates_directory(self, mock_makedirs):
         # Test that the logger creates the nested directory if needed
-        logger = kokertech_logger.KokertechLogger("C:\\FakeWorkspace\\logs\\test_log.txt")
+        kokertech_logger.KokertechLogger("C:\\FakeWorkspace\\logs\\test_log.txt")
         mock_makedirs.assert_called_once_with("C:\\FakeWorkspace\\logs", exist_ok=True)
 
     @patch('builtins.open', new_callable=mock_open)

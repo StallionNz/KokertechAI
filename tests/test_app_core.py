@@ -53,7 +53,7 @@ class TestDashboardInitBranches:
             try:
                 self._dashboard.setParent(None)
                 self._dashboard.deleteLater()
-            except Exception:
+            except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
                 pass
         # Flush Qt events to process the deferred deleteLater() and prevent
         # stale timer callbacks from crashing when the next dashboard is
@@ -66,7 +66,7 @@ class TestDashboardInitBranches:
         for p in self._patches:
             try:
                 p.stop()
-            except Exception:
+            except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
                 pass
 
     def _make(self, is_first_run=False, notify_raises=False, onboard_raises=False,
@@ -152,7 +152,7 @@ class TestDashboardInitBranches:
         return w
 
     def test_auto_start_api_true(self):
-        w = self._make(auto_start_api=True)
+        self._make(auto_start_api=True)
         # Flush Qt events to trigger QTimer.singleShot(0) → _deferred_init_dashboard
         from PyQt6.QtWidgets import QApplication
         app = QApplication.instance()
@@ -163,7 +163,7 @@ class TestDashboardInitBranches:
         self._mocks["startup_api_check"].assert_called_once()
 
     def test_auto_start_api_false(self):
-        w = self._make(auto_start_api=False)
+        self._make(auto_start_api=False)
         from PyQt6.QtWidgets import QApplication
         app = QApplication.instance()
         if app:
@@ -184,7 +184,7 @@ class TestDashboardInitBranches:
 
     def test_discovery_probe_on_startup_false(self):
         """ANTI-FRAGILITY: [EXT-13] discovery_probe_on_startup False does not dispatch probe."""
-        w = self._make(discovery_probe_on_startup=False)
+        self._make(discovery_probe_on_startup=False)
         from PyQt6.QtWidgets import QApplication
         app = QApplication.instance()
         if app:
@@ -201,22 +201,149 @@ class TestDashboardInitBranches:
         assert not (w.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
 
     def test_onboarding_not_first_run(self):
-        w = self._make()
+        self._make()
         self._mocks["is_first_run"].assert_called_once()
 
     def test_onboarding_first_run_hides_and_schedules(self):
-        w = self._make(is_first_run=True)
+        self._make(is_first_run=True)
         self._mocks["is_first_run"].assert_called_once()
 
     def test_notification_init_exception_handled(self):
         """When get_notification_manager raises, __init__ logs debug and continues."""
-        w = self._make(notify_raises=True)
+        self._make(notify_raises=True)
         self._mocks["is_first_run"].assert_called_once()  # init completes
 
     def test_onboarding_exception_handled(self):
         """When is_first_run raises, __init__ catches and logs debug."""
         _ = self._make(onboard_raises=True)
         # init completes without crash
+
+    @pytest.mark.parametrize("mod_name", ["app_core", "main"])
+    def test_fatal_exception_handler_logs_to_crash_log(self, tmp_path, mod_name):
+        """REGRESSION GUARD: _fatal_exception_handler logs uncaught exceptions to crash.log."""
+        import importlib
+        mod = importlib.import_module(mod_name)
+        fake_entry = tmp_path / f"{mod_name}.py"
+        fake_entry.write_text("", encoding="utf-8")
+        try:
+            raise ValueError("simulated crash")
+        except ValueError as exc:
+            with patch.object(mod, "__file__", str(fake_entry)), \
+                 patch.object(sys, "__excepthook__") as mock_hook:
+                mod._fatal_exception_handler(type(exc), exc, exc.__traceback__)
+                mock_hook.assert_called_once()
+        crash_log = tmp_path / "crash.log"
+        assert crash_log.exists()
+        content = crash_log.read_text(encoding="utf-8")
+        assert "FATAL EXCEPTION" in content
+        assert "simulated crash" in content
+
+    @pytest.mark.parametrize("mod_name", ["app_core", "main"])
+    def test_fatal_exception_handler_keyboard_interrupt_passthrough(self, tmp_path, mod_name):
+        import importlib
+        mod = importlib.import_module(mod_name)
+        fake_entry = tmp_path / f"{mod_name}.py"
+        fake_entry.write_text("", encoding="utf-8")
+        exc = KeyboardInterrupt()
+        with patch.object(mod, "__file__", str(fake_entry)), \
+             patch.object(sys, "__excepthook__") as mock_hook:
+            mod._fatal_exception_handler(KeyboardInterrupt, exc, None)
+            mock_hook.assert_called_once_with(KeyboardInterrupt, exc, None)
+        assert not (tmp_path / "crash.log").exists()
+
+    def test_fatal_exception_handler_tempdir_fallback_on_oserror(self, tmp_path):
+        import tempfile
+        import app_core
+        ro_dir = tmp_path / "ro"
+        fallback_dir = tmp_path / "fallback"
+        fallback_dir.mkdir()
+        real_open = open
+
+        def _fail_first_open(path, *args, **kwargs):
+            if str(ro_dir) in str(path):
+                raise OSError("Read-only filesystem")
+            return real_open(path, *args, **kwargs)
+
+        try:
+            raise RuntimeError("fallback crash")
+        except RuntimeError as exc:
+            with patch("builtins.open", side_effect=_fail_first_open), \
+                 patch("os.makedirs"), \
+                 patch.object(tempfile, "gettempdir", return_value=str(fallback_dir)), \
+                 patch.object(sys, "__excepthook__") as mock_hook:
+                app_core._fatal_exception_handler(
+                    type(exc), exc, exc.__traceback__,
+                    candidate_dirs=(str(ro_dir), str(fallback_dir)),
+                )
+                mock_hook.assert_called_once()
+        crash_log = fallback_dir / "crash.log"
+        assert crash_log.exists()
+        assert "fallback crash" in crash_log.read_text(encoding="utf-8")
+
+    def test_main_import_does_not_mutate_excepthook_and_main_starts_dashboard(self):
+        import importlib
+        import threading
+        prev_sys = sys.excepthook
+        prev_thr = threading.excepthook
+        if "main" in sys.modules:
+            del sys.modules["main"]
+        main_mod = importlib.import_module("main")
+        assert sys.excepthook is prev_sys
+        assert threading.excepthook is prev_thr
+
+        mock_app = MagicMock()
+        mock_app.exec.return_value = 0
+        mock_win = MagicMock()
+        try:
+            with patch.object(main_mod, "QApplication", return_value=mock_app), \
+                 patch.object(main_mod, "KokertechDashboard", return_value=mock_win), \
+                 patch.object(main_mod, "QGuiApplication"):
+                rc = main_mod.main()
+            assert rc == 0
+            mock_win.show.assert_called_once()
+            mock_app.exec.assert_called_once()
+            assert sys.excepthook is main_mod._fatal_exception_handler
+            assert threading.excepthook is main_mod._thread_exception_handler
+        finally:
+            sys.excepthook = prev_sys
+            threading.excepthook = prev_thr
+
+    def test_move_and_resize_event_delegate_geometry_save(self):
+        from app_core import KokertechDashboard
+        assert "moveEvent" in KokertechDashboard.__dict__
+        assert "resizeEvent" in KokertechDashboard.__dict__
+        w = self._make()
+        w._schedule_geometry_save = MagicMock()
+        with patch("app_core.QMainWindow.moveEvent") as mock_mv, \
+             patch("app_core.QMainWindow.resizeEvent") as mock_rs:
+            ev = MagicMock()
+            w.moveEvent(ev)
+            w.resizeEvent(ev)
+            mock_mv.assert_called_once_with(w, ev)
+            mock_rs.assert_called_once_with(w, ev)
+        assert w._schedule_geometry_save.call_count == 2
+
+    def test_prewarm_model_uses_public_provider_api(self):
+        import threading
+        from app_core import KokertechDashboard
+        w = KokertechDashboard.__new__(KokertechDashboard)
+        w.file_logger = MagicMock()
+        w._set_model_status = MagicMock()
+        w.refresh_model_status_ui = MagicMock()
+        mock_provider = MagicMock()
+        mock_provider.model_file = "test.gguf"
+        mock_provider.prewarm = MagicMock(return_value=(True, 0.2))
+
+        def _run_sync(target=None, **kwargs):
+            if target.__name__ == "_load_in_background":
+                target()
+            return MagicMock()
+
+        with patch("ai_base.get_provider", return_value=mock_provider), \
+             patch.object(threading, "Thread", side_effect=_run_sync):
+            w._prewarm_model()
+        mock_provider.prewarm.assert_called_once_with("test.gguf")
+        w._set_model_status.assert_any_call("🟢 Model ready (0.2s)", "#10B981")
 
 @pytest.mark.real_onboarding
 class TestRunOnboardingOrShow(unittest.TestCase):

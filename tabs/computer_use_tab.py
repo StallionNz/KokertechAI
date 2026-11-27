@@ -10,6 +10,9 @@ if TYPE_CHECKING:
 
 
 class ComputerUseTabMixin:
+    #: Success message prefix returned by ``computer_use.screenshot()``.
+    SCREENSHOT_OK_PREFIX = "Screenshot saved to "
+
     @property
     def context(self) -> "DashboardContext":
         """Return the shared DashboardContext, falling back to legacy attributes if ctx is unset."""
@@ -83,9 +86,16 @@ class ComputerUseTabMixin:
         btn_click = QPushButton("Click")
         btn_click.clicked.connect(self._cu_click)
         btn_row.addWidget(btn_click)
-        btn_scroll = QPushButton("Scroll ↑")
-        btn_scroll.clicked.connect(lambda: self._cu_scroll(3))
-        btn_row.addWidget(btn_scroll)
+        # pyautogui.scroll() convention: positive = wheel UP, negative = DOWN.
+        # Both directions need a button, otherwise the UI can only scroll up.
+        btn_scroll_up = QPushButton("Scroll ↑")
+        btn_scroll_up.setToolTip("Scroll up 3 clicks at the cursor position")
+        btn_scroll_up.clicked.connect(lambda: self._cu_scroll(3))
+        btn_row.addWidget(btn_scroll_up)
+        btn_scroll_down = QPushButton("Scroll ↓")
+        btn_scroll_down.setToolTip("Scroll down 3 clicks at the cursor position")
+        btn_scroll_down.clicked.connect(lambda: self._cu_scroll(-3))
+        btn_row.addWidget(btn_scroll_down)
         btn_screenshot = QPushButton("Screenshot")
         btn_screenshot.clicked.connect(self._cu_screenshot)
         btn_row.addWidget(btn_screenshot)
@@ -226,11 +236,16 @@ class ComputerUseTabMixin:
             result = cu.screenshot()
             self._cu_log(result)
 
-            if "✅" not in result:
+            # computer_use.screenshot() returns "Screenshot saved to <path>" on
+            # success and an error string otherwise ("screenshot failed: ...",
+            # blocked by the safety gate, pyautogui missing). Match that real
+            # prefix: a stale "✅" check never matched, so every capture
+            # silently aborted before vision analysis ran.
+            if not result.startswith(self.SCREENSHOT_OK_PREFIX):
+                self._cu_log("❌ Screenshot not captured — skipping vision analysis.")
                 return
 
-            # Extract the file path from the result
-            path = result.replace("✅ Screenshot saved to ", "").strip()
+            path = result[len(self.SCREENSHOT_OK_PREFIX):].strip()
             if not os.path.exists(path):
                 self._cu_log("❌ Screenshot file not found for analysis.")
                 return
@@ -252,7 +267,7 @@ class ComputerUseTabMixin:
                 self._cu_log(analysis[:1000])
             except ImportError as e:
                 self._cu_log(f"❌ Vision analysis unavailable: {e}")
-            except (RuntimeError, OSError, ValueError) as e:
+            except (RuntimeError, OSError, ValueError, TypeError) as e:
                 self._cu_log(f"❌ Analysis failed: {e}")
 
         if _sync or "PYTEST_CURRENT_TEST" in os.environ:

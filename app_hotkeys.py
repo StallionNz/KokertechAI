@@ -28,7 +28,7 @@ def _get_keyboard_module():
     try:
         import keyboard  # type: ignore
         return keyboard
-    except Exception:
+    except Exception:  # noqa: BLE001 — optional 'keyboard' dependency probe returns None
         return None
 
 try:
@@ -55,7 +55,9 @@ class AppHotkeysMixin:
         try:
             if hasattr(self, "file_logger"):
                 self.file_logger.info(msg)
-        except Exception:
+        except Exception:  # noqa: BLE001, S110 — file logger guard (logging may itself be unavailable)
+            # silent-catch audit: intentional — the audit-log fallback must not
+            # raise when logging itself is unavailable.
             pass
 
     def _start_wake_listener(self):
@@ -96,7 +98,7 @@ class AppHotkeysMixin:
 
     def _on_wake_word_detected(self):
         try:
-            QTimer.singleShot(0, self._do_hotkey_voice)
+            run_on_main_thread(self._do_hotkey_voice)
         except (RuntimeError, TypeError) as e:
             self.file_logger.warning(f"Wake word callback error: {e}")
 
@@ -122,15 +124,15 @@ class AppHotkeysMixin:
                 f"Hotkeys: trigger={trigger_hk}, read={read_hk}, voice={voice_hk}, "
                 f"hud={hud_hk}, companion_recovery={companion_recovery_hk}"
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — OS-level hotkey registration failure (logged)
             # Hotkey registration can fail due to OS permissions, antivirus, etc.
             if hasattr(self, "file_logger"):
                 self.file_logger.warning(f"Could not register hotkeys: {e}")
 
     def _hotkey_toggle_hud(self):
         try:
-            QTimer.singleShot(0, self._do_toggle_hud)
-        except RuntimeError as e:
+            run_on_main_thread(self._do_toggle_hud)
+        except (RuntimeError, TypeError) as e:
             if hasattr(self, "file_logger"):
                 self.file_logger.warning(f"HUD hotkey error: {e}")
 
@@ -185,8 +187,8 @@ class AppHotkeysMixin:
 
     def _hotkey_trigger_analysis(self):
         try:
-            QTimer.singleShot(0, self._do_hotkey_trigger)
-        except (RuntimeError) as e:
+            run_on_main_thread(self._do_hotkey_trigger)
+        except (RuntimeError, TypeError) as e:
             self.file_logger.warning(f"Hotkey trigger error: {e}")
 
     def _do_hotkey_trigger(self):
@@ -203,8 +205,8 @@ class AppHotkeysMixin:
         try:
             kb.send('ctrl+c')
             time.sleep(0.1)
-            QTimer.singleShot(0, self._do_hotkey_read)
-        except (RuntimeError, OSError) as e:
+            run_on_main_thread(self._do_hotkey_read)
+        except (RuntimeError, OSError, TypeError) as e:
             self.file_logger.warning(f"Hotkey read error: {e}")
 
     def _do_hotkey_read(self):
@@ -221,8 +223,8 @@ class AppHotkeysMixin:
 
     def _hotkey_voice_input(self):
         try:
-            QTimer.singleShot(0, self._do_hotkey_voice)
-        except (RuntimeError) as e:
+            run_on_main_thread(self._do_hotkey_voice)
+        except (RuntimeError, TypeError) as e:
             self.file_logger.warning(f"Hotkey voice error: {e}")
 
     def _do_hotkey_voice(self):
@@ -234,6 +236,15 @@ class AppHotkeysMixin:
             self.file_logger.warning(f"Hotkey voice error: {e}")
 
     def start_voice_record(self):
+        prev_vw = getattr(self, "voice_worker", None)
+        if prev_vw is not None:
+            try:
+                if hasattr(prev_vw, "isRunning") and prev_vw.isRunning():
+                    prev_vw.stop_recording()
+                    prev_vw.wait(500)
+            except RuntimeError:
+                # teardown guard: C++ QThread wrapper already deleted
+                pass
         self.btn_mic.setStyleSheet("background-color: #EF4444; color: white;")
         if hasattr(self, 'audio_waveform') and self.audio_waveform:
             self.audio_waveform.start_recording()

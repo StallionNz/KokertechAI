@@ -138,7 +138,7 @@ def classify_module(rel_path: str) -> str:
     return 'infrastructure'
 
 
-def analyze_repo() -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+def analyze_repo() -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:  # noqa: C901 — legacy god-function; decomposition tracked in LINT_DEBT_REPORT_KokertechAI_20261125.md §8
     repo_files: Dict[str, str] = {}
     for root, dirs, files in os.walk(_REPO_ROOT):
         dirs[:] = [d for d in dirs if d not in EXCLUDE_DIRS and not d.startswith('.')]

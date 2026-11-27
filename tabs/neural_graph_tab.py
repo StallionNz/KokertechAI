@@ -322,7 +322,7 @@ class NeuralGraphTabMixin:
         self.btn_edit_node.clicked.connect(self.action_edit_node)
         self.btn_delete_node = QPushButton("🗑️ Delete Node")
         self.btn_delete_node.setStyleSheet(
-            "background-color: #EF4444; color: white; font-weight: bold;"
+            "background-color: #B91C1C; color: #FFFFFF; font-weight: bold;"
         )
         self.btn_delete_node.setEnabled(False)
         self.btn_delete_node.clicked.connect(self.action_delete_node)
@@ -345,7 +345,7 @@ class NeuralGraphTabMixin:
 
         add_node_btn = QPushButton("➕ Add New Node")
         add_node_btn.setStyleSheet(
-            "background-color: #10B981; color: white; font-weight: bold;"
+            "background-color: #10B981; color: #09090B; font-weight: bold;"
         )
         add_node_btn.setToolTip("Create a new memory node in the knowledge graph")
         add_node_btn.clicked.connect(self._action_add_node)
@@ -1116,7 +1116,7 @@ class NeuralGraphTabMixin:
         self._on_node_click(node_id, type_label, content)
 
     def action_edit_node(self):
-        if not self.current_node_id:
+        if self.current_node_id is None or self.current_node_id == "":
             return
         new_content, ok = QInputDialog.getMultiLineText(
             self, "Edit Memory",
@@ -1140,7 +1140,8 @@ class NeuralGraphTabMixin:
                 for item in self.graph_scene.items():
                     if isinstance(item, NodeGraphicsItem) and (item.node_id == self.current_node_id or item.node_id == node_id_int):
                         item.content = self.current_node_content
-                        item.setToolTip(f"[{item.node_type.upper()}] Node #{item.node_id}\n{self.current_node_content[:200]}")
+                        node_type_label = getattr(item, "type_label", getattr(item, "node_type", "fact"))
+                        item.setToolTip(f"[{str(node_type_label).upper()}] Node #{item.node_id}\n{self.current_node_content[:200]}")
                         found_item = True
                         break
 
@@ -1155,11 +1156,11 @@ class NeuralGraphTabMixin:
 
                 if not found_item:
                     self.render_knowledge_graph()
-            except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
+            except (sqlite3.Error, OSError, ValueError, RuntimeError, AttributeError) as e:
                 self.context.log(f"⚠️ Edit failed: {e}")
 
     def action_delete_node(self):
-        if not self.current_node_id:
+        if self.current_node_id is None or self.current_node_id == "":
             return
         reply = QMessageBox.question(
             self, "Confirm Deletion",
@@ -1223,7 +1224,10 @@ class NeuralGraphTabMixin:
                 else:
                     hide_items.append(item)
             elif isinstance(item, EdgeItem):
-                keep_items.append(item)
+                if getattr(item, "source_id", None) in connected and getattr(item, "target_id", None) in connected:
+                    keep_items.append(item)
+                else:
+                    hide_items.append(item)
 
         # Ensure kept items are visible + at full opacity
         for item in keep_items:
@@ -1485,8 +1489,16 @@ class NeuralGraphTabMixin:
                 if not type_visible:
                     item.setVisible(False)
             elif isinstance(item, TextLabelItem):
-                # Hide labels of hidden nodes — will be handled by label visibility logic
-                pass
+                txt = item.toPlainText()
+                if "[" in txt and "]" in txt:
+                    try:
+                        nid_str = txt.split("[", 1)[1].split("]", 1)[0]
+                        nid_val = int(nid_str) if nid_str.isdigit() else nid_str
+                        node_type = self._get_node_type(nid_val)
+                        if node_type and not self._type_visibility.get(node_type, True):
+                            item.setVisible(False)
+                    except (ValueError, IndexError):
+                        pass
             elif isinstance(item, EdgeItem):
                 src_type = self._get_node_type(item.source_id)
                 tgt_type = self._get_node_type(item.target_id)
@@ -1560,7 +1572,12 @@ class NeuralGraphTabMixin:
         for item in self.graph_scene.items():
             if isinstance(item, NodeGraphicsItem):
                 total_count += 1
-                content_match = search in item.content.lower() if search else True
+                content_lower = getattr(item, "_content_lower", None)
+                if content_lower is None or getattr(item, "_content_cached_src", None) != item.content:
+                    content_lower = item.content.lower()
+                    item._content_lower = content_lower
+                    item._content_cached_src = item.content
+                content_match = search in content_lower if search else True
                 label_match = search in str(item.node_id) if search else True
                 visible = content_match or label_match if search else True
                 item.setVisible(visible)
@@ -1571,10 +1588,7 @@ class NeuralGraphTabMixin:
                     match_count += 1
                 else:
                     item.setPen(QPen(QColor(40, 40, 40), 4.0))
-
-        # Toggle labels and edges
-        for item in self.graph_scene.items():
-            if isinstance(item, TextLabelItem):
+            elif isinstance(item, TextLabelItem):
                 if search:
                     item.setVisible(
                         search in item.toPlainText().lower()
@@ -1977,8 +1991,19 @@ class NeuralGraphTabMixin:
         except (OSError, ValueError, json.JSONDecodeError) as e:
             QMessageBox.critical(self, 'Import Failed', f'Could not read file: {e}')
             return
-        entity_count = len(data.get('entities', []))
-        rel_count = len(data.get('relationships', []))
+        if not isinstance(data, dict):
+            QMessageBox.critical(
+                self, 'Import Failed',
+                f'Expected a JSON object with entities/relationships, got {type(data).__name__}.',
+            )
+            return
+        entities = data.get('entities') or []
+        relationships = data.get('relationships') or []
+        if not isinstance(entities, list) or not isinstance(relationships, list):
+            QMessageBox.critical(self, 'Import Failed', "'entities' and 'relationships' must be JSON arrays.")
+            return
+        entity_count = len(entities)
+        rel_count = len(relationships)
         reply = QMessageBox.question(
             self, 'Confirm Import',
             f'Import {entity_count} entities and {rel_count} relationships?',

@@ -274,6 +274,24 @@ class TestFastAPIClassificationAndSettings(unittest.TestCase):
             if original_limit is not None:
                 CONFIG["vram_limit_mb"] = original_limit
 
+    def test_settings_post_reports_a_failed_persist(self):
+        """A failed write must not be acknowledged as a successful update.
+
+        A 200 here would tell the caller the change survives a restart when
+        nothing reached disk.
+        """
+        from config import CONFIG
+        original_theme = CONFIG.get("active_theme")
+        try:
+            with patch("kokerpro_fastapi.save_settings", return_value=False):
+                resp = self.client.post("/api/v2/settings", json={
+                    "settings": {"active_theme": "dark_cyber"}
+                })
+            self.assertEqual(resp.status_code, 500)
+        finally:
+            if original_theme is not None:
+                CONFIG["active_theme"] = original_theme
+
 
 class TestFastAPIMemoryAndHTMX(unittest.TestCase):
     """Test memory vault retrieval and HTMX view rendering."""
@@ -556,6 +574,228 @@ class TestFastAPILogsAndHTMX(unittest.TestCase):
         resp_tailwind = self.client.get("/static/vendor/tailwind.min.js")
         self.assertEqual(resp_tailwind.status_code, 200)
         self.assertGreater(len(resp_tailwind.content), 1000)
+
+
+class TestFastAPIAuditBatch1Regressions(unittest.TestCase):
+    """REGRESSION GUARDS for 2026-11-18 Universal Audit Batch 1 fixes."""
+
+    def setUp(self):
+        self.app = create_app()
+        self.client = TestClient(self.app)
+
+    def test_dashboard_script_valid_js_and_xss_safe_model_name(self):
+        """REGRESSION GUARD (Fix 1): Malicious model_name must not cause JS SyntaxError or template-literal XSS."""
+        import re
+        import shutil
+        import subprocess
+        import kokerpro_fastapi
+        from config import CONFIG
+
+        payload = '${1+1}`"<script>alert(1)</script>'
+        with patch.dict(CONFIG, {"model_name": payload}):
+            rendered = kokerpro_fastapi._render_dashboard_html()
+
+        self.assertIn("data-model-name=", rendered)
+        scripts = [
+            m.group(1)
+            for m in re.finditer(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", rendered, re.S)
+        ]
+        self.assertGreaterEqual(len(scripts), 3)
+        for sc in scripts:
+            self.assertNotIn("&#34;", sc)
+            self.assertNotIn("${1+1}", sc)
+            self.assertNotIn("{{ model_name", sc)
+            node_bin = shutil.which("node")
+            if node_bin:
+                proc = subprocess.run(  # noqa: S603
+                    [node_bin, "-e", 'const fs=require("fs"); new Function(fs.readFileSync(0,"utf8"));'],
+                    input=sc,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, msg=f"Invalid JS in dashboard.html: {proc.stderr}")
+
+    def test_sync_chat_and_classify_succeed_when_error_is_none(self):
+        """REGRESSION GUARD (Fix 2): {'content': ..., 'error': None} must succeed instead of failing."""
+        mock_provider = MagicMock()
+        mock_provider.chat_completion.return_value = {"content": "Local LLM reply", "error": None}
+        with patch("kokerpro_fastapi.get_provider", return_value=mock_provider), \
+             patch("kokerpro_fastapi.memory_vault.retrieve_all_memories", return_value=""):
+            resp = self.client.post("/api/v2/chat", json={"text": "Hello"})
+
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertEqual(data["reply"], "Local LLM reply")
+        self.assertNotIn("Link Error", data["reply"])
+
+        with patch("plugins.classify_intent.execute", return_value={
+            "intent": "Chat", "confidence": 0.91, "probabilities": {"Chat": 0.91}, "error": None
+        }):
+            c_resp = self.client.post("/api/v2/classify", json={"text": "Hi"})
+        self.assertEqual(c_resp.status_code, 200)
+        self.assertEqual(c_resp.json()["intent"], "Chat")
+
+    def test_loopback_csrf_and_dns_rebinding_defense(self):
+        """REGRESSION GUARD (Fix 3): Unauthenticated loopback rejects evil Host, Origin, and cross-site Sec-Fetch-Site."""
+        # DNS rebinding Host rejected
+        self.assertEqual(self.client.get("/api/v2/services", headers={"Host": "evil.example:5050"}).status_code, 401)
+        self.assertEqual(self.client.get("/api/v2/services", headers={"Host": "localhost.evil.com"}).status_code, 401)
+        # Cross-origin Origin rejected
+        self.assertEqual(
+            self.client.get("/api/v2/services", headers={"Origin": "https://evil.example"}).status_code,
+            401,
+        )
+        self.assertEqual(self.client.get("/api/v2/services", headers={"Origin": "null"}).status_code, 401)
+        # Cross-site fetch metadata rejected
+        self.assertEqual(
+            self.client.get("/api/v2/services", headers={"Sec-Fetch-Site": "cross-site"}).status_code,
+            401,
+        )
+        # Legitimate loopback Host / Origin / Sec-Fetch-Site accepted
+        self.assertEqual(self.client.get("/api/v2/services", headers={"Host": "[::1]:5050"}).status_code, 200)
+        self.assertEqual(
+            self.client.get(
+                "/api/v2/services",
+                headers={
+                    "Host": "127.0.0.1:5050",
+                    "Origin": "http://127.0.0.1:5050",
+                    "Sec-Fetch-Site": "same-origin",
+                },
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.get(
+                "/api/v2/services",
+                headers={"Host": "localhost:5050", "Origin": "http://[::1]:5050"},
+            ).status_code,
+            200,
+        )
+
+    def test_destructive_bridge_actions_blocked_from_auto_execution(self):
+        """REGRESSION GUARD (Fix 4): Destructive bridge intents require confirmation and are never auto-executed."""
+        for action_name in ("DELETE_FILE", "WRITE_FILE", "RENAME_FILE", "EXECUTE_SCRIPT", "WEBHOOK", "MCP_CONNECT"):
+            mock_provider = MagicMock()
+            mock_provider.chat_completion.return_value = {
+                "content": f'{{"action": "{action_name}", "path": "important.txt"}}',
+                "error": None,
+            }
+            with patch("kokerpro_fastapi.get_provider", return_value=mock_provider), \
+                 patch("kokerpro_fastapi.memory_vault.retrieve_all_memories", return_value=""), \
+                 patch("kokerpro_fastapi.kokertech_bridge.handle_ai_intent") as mock_handle:
+                resp = self.client.post("/api/v2/chat", json={"text": "Do thing"})
+
+            self.assertEqual(resp.status_code, 200)
+            mock_handle.assert_not_called()
+            data = resp.json()
+            self.assertIn(f"Action '{action_name}' requires explicit confirmation", data["sys"])
+            self.assertEqual(len(data["actions"]), 1)
+            self.assertTrue(data["actions"][0]["blocked"])
+
+    def test_health_degraded_when_provider_not_loaded(self):
+        """REGRESSION GUARD (Fix 5): Unloaded provider reports degraded status and amber HTMX badge."""
+        unloaded_prov = MagicMock()
+        unloaded_prov.is_loaded.return_value = False
+        with patch("kokerpro_fastapi.get_provider", return_value=unloaded_prov), \
+             patch("kokerpro_fastapi.memory_vault.get_all_core_memories", return_value=[{"id": 1}]), \
+             patch("kokerpro_fastapi.get_vram_usage", return_value=0):
+            health_resp = self.client.get("/api/v2/health")
+            badge_resp = self.client.get("/htmx/status-badge")
+
+        self.assertEqual(health_resp.status_code, 200)
+        self.assertEqual(health_resp.json()["status"], "degraded")
+        self.assertEqual(badge_resp.status_code, 200)
+        self.assertIn("amber", badge_resp.text)
+        self.assertIn("degraded", badge_resp.text)
+
+    def test_chat_and_stream_honor_persona_temperature_max_tokens_and_sanitize_errors(self):
+        """REGRESSION GUARD (Fix 6): persona/temperature/max_tokens forwarded and SSE errors sanitized."""
+        mock_provider = MagicMock()
+        mock_provider.chat_completion_stream.return_value = [
+            {"error": r"Crash reading C:\Users\Secret\kokertech_vault.db"}
+        ]
+        with patch("kokerpro_fastapi.get_provider", return_value=mock_provider), \
+             patch("kokerpro_fastapi.memory_vault.retrieve_all_memories", return_value=""):
+            resp = self.client.post(
+                "/api/v2/chat/stream",
+                json={"text": "Review code", "persona": "Coder", "temperature": 0.2, "max_tokens": 256},
+            )
+
+        self.assertEqual(resp.status_code, 200)
+        call_kwargs = mock_provider.chat_completion_stream.call_args.kwargs
+        self.assertEqual(call_kwargs["temperature"], 0.2)
+        self.assertEqual(call_kwargs["max_tokens"], 256)
+        self.assertEqual(call_kwargs["messages"][0]["role"], "system")
+        self.assertNotIn(r"C:\Users\Secret", resp.text)
+        self.assertIn("[path]", resp.text)
+
+        # Also test non-streaming fallback in chat_stream_endpoint sanitizes errors and forwards kwargs
+        class SyncOnlyProvider:
+            def __init__(self):
+                self.seen_kwargs = None
+
+            def chat_completion(self, **kwargs):
+                self.seen_kwargs = kwargs
+                return {"error": r"Disk error at C:\Private\model.gguf"}
+
+        sync_prov = SyncOnlyProvider()
+        with patch("kokerpro_fastapi.get_provider", return_value=sync_prov), \
+             patch("kokerpro_fastapi.memory_vault.retrieve_all_memories", return_value=""):
+            resp2 = self.client.post(
+                "/api/v2/chat/stream",
+                json={"text": "Hello", "persona": "CustomRole", "temperature": 0.5, "max_tokens": 128},
+            )
+
+        self.assertEqual(resp2.status_code, 200)
+        self.assertEqual(sync_prov.seen_kwargs["temperature"], 0.5)
+        self.assertEqual(sync_prov.seen_kwargs["max_tokens"], 128)
+        self.assertIn("CustomRole", sync_prov.seen_kwargs["messages"][0]["content"])
+        self.assertNotIn(r"C:\Private\model.gguf", resp2.text)
+        self.assertIn("[path]", resp2.text)
+
+    def test_csv_export_returns_500_on_sqlite_failure(self):
+        """REGRESSION GUARD (Fix 7): CSV export returns 500 instead of silent empty 200 CSV on DB error."""
+        import sqlite3
+
+        with patch("kokerpro_fastapi.memory_vault.get_conn", side_effect=sqlite3.OperationalError("db locked")):
+            r_nodes = self.client.get("/api/v2/graph/export/nodes.csv")
+            r_edges = self.client.get("/api/v2/graph/export/edges.csv")
+
+        self.assertEqual(r_nodes.status_code, 500)
+        self.assertIn("Database error exporting graph CSV", r_nodes.json()["detail"])
+        self.assertEqual(r_edges.status_code, 500)
+        self.assertIn("Database error exporting graph CSV", r_edges.json()["detail"])
+
+    def test_htmx_graph_renders_alert_on_triple_query_error(self):
+        """REGRESSION GUARD (Fix 7): /htmx/graph shows explicit role='alert' banner on DB failure."""
+        import sqlite3
+
+        with patch("kokerpro_fastapi.memory_vault.get_semantic_triples", side_effect=sqlite3.OperationalError("corrupt")):
+            resp = self.client.get("/htmx/graph")
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn('role="alert"', resp.text)
+        self.assertNotIn("No semantic triples found.", resp.text)
+
+    def test_htmx_chat_escapes_html_once_without_double_escaping(self):
+        """REGRESSION GUARD (Fix 7): /htmx/chat must escape special chars once (no &amp;amp; or &amp;lt;)."""
+        mock_provider = MagicMock()
+        mock_provider.chat_completion.return_value = {
+            "content": "Tom & Jerry <script>alert(1)</script>",
+            "error": None,
+        }
+        with patch("kokerpro_fastapi.get_provider", return_value=mock_provider), \
+             patch("kokerpro_fastapi.memory_vault.retrieve_all_memories", return_value=""):
+            resp = self.client.post("/htmx/chat", data={"prompt": "A & B <tag>"})
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("A &amp; B &lt;tag&gt;", resp.text)
+        self.assertIn("Tom &amp; Jerry &lt;script&gt;alert(1)&lt;/script&gt;", resp.text)
+        self.assertNotIn("&amp;amp;", resp.text)
+        self.assertNotIn("&amp;lt;", resp.text)
+        self.assertNotIn("<script>alert(1)</script>", resp.text)
 
 
 if __name__ == "__main__":

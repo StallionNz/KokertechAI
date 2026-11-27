@@ -28,6 +28,18 @@ def _dispatch_ui(fn):
         run_on_main_thread(fn)
 
 
+def _has_manager_api(client, name: str) -> bool:
+    """True when *client*'s class defines *name* (ignores dynamic mock attributes)."""
+    return callable(getattr(type(client), name, None))
+
+
+def _servers_snapshot(client) -> dict:
+    """Copy of client.servers taken under MCPClientManager._lock when available."""
+    if _has_manager_api(client, "get_servers_snapshot"):
+        return client.get_servers_snapshot()
+    return dict(client.servers)
+
+
 class MCPDiscoveryWorker(QThread):
     """Background worker for non-blocking MCP tool discovery across servers [ENH-38]."""
 
@@ -56,7 +68,11 @@ class MCPDiscoveryWorker(QThread):
             self.client.sync_to_registry()
             from config import CONFIG, save_settings
             CONFIG["mcp_servers"] = self.client.to_config()
-            save_settings()
+            if not save_settings():
+                logger.warning(
+                    "MCP server list could not be saved to disk "
+                    "(discovered servers will not survive a restart)"
+                )
             if not self.isInterruptionRequested():
                 self.discovery_finished.emit(results)
         except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, TimeoutError, ConnectionError) as e:
@@ -225,7 +241,7 @@ class MCPClientTabMixin:
         if not client:
             self._mcp_status_label.setText("MCP client not available")
             return
-        servers = client.servers
+        servers = _servers_snapshot(client)
         self._mcp_table.setRowCount(len(servers))
         for i, (name, conn) in enumerate(sorted(servers.items())):
             self._mcp_table.setItem(i, 0, QTableWidgetItem(conn.name))
@@ -247,7 +263,8 @@ class MCPClientTabMixin:
             self._mcp_table.setItem(i, 4, QTableWidgetItem("Yes" if conn.enabled else "No"))
             self._mcp_table.item(i, 0).setData(Qt.ItemDataRole.UserRole, name)
         total_tools = sum(len(c.tools) for c in servers.values())
-        synced = len(client._synced_commands)
+        synced = (client.get_synced_count() if _has_manager_api(client, "get_synced_count")
+                  else len(client._synced_commands))
         self._mcp_stats_label.setText(
             "Servers: {} | Total tools: {} | Synced: {}".format(
                 len(servers), total_tools, synced))
@@ -264,9 +281,12 @@ class MCPClientTabMixin:
             return
         server_name = item.data(Qt.ItemDataRole.UserRole)
         client = self._get_mcp_client()
-        if not client or server_name not in client.servers:
+        if not client:
             return
-        conn = client.servers[server_name]
+        servers = _servers_snapshot(client)
+        if server_name not in servers:
+            return
+        conn = servers[server_name]
         lines = [
             "Name: {}".format(conn.name),
             "URL: {}".format(conn.url),
@@ -282,14 +302,22 @@ class MCPClientTabMixin:
         if conn.tools:
             lines.append("Discovered tools ({}):".format(len(conn.tools)))
             for tool in conn.tools:
+                if not isinstance(tool, dict):
+                    continue
                 tname = tool.get("name", "?")
-                tdesc = tool.get("description", "")[:80]
+                tdesc = str(tool.get("description") or "")[:80]
                 lines.append("  {}: {}".format(tname, tdesc))
-                schema = tool.get("inputSchema", {})
-                props = schema.get("properties", {})
+                schema = tool.get("inputSchema")
+                if not isinstance(schema, dict):
+                    schema = {}
+                props = schema.get("properties")
+                if not isinstance(props, dict):
+                    props = {}
                 for pname, pinfo in props.items():
+                    if not isinstance(pinfo, dict):
+                        continue
                     ptype = pinfo.get("type", "?")
-                    pdesc = pinfo.get("description", "")[:40]
+                    pdesc = str(pinfo.get("description") or "")[:40]
                     lines.append("    {} ({}): {}".format(pname, ptype, pdesc))
         else:
             lines.append("No tools discovered. Click Discover All.")
@@ -323,7 +351,18 @@ class MCPClientTabMixin:
         from mcp_client import MCPServerConnection
         conn = MCPServerConnection(name=name, url=url, enabled=True,
                                    timeout=timeout)
-        client.servers[name] = conn
+        lock = getattr(client, "_lock", None)
+        if lock is not None:
+            with lock:
+                old_conn = client.servers.get(name)
+                if old_conn is not None and old_conn is not conn and hasattr(old_conn, "close"):
+                    old_conn.close()
+                client.servers[name] = conn
+        else:
+            old_conn = client.servers.get(name)
+            if old_conn is not None and old_conn is not conn and hasattr(old_conn, "close"):
+                old_conn.close()
+            client.servers[name] = conn
 
         def _connect():
             try:
@@ -332,7 +371,11 @@ class MCPClientTabMixin:
                     tools = conn.discover_tools()
                     client.sync_to_registry()
                     CONFIG["mcp_servers"] = client.to_config()
-                    save_settings()
+                    if not save_settings():
+                        logger.warning(
+                            "MCP server list could not be saved to disk "
+                            "(new connection will not survive a restart)"
+                        )
                     _dispatch_ui(lambda: (
                         self._mcp_refresh(),
                         self.context.log(
@@ -381,30 +424,45 @@ class MCPClientTabMixin:
         client = self._get_mcp_client()
         if not client:
             return
-        if server_name in client.servers:
-            del client.servers[server_name]
-        from plugin_registry import registry
-        server_slug = server_name.upper().replace(" ", "_")
-        prefix = "MCP_{}_".format(server_slug)
-        raw_prefix = "MCP_{}_".format(server_name.upper())
-        to_remove = [
-            c for c in list(client._synced_commands)
-            if c.startswith(prefix) or c.startswith(raw_prefix)
-        ]
-        for cmd in to_remove:
-            if cmd in registry.plugins:
+        if _has_manager_api(client, "remove_server"):
+            client.remove_server(server_name)
+        else:
+            lock = getattr(client, "_lock", None)
+            if lock is not None:
+                with lock:
+                    old_conn = client.servers.pop(server_name, None)
+                    if old_conn is not None and hasattr(old_conn, "close"):
+                        old_conn.close()
+            else:
+                old_conn = client.servers.pop(server_name, None)
+                if old_conn is not None and hasattr(old_conn, "close"):
+                    old_conn.close()
+            from plugin_registry import registry
+            server_slug = server_name.upper().replace(" ", "_")
+            prefix = "MCP_{}_".format(server_slug)
+            raw_prefix = "MCP_{}_".format(server_name.upper())
+            to_remove = [
+                c for c in list(client._synced_commands)
+                if c.startswith(prefix) or c.startswith(raw_prefix)
+            ]
+            for cmd in to_remove:
+                if cmd in registry.plugins:
+                    del registry.plugins[cmd]
+                registry.disabled.discard(cmd)
+                client._synced_commands.pop(cmd, None)
+            for cmd in [
+                c for c in list(registry.plugins)
+                if c.startswith(prefix) or c.startswith(raw_prefix)
+            ]:
                 del registry.plugins[cmd]
-            registry.disabled.discard(cmd)
-            client._synced_commands.pop(cmd, None)
-        for cmd in [
-            c for c in list(registry.plugins)
-            if c.startswith(prefix) or c.startswith(raw_prefix)
-        ]:
-            del registry.plugins[cmd]
-            registry.disabled.discard(cmd)
+                registry.disabled.discard(cmd)
         from config import CONFIG, save_settings
         CONFIG["mcp_servers"] = client.to_config()
-        save_settings()
+        if not save_settings():
+            self.context.log(
+                "⚠️ MCP server list could not be saved to disk "
+                "(the removal will not survive a restart)"
+            )
         self._mcp_refresh()
         self._mcp_detail_text.clear()
         self.context.log(
@@ -422,9 +480,11 @@ class MCPClientTabMixin:
             return
         server_name = item.data(Qt.ItemDataRole.UserRole)
         client = self._get_mcp_client()
-        if not client or server_name not in client.servers:
+        if not client:
             return
-        conn = client.servers[server_name]
+        conn = _servers_snapshot(client).get(server_name)
+        if conn is None:
+            return
         self._mcp_detail_text.setPlainText(
             "Testing {}...".format(conn.name))
 
@@ -541,10 +601,16 @@ class MCPClientTabMixin:
             QMessageBox.warning(self._mcp_table, "Invalid JSON",
                                 "Args must be valid JSON: {}".format(e))
             return
-        client = self._get_mcp_client()
-        if not client or server_name not in client.servers:
+        if not isinstance(args, dict):
+            QMessageBox.warning(self._mcp_table, "Invalid JSON",
+                                "Args must be a JSON object {...}.")
             return
-        conn = client.servers[server_name]
+        client = self._get_mcp_client()
+        if not client:
+            return
+        conn = _servers_snapshot(client).get(server_name)
+        if conn is None:
+            return
         self._mcp_detail_text.setPlainText(
             "Calling {} on {}...".format(tool_name, conn.name))
         btn_call = getattr(self, "_mcp_btn_call", None)
@@ -554,9 +620,14 @@ class MCPClientTabMixin:
         def _call():
             try:
                 result = conn.call_tool(tool_name, args)
-                texts = [c.get("text", "")
-                         for c in result.get("content", [])
-                         if c.get("type") == "text"]
+                if not isinstance(result, dict):
+                    result = {"content": [{"type": "text", "text": str(result)}]}
+                content_items = result.get("content")
+                if not isinstance(content_items, list):
+                    content_items = []
+                texts = [str(c.get("text", ""))
+                         for c in content_items
+                         if isinstance(c, dict) and c.get("type") == "text"]
                 output = ("\n".join(texts) if texts
                           else json.dumps(result, indent=2))
                 is_error = result.get("isError", False)

@@ -18,12 +18,12 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
 from typing import Optional, Callable
 
 from ai_base import get_provider, convert_plugin_schema_to_openai_tool
 from config import CONFIG, WORKSPACE_DIR
 from logging_config import get_logger
+from time_utils import utc_now
 
 logger = get_logger(name="ToolUseAgent")
 
@@ -58,7 +58,7 @@ class ToolUseAgent:
         "SHELL_EXECUTE", "PIP_INSTALL", "NPM_INSTALL", "GIT_PUSH",
         "GIT_FORCE_PUSH", "DOCKER_RUN", "DOCKER_PRUNE",
         "DELETE_FILE", "WRITE_FILE", "RENAME_FILE", "EXECUTE_SCRIPT",
-        "EDIT_FILE", "GIT_COMMIT",
+        "EDIT_FILE", "GIT_COMMIT", "WEBHOOK", "MCP_CONNECT",
     }
 
     _TOOLUSER_SYSTEM = (
@@ -78,21 +78,85 @@ class ToolUseAgent:
         self._tool_result_cache: dict = {}
 
     @classmethod
-    def _is_destructive_tool(cls, intent: dict | str) -> bool:
+    def _is_destructive_tool(cls, intent: dict | str, _depth: int = 0) -> bool:
+        if _depth > 8:
+            return True
         if isinstance(intent, str):
             return intent.upper() in cls._DESTRUCTIVE_ACTIONS
+        if not isinstance(intent, dict):
+            return False
         action = str(intent.get("action", "")).upper()
         if action in cls._DESTRUCTIVE_ACTIONS:
             return True
-        cmd = intent.get("cmd") or intent.get("command") or intent.get("code") or intent.get("content") or ""
-        if cmd:
+
+        # Recursively inspect nested target / payload envelopes (e.g. WEBHOOK/proxy dispatch)
+        target = intent.get("target")
+        if isinstance(target, str) and target.upper() in cls._DESTRUCTIVE_ACTIONS:
+            return True
+        if isinstance(target, dict) and cls._is_destructive_tool(target, _depth=_depth + 1):
+            return True
+
+        payload = intent.get("payload")
+        if isinstance(payload, dict) and cls._is_destructive_tool(payload, _depth=_depth + 1):
+            return True
+        if isinstance(payload, str):
+            if payload.upper() in cls._DESTRUCTIVE_ACTIONS:
+                return True
+            stripped = payload.strip()
+            if stripped.startswith("{"):
+                try:
+                    parsed_payload = json.loads(stripped)
+                    if isinstance(parsed_payload, dict) and cls._is_destructive_tool(
+                        parsed_payload, _depth=_depth + 1
+                    ):
+                        return True
+                except (json.JSONDecodeError, ValueError, TypeError) as err:
+                    logger.debug("Nested payload JSON parse skipped: %s", err)
+        elif isinstance(payload, list):
+            for item in payload:
+                if isinstance(item, (dict, str)) and cls._is_destructive_tool(
+                    item, _depth=_depth + 1
+                ):
+                    return True
+
+        _CODE_EXEC_ACTIONS = {
+            "CODE_EXECUTE", "EXECUTE_SCRIPT", "PYTHON_EXEC", "RUN_PYTHON",
+            "CUSTOM_EXEC", "SANDBOX_EXEC",
+        }
+        code_candidates = [
+            v for v in (
+                intent.get("code"),
+                intent.get("script"),
+                intent.get("python"),
+                intent.get("source_code"),
+                intent.get("source") if action in _CODE_EXEC_ACTIONS else None,
+                intent.get("content") if action in _CODE_EXEC_ACTIONS else None,
+            )
+            if isinstance(v, str) and v.strip()
+        ]
+        cmd_candidates = [
+            v for v in (
+                intent.get("cmd"),
+                intent.get("command"),
+                *code_candidates,
+                intent.get("content"),
+                intent.get("body"),
+            )
+            if isinstance(v, str) and v.strip()
+        ]
+        if cmd_candidates or code_candidates:
             try:
                 from services.tool_execution_service import CommandPolicyGuard, RiskLevel
-                risk, _ = CommandPolicyGuard.screen_command(str(cmd))
-                if risk == RiskLevel.DESTRUCTIVE:
-                    return True
+                for cmd_val in cmd_candidates:
+                    risk, _ = CommandPolicyGuard.screen_command(str(cmd_val))
+                    if risk == RiskLevel.DESTRUCTIVE:
+                        return True
+                for code_val in code_candidates:
+                    py_risk, _ = CommandPolicyGuard.screen_python_code(str(code_val))
+                    if py_risk == RiskLevel.DESTRUCTIVE:
+                        return True
             except (ImportError, AttributeError):
-                pass
+                return True
         return False
 
     def _audit_log(self, entry: dict) -> None:
@@ -102,7 +166,7 @@ class ToolUseAgent:
             workspace = WORKSPACE_DIR
             audit_path = os.path.join(workspace, self._AUDIT_LOG_NAME)
             os.makedirs(os.path.dirname(audit_path), exist_ok=True)
-            entry["ts"] = datetime.utcnow().isoformat() + "Z"
+            entry["ts"] = utc_now().isoformat().replace("+00:00", "Z")
             with open(audit_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, default=str) + "\n")
         except (OSError, TypeError, ValueError) as e:
@@ -138,22 +202,26 @@ class ToolUseAgent:
 
     def _run_one_tool(self, intent: dict, tool_timeout: int, max_retries: int) -> str:
         from plugin_registry import registry
+        max_retries = max(1, int(max_retries))
         last_error = None
         for attempt in range(1, max_retries + 1):
             try:
                 tool_exception = [None]
                 tool_output = [None]
 
-                def _run():
+                def _run(_out=tool_output, _err=tool_exception):
                     try:
-                        tool_output[0] = registry.execute_command(intent)
+                        _out[0] = registry.execute_command(intent)
                     except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, IndexError) as ex:
-                        tool_exception[0] = ex
+                        _err[0] = ex
 
                 t = threading.Thread(target=_run, daemon=True)
                 t.start()
                 t.join(timeout=tool_timeout)
                 if t.is_alive():
+                    if attempt < max_retries:
+                        time.sleep(2 ** (attempt - 1))
+                        continue
                     return f"[TIMEOUT] '{intent.get('action','?')}' exceeded {tool_timeout}s (attempt {attempt}/{max_retries})"
                 if tool_exception[0] is not None:
                     raise tool_exception[0]
@@ -165,7 +233,7 @@ class ToolUseAgent:
                     time.sleep(2 ** (attempt - 1))
                 else:
                     return f"[ERROR] '{intent.get('action','?')}' failed after {max_retries} attempts: {last_error}"
-        # Unreachable: every path above returns
+        return f"[ERROR] '{intent.get('action','?')}' failed: {last_error or 'no attempts executed'}"
 
     def execute(self, task: str, timeout: int = 300,
                 stream_callback: Optional[Callable[[str], None]] = None,
@@ -185,7 +253,14 @@ class ToolUseAgent:
             system_content = self._TOOLUSER_SYSTEM
             openai_tools = None
             if tool_schemas:
-                openai_tools = [convert_plugin_schema_to_openai_tool(s) for s in tool_schemas]
+                openai_tools = [
+                    (
+                        {"type": "function", "function": s}
+                        if isinstance(s, dict) and "name" in s and "parameters" in s and "action" not in s
+                        else convert_plugin_schema_to_openai_tool(s)
+                    )
+                    for s in tool_schemas
+                ]
                 system_content += (
                     f"\n\n[LOADED TOOL SCHEMAS]:\n{json.dumps(tool_schemas,indent=2)}\n\n"
                     "Call tools via <<TOOL_CALL:{\"action\":\"COMMAND_NAME\",...}>>. One per line."

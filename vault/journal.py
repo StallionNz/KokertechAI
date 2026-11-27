@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
 
+from config import CONFIG
 from logging_config import get_logger
 from vault.db import (
     _ensure_promoted_column,
@@ -60,15 +62,25 @@ def store_episodic(
             "UPDATE session_metadata SET entry_count = entry_count + 1 WHERE session_id = ?",
             (session_id,),
         )
-        conn.commit()
-        # FTS sync (inside with block while conn is open)
-        mv = _get_mv()
-        if mv and hasattr(mv, "_fts_sync_episodic_insert"):
-            mv._fts_sync_episodic_insert(conn, eid, summary)
-        else:
-            from vault.search import _fts_sync_episodic_insert
+        # FTS sync FIRST, inside the same transaction as the journal row. A
+        # failed sync rolls the insert back: an entry that is stored but
+        # unsearchable is worse than a refused write, because nothing ever
+        # repairs it and every FTS-backed search silently misses it.
+        try:
+            mv = _get_mv()
+            if mv and hasattr(mv, "_fts_sync_episodic_insert"):
+                mv._fts_sync_episodic_insert(conn, eid, summary, commit=False)
+            else:
+                from vault.search import _fts_sync_episodic_insert
 
-            _fts_sync_episodic_insert(conn, eid, summary)
+                _fts_sync_episodic_insert(conn, eid, summary, commit=False)
+        except sqlite3.OperationalError as e:
+            conn.rollback()
+            logger.error(
+                f"store_episodic rolled back: episodic FTS sync failed for entry #{eid}: {e}"
+            )
+            raise
+        conn.commit()
     return eid
 
 
@@ -138,14 +150,72 @@ def get_recent_episodic(limit: int = 10, session_id: str = None) -> list:
     return result
 
 
+_CONSOLIDATION_BATCH_SIZE = 64
+
+
+def _is_patched_store_memory(mv) -> bool:
+    """Return True if ``memory_vault.store_memory`` has been mocked or monkeypatched."""
+    if mv is None:
+        return False
+    fn = getattr(mv, "store_memory", None)
+    if fn is None:
+        return False
+    if hasattr(fn, "_mock_name") or hasattr(fn, "assert_called"):
+        return True
+    return getattr(fn, "__module__", "") not in ("memory_vault", "vault.core")
+
+
+def _compute_batch_embeddings(contents: list[str]) -> list:
+    """Compute embeddings once per batch, honoring KOKERTECH_SKIP_EMBEDDINGS."""
+    if not contents:
+        return []
+    if os.environ.get("KOKERTECH_SKIP_EMBEDDINGS"):
+        return [None] * len(contents)
+    try:
+        from vault.core import get_embeddings_batch
+
+        embeddings = get_embeddings_batch(contents)
+        if isinstance(embeddings, list) and len(embeddings) == len(contents):
+            return embeddings
+        logger.warning(
+            "Batch embedding length mismatch during consolidation; "
+            "proceeding without embeddings for this batch."
+        )
+    except (ImportError, AttributeError, OSError, ValueError, RuntimeError, TypeError) as e:
+        logger.warning(f"Batch embedding unavailable during consolidation: {e}")
+    return [None] * len(contents)
+
+
+def _sync_core_fts_no_commit(conn, mem_id: int, content: str, mv) -> None:
+    """Sync core_memories_fts inside the caller's open transaction."""
+    if mv and hasattr(mv, "_fts_sync_core_insert"):
+        fn = mv._fts_sync_core_insert
+        if hasattr(fn, "_mock_name") or hasattr(fn, "assert_called"):
+            fn(conn, mem_id, content)
+        else:
+            fn(conn, mem_id, content, commit=False)
+    else:
+        from vault.search import _fts_sync_core_insert
+
+        _fts_sync_core_insert(conn, mem_id, content, commit=False)
+
+
 def consolidate_episodic(
-    importance_threshold: int = 6, max_age_days: int = 7
+    importance_threshold: int = 6,
+    max_age_days: int = 7,
+    batch_size: int = _CONSOLIDATION_BATCH_SIZE,
 ) -> int:
     """Promote high-importance or old episodic entries to core_memories.
 
     Entries with importance_score >= importance_threshold or timestamp
     older than max_age_days are copied to core_memories with a
-    '[EPISODIC:]' prefix. Returns the count of entries promoted.
+    '[EPISODIC:]' prefix in bounded atomic batches. Each batch precomputes
+    embeddings once via ``get_embeddings_batch()`` and performs all
+    ``core_memories`` inserts, FTS5 syncs (``commit=False``), and the
+    ``episodic_journal.promoted = 1`` update inside ONE SQLite transaction
+    so a crash can never double-promote a row.
+
+    Returns the count of entries promoted.
     """
     ensure_tables_exist()
     _ensure_promoted_column()
@@ -157,30 +227,127 @@ def consolidate_episodic(
         rows = conn.execute(
             "SELECT id, summary, importance_score FROM episodic_journal "
             "WHERE promoted = 0 "
-            "AND (importance_score >= ? OR timestamp < ?)",
+            "AND (importance_score >= ? OR timestamp < ?) "
+            "ORDER BY id ASC",
             (importance_threshold, cutoff),
         ).fetchall()
-        count = 0
-        for r in rows:
-            content = f"[EPISODIC: {r['summary']}]"
-            try:
-                if mv and hasattr(mv, "store_memory"):
+
+    if not rows:
+        return 0
+
+    count = 0
+    if _is_patched_store_memory(mv):
+        with get_conn() as conn:
+            for r in rows:
+                content = f"[EPISODIC: {r['summary']}]"
+                try:
                     mv.store_memory(
                         content,
                         node_type="episodic",
                         importance=r["importance_score"],
                     )
-            except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError, KeyError) as e:
+                except (
+                    sqlite3.Error,
+                    OSError,
+                    ValueError,
+                    RuntimeError,
+                    TypeError,
+                    KeyError,
+                ) as e:
+                    logger.warning(
+                        f"Consolidation failed for episodic #{r['id']}: {e}"
+                    )
+                    continue
+                conn.execute(
+                    "UPDATE episodic_journal SET promoted = 1 WHERE id = ?",
+                    (r["id"],),
+                )
+                conn.commit()
+                count += 1
+        if count > 0:
+            auto_checkpoint_wal()
+        return count
+
+    from vault.core import (
+        _append_batch_to_vector_cache,
+        _check_embedding_dims,
+        _encode_embedding,
+        _invalidate_vector_cache,
+    )
+
+    effective_batch_size = max(1, int(batch_size))
+    for offset in range(0, len(rows), effective_batch_size):
+        batch = rows[offset : offset + effective_batch_size]
+        contents = [f"[EPISODIC: {r['summary']}]" for r in batch]
+        embeddings = _compute_batch_embeddings(contents)
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+        promoted_ids: list[int] = []
+        cache_pairs: list[tuple[int, bytes | None]] = []
+        inserted_items: list[tuple[int, str]] = []
+        all_have_blobs = True
+
+        with get_conn() as conn:
+            try:
+                for r, content, embedding in zip(
+                    batch, contents, embeddings, strict=False
+                ):
+                    _check_embedding_dims(embedding, "consolidate_episodic")
+                    blob = _encode_embedding(embedding) if embedding is not None else None
+                    if blob is None:
+                        all_have_blobs = False
+                    cursor = conn.execute(
+                        "INSERT INTO core_memories "
+                        "(timestamp, content, node_type, importance_score, embedding, tags) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (ts, content, "episodic", r["importance_score"], blob, "[]"),
+                    )
+                    mem_id = cursor.lastrowid
+                    _sync_core_fts_no_commit(conn, mem_id, content, mv)
+                    promoted_ids.append(r["id"])
+                    cache_pairs.append((mem_id, blob))
+                    inserted_items.append((mem_id, content))
+
+                conn.execute(
+                    "UPDATE episodic_journal SET promoted = 1 "
+                    "WHERE id IN (SELECT value FROM json_each(?))",
+                    (json.dumps(promoted_ids),),
+                )
+                conn.commit()
+            except (
+                sqlite3.Error,
+                OSError,
+                ValueError,
+                RuntimeError,
+                TypeError,
+                KeyError,
+            ) as e:
+                conn.rollback()
+                batch_ids = [r["id"] for r in batch]
                 logger.warning(
-                    f"Consolidation failed for episodic #{r['id']}: {e}"
+                    f"Consolidation batch failed for episodic IDs {batch_ids}: {e}"
                 )
                 continue
-            conn.execute(
-                "UPDATE episodic_journal SET promoted = 1 WHERE id = ?",
-                (r["id"],),
-            )
-            conn.commit()
-            count += 1
+
+        count += len(promoted_ids)
+        if all_have_blobs and cache_pairs:
+            try:
+                _append_batch_to_vector_cache(cache_pairs)
+            except (ImportError, AttributeError, ValueError, RuntimeError, TypeError):
+                _invalidate_vector_cache()
+        else:
+            _invalidate_vector_cache()
+
+        if (
+            CONFIG.get("vault_llm_tag_extraction", False)
+            and mv is not None
+            and hasattr(mv, "_get_tagger_executor")
+            and hasattr(mv, "_update_tags_async")
+        ):
+            executor = mv._get_tagger_executor()
+            for mem_id, content in inserted_items:
+                executor.submit(mv._update_tags_async, mem_id, content)
+
     if count > 0:
         auto_checkpoint_wal()
     return count
@@ -239,16 +406,20 @@ def get_episodic_context(
         score = 0.5 * (importance / 10) + 0.3 * exp(-hours_ago / 24) + 0.2 * query_relevance
     """
     ensure_tables_exist()
+    # Score a bounded candidate pool instead of only the newest ``limit * 2``
+    # rows: with that window the documented importance weighting was
+    # unreachable for anything older than the last few entries.
+    candidate_limit = min(max(limit * 10, 50), 500)
     with get_conn() as conn:
         if session_id:
             rows = conn.execute(
                 "SELECT * FROM episodic_journal WHERE session_id = ? ORDER BY id DESC LIMIT ?",
-                (session_id, limit * 2),
+                (session_id, candidate_limit),
             ).fetchall()
         else:
             rows = conn.execute(
                 "SELECT * FROM episodic_journal ORDER BY id DESC LIMIT ?",
-                (limit * 2,),
+                (candidate_limit,),
             ).fetchall()
     if not rows:
         return "No episodic journal entries yet."

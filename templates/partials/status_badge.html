@@ -1,4 +1,4 @@
-<div class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-zinc-900 border border-{{ status_color }}-500/30 text-xs font-mono">
+<div hx-get="/htmx/status-badge" hx-trigger="every 5s" hx-swap="outerHTML" class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-zinc-900 border border-{{ status_color }}-500/30 text-xs font-mono">
     <span class="h-2 w-2 rounded-full bg-{{ status_color }}-400 animate-pulse"></span>
     <span class="text-{{ status_color }}-300 capitalize">{{ health.status }}</span>
     <span class="text-zinc-600">|</span>

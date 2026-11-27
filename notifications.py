@@ -10,8 +10,7 @@ Provides:
 
 import queue
 import threading
-from datetime import datetime, timedelta
-from typing import Optional, List, Dict, Tuple, Any
+from typing import Optional
 
 from PyQt6.QtCore import pyqtSignal, QObject, QTimer
 from PyQt6.QtGui import QIcon, QAction
@@ -195,6 +194,13 @@ def get_notification_manager(parent=None) -> KokerNotificationManager:
         return _notification_manager
 
 
+def _reset_notification_manager_for_tests() -> None:
+    """Reset the notification manager singleton for test isolation (Gate 8)."""
+    global _notification_manager
+    with _manager_lock:
+        _notification_manager = None
+
+
 def _notifications_enabled() -> bool:
     """Check whether desktop notifications are enabled in CONFIG.
 
@@ -203,7 +209,7 @@ def _notifications_enabled() -> bool:
     """
     try:
         return bool(CONFIG.get("notifications_enabled", True))
-    except Exception:
+    except Exception:  # noqa: BLE001 — notifications_enabled config read fallback to True
         return True
 
 

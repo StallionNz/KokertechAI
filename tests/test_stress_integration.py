@@ -6,7 +6,6 @@ under stress (large I/O, concurrency, boundary conditions) and edge cases
 (missing dependencies, network failures, empty/None inputs).
 """
 
-import sys
 import threading
 import unittest
 from unittest.mock import patch, MagicMock
@@ -142,12 +141,13 @@ class TestDockerSandboxEdgeCases(unittest.TestCase):
             self.assertEqual(result.exit_code, -1)
 
     def test_execute_code_config_none(self):
-        """execute_code with config=None uses defaults."""
+        """execute_code with config=None uses fail-closed defaults when Docker is unavailable."""
         from docker_sandbox import execute_code
         with patch("docker_sandbox.is_docker_available", return_value=False):
             result = execute_code("print(42)", config=None)
-            self.assertEqual(result.exit_code, 0)
-            self.assertIn("42", result.stdout)
+            self.assertEqual(result.exit_code, -1)
+            self.assertFalse(result.docker_used)
+            self.assertTrue(len(result.error) > 0)
 
     def test_negative_timeout(self):
         """Negative timeout does not crash."""
@@ -266,10 +266,10 @@ class TestEdgeCases(unittest.TestCase):
         self.assertIn("TIMEOUT:", fmt)
 
     def test_execute_code_fallback_works(self):
-        """Full execute_code cycle (Docker unavailable -> local fallback)."""
-        from docker_sandbox import execute_code
+        """Full execute_code cycle (Docker unavailable -> explicit opt-in local fallback)."""
+        from docker_sandbox import SandboxConfig, execute_code
         with patch("docker_sandbox.is_docker_available", return_value=False):
-            result = execute_code("print('fallback works')")
+            result = execute_code("print('fallback works')", config=SandboxConfig(allow_local_fallback=True))
             self.assertEqual(result.exit_code, 0)
             self.assertIn("fallback works", result.stdout)
             self.assertFalse(result.docker_used)

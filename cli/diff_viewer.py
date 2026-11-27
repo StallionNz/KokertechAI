@@ -93,8 +93,9 @@ def render_diff(
     files = summary["files_changed"]
     files_str = f" ({len(files)} file{'s' if len(files) != 1 else ''})" if files else ""
 
+    from rich.markup import escape as _escape_markup
     badge = f" [green]+{add_count}[/green] [red]-{del_count}[/red]{files_str}"
-    full_title = f"{title}{badge}"
+    full_title = f"{_escape_markup(str(title))}{badge}"
 
     try:
         from rich.panel import Panel

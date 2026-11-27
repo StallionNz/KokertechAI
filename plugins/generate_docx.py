@@ -1,7 +1,12 @@
 import os
 import logging
 
-from config import WORKSPACE_DIR, is_within_workspace
+from config import (
+    WORKSPACE_DIR,
+    is_protected_workspace_path,
+    is_secret_workspace_path,
+    is_within_workspace,
+)
 
 PLUGIN_METADATA = {
     "name": "Generate DOCX",
@@ -49,11 +54,13 @@ def execute(intent_json):
     if not filename.endswith('.docx'):
         filename += '.docx'
 
-    full_path = os.path.abspath(os.path.join(WORKSPACE_DIR, filename.lstrip("\\/")))
+    full_path = os.path.realpath(os.path.abspath(os.path.join(WORKSPACE_DIR, filename.lstrip("\\/"))))
 
-    # Security Gate: Prevent path traversal
+    # Security Gate: Prevent path traversal and protected/secret path overwrite
     if not is_within_workspace(full_path, WORKSPACE_DIR):
         return "❌ Security Exception: Target path is outside the workspace."
+    if is_protected_workspace_path(full_path, WORKSPACE_DIR) or is_secret_workspace_path(full_path, WORKSPACE_DIR):
+        return "❌ Security Exception: Writing to protected or secret workspace path is forbidden."
 
     try:
         import docx

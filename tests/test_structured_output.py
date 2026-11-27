@@ -77,7 +77,7 @@ class TestGBNFGrammars:
         # GBNF_JSON_OBJECT was removed in Sprint 12.1 — GBNF cannot express
         # JSON's nested structure. Use llama.cpp built-in json_object mode.
         with pytest.raises(ImportError):
-            from ai_base import GBNF_JSON_OBJECT  # noqa: F811
+            from ai_base import GBNF_JSON_OBJECT  # noqa: F401,F811 — asserts the grammar was removed
 
     def test_get_grammar_xml(self):
         from ai_base import get_grammar

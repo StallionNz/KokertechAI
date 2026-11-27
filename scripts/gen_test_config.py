@@ -1,5 +1,4 @@
 import os
-import sys
 import base64
 
 b64 = os.environ.get("B64_CONFIG", "")

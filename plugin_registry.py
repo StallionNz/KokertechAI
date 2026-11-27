@@ -17,23 +17,25 @@ Contract (from L99 Sprint 1, fail-soft best-effort type-safety):
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import runpy
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
 
-from config import CONFIG, WORKSPACE_DIR
+from config import CONFIG, PLUGIN_DIR as _CONFIG_PLUGIN_DIR
 from logging_config import get_logger
+from time_utils import local_stamp_str
 
 # ---------------------------------------------------------------------------
 # Module-level constants
 # ---------------------------------------------------------------------------
 
-PLUGIN_DIR = os.path.join(WORKSPACE_DIR, "plugins")
+PLUGIN_DIR = _CONFIG_PLUGIN_DIR
 MAX_SCHEMAS_PER_LOAD = 15
 _EXPOSED_TOOLS: Dict[str, Any] = {}
 
@@ -107,8 +109,8 @@ class PluginSchema:
                 raise SchemaError("schema keys must be strings")
         try:
             json.dumps(raw, default=str)
-        except Exception as e:
-            raise SchemaError(f"schema must be JSON-serializable: {e}")
+        except (TypeError, ValueError) as e:
+            raise SchemaError(f"schema must be JSON-serializable: {e}") from e
 
 
 from services.hook_bus import (
@@ -120,6 +122,35 @@ from services.hook_bus import (
 # ---------------------------------------------------------------------------
 # PluginRegistry
 # ---------------------------------------------------------------------------
+
+# In-band failure markers plugins return instead of raising (see plugins/*.py).
+# The registry historically only looked for ``[ERROR]``, so a security refusal
+# ("❌ Missing 'path' parameter.") or a handled exception was recorded as a
+# SUCCESS -- inflating success counts, health scores and usage stats.
+_FAILURE_RESULT_PREFIXES: tuple[str, ...] = (
+    "[ERROR]",
+    "[EXECUTION FATAL ERROR]",
+    "[BLOCKED]",
+    "\u274c",
+)
+
+
+def result_indicates_failure(result: Any) -> bool:
+    """Return True when a plugin's return value is an in-band failure message.
+
+    Checks the markers plugins actually return: ``❌`` (every refusal and
+    handled exception under ``plugins/``), ``[BLOCKED]`` (policy denials) and
+    ``[ERROR]``/``[EXECUTION FATAL ERROR]``. Non-string results (dicts, lists,
+    tuples) are not judged here: plugins report failure as strings, and
+    guessing at other shapes would mis-score honest output.
+
+    ANTI-FRAGILITY: locked by
+    tests/test_sprint12_20.py::TestSuccessTracking.
+    """
+    if not isinstance(result, str):
+        return False
+    return result.lstrip().startswith(_FAILURE_RESULT_PREFIXES)
+
 
 class PluginRegistry:
     """Registry for loading, managing, and executing plugins."""
@@ -173,11 +204,11 @@ class PluginRegistry:
                 continue
 
             filepath = os.path.join(PLUGIN_DIR, filename)
-            plugin_name = filename[:-3]  # strip .py
 
             try:
                 module_ns = runpy.run_path(filepath)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 — plugin module load failure recorded in self.errors
+                logger.warning(f"Plugin module load failed for {filename}: {e}", exc_info=True)
                 self.errors.append(f"{filename}: {e}")
                 continue
 
@@ -200,7 +231,7 @@ class PluginRegistry:
             # Optional: SCHEMA
             raw_schema = module_ns.get("SCHEMA")
             try:
-                schema = PluginSchema(raw_schema)
+                PluginSchema(raw_schema)  # validation only; the schema is read from module_ns
             except SchemaError as e:
                 self.errors.append(f"{filename}: schema validation failed: {e}")
                 raw_schema = None
@@ -237,6 +268,13 @@ class PluginRegistry:
             if raw_schema is not None:
                 self.schemas[cmd] = raw_schema
                 meta["schema"] = raw_schema
+
+            register_extra = module_ns.get("register_extra_commands")
+            if callable(register_extra):
+                try:
+                    register_extra(self)
+                except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError) as e:
+                    self.errors.append(f"{filename}: register_extra_commands failed: {e}")
 
     # -----------------------------------------------------------------------
     # Plugin execution
@@ -289,7 +327,7 @@ class PluginRegistry:
                 f"[PERM] Plugin '{action}' has no declared permissions "
                 f"(add 'permissions' list to PLUGIN_METADATA)"
             )
-        if "network" in declared and not CONFIG.get("allow_network_tools", True):
+        if "network" in declared and not CONFIG.get("allow_network_tools", False):
             return "[BLOCKED] Network tool execution requires explicit user authorization in Settings."
 
         # Check HookBus pre-execution guards [REW-10]
@@ -306,7 +344,7 @@ class PluginRegistry:
         try:
             result = self.plugins[action](intent_json)
             elapsed_ms = round((time.time() - t0) * 1000)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — plugin execution boundary returns hook error
             elapsed_ms = round((time.time() - t0) * 1000)
             logger.error(
                 f"[TOOL] FAIL {action} in {elapsed_ms}ms: {e}"
@@ -318,9 +356,9 @@ class PluginRegistry:
 
         logger.info(f"[TOOL] DONE {action} in {elapsed_ms}ms")
 
-        # Track success or error (returned [ERROR] string counts as error)
-        if isinstance(result, str) and result.startswith("[ERROR]"):
-            self._track_execution_error(action, result)
+        # Track success or error (an in-band failure message counts as error)
+        if result_indicates_failure(result):
+            self._track_execution_error(action, str(result).strip())
             self._log_execution(action, params_summary, False, elapsed_ms)
             success = False
         else:
@@ -373,7 +411,7 @@ class PluginRegistry:
             entry = self._execution_errors[cmd]
             entry["count"] += 1
             entry["last_error"] = error_msg
-            entry["last_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            entry["last_time"] = local_stamp_str("%Y-%m-%d %H:%M:%S")
 
     def _track_execution_success(self, cmd: str):
         """Record a successful execution for a plugin."""
@@ -385,7 +423,7 @@ class PluginRegistry:
                 }
             entry = self._execution_successes[cmd]
             entry["count"] += 1
-            entry["last_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            entry["last_time"] = local_stamp_str("%Y-%m-%d %H:%M:%S")
 
     def _log_execution(
         self, cmd: str, params: str, success: bool, duration_ms: int
@@ -393,7 +431,7 @@ class PluginRegistry:
         """Record a single execution in the audit trail."""
         with self._exec_lock:
             entry = {
-                "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "ts": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
                 "command": cmd,
                 "params": params,
                 "success": success,
@@ -560,14 +598,21 @@ class PluginRegistry:
             dir_mtime = os.path.getmtime(PLUGIN_DIR)
         except OSError:
             dir_mtime = 0
-        cache_key = (dir_mtime, tuple(sorted(categories)) if categories else ())
+        # Include the live schema/disabled sets: dynamic registrations (e.g.
+        # MCP sync) mutate self.schemas without touching PLUGIN_DIR's mtime.
+        cache_key = (
+            dir_mtime,
+            tuple(sorted(categories)) if categories else (),
+            tuple(sorted(str(k) for k in self.schemas.keys())),
+            tuple(sorted(str(d) for d in getattr(self, "disabled", ()) or ())),
+        )
 
         # Cache read
         with self._cache_lock:
             cached = self._tools_llm_cache.get(cache_key)
             if cached is not None:
-                # Return shallow copy so callers don't mutate the cache
-                return [dict(tool) for tool in cached]
+                # Deep copy so callers can't mutate nested "parameters" in the cache
+                return copy.deepcopy(cached)
 
         # Build
         skill_cats = self.get_skill_categories()
@@ -616,8 +661,8 @@ class PluginRegistry:
         with self._cache_lock:
             self._tools_llm_cache[cache_key] = tools
 
-        # Return shallow copy for caller isolation
-        return [dict(tool) for tool in tools]
+        # Return deep copy for caller isolation
+        return copy.deepcopy(tools)
 
     def get_category_summary(self) -> str:
         """Return a text summary of available skill categories for the LLM."""
@@ -639,7 +684,6 @@ class PluginRegistry:
         """
         cats = self.get_skill_categories()
         cat_names = sorted(cats.keys())
-        cat_list = ", ".join(cat_names) if cat_names else "(none)"
 
         lines = [
             "AVAILABLE SKILL CATEGORIES",
@@ -862,12 +906,18 @@ def get_tool_usage_counts() -> dict:
         dict of action_name -> {successes: int, errors: int, last_used: str}.
     """
     result = {}
-    all_cmds = set(registry._execution_successes.keys()) | set(
-        registry._execution_errors.keys()
-    )
+    lock = getattr(registry, "_exec_lock", None)
+    if lock is not None:
+        with lock:
+            successes = {k: dict(v) for k, v in registry._execution_successes.items()}
+            errors = {k: dict(v) for k, v in registry._execution_errors.items()}
+    else:
+        successes = {k: dict(v) for k, v in registry._execution_successes.items()}
+        errors = {k: dict(v) for k, v in registry._execution_errors.items()}
+    all_cmds = set(successes.keys()) | set(errors.keys())
     for cmd in sorted(all_cmds):
-        err_info = registry._execution_errors.get(cmd, {})
-        suc_info = registry._execution_successes.get(cmd, {})
+        err_info = errors.get(cmd, {})
+        suc_info = successes.get(cmd, {})
         err_time = err_info.get("last_time", "")
         suc_time = suc_info.get("last_time", "")
         result[cmd] = {

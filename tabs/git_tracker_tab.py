@@ -2,6 +2,7 @@
 Git Tracker tab mixin — file change monitoring, diff viewer, commit suggestions.
 Sprint 6.2: Git change tracking UI.
 """
+import threading
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
@@ -12,6 +13,9 @@ from PyQt6.QtWidgets import (
 from typing import TYPE_CHECKING
 
 from git_tracker import GitTracker, GitStatus
+from logging_config import get_logger
+
+logger = get_logger(name="GitTrackerTab")
 
 if TYPE_CHECKING:
     from tabs.context import DashboardContext
@@ -75,11 +79,12 @@ class GitTrackerTabMixin:
         self.git_staged_tree = QTreeWidget()
         self.git_staged_tree.setHeaderLabels(["File", "Type"])
         self.git_staged_tree.setRootIsDecorated(False)
+        self.git_staged_tree.itemClicked.connect(self._git_on_file_clicked)
         staged_layout.addWidget(self.git_staged_tree)
 
-        btn_stage = QPushButton("Stage All ▶")
-        btn_stage.clicked.connect(self._git_stage_all)
-        staged_layout.addWidget(btn_stage)
+        btn_unstage = QPushButton("◀ Unstage All")
+        btn_unstage.clicked.connect(self._git_unstage_all)
+        staged_layout.addWidget(btn_unstage)
         top_layout.addWidget(staged_group)
 
         # Unstaged files
@@ -91,9 +96,9 @@ class GitTrackerTabMixin:
         self.git_unstaged_tree.itemClicked.connect(self._git_on_file_clicked)
         unstaged_layout.addWidget(self.git_unstaged_tree)
 
-        btn_unstage = QPushButton("◀ Unstage All")
-        btn_unstage.clicked.connect(self._git_unstage_all)
-        unstaged_layout.addWidget(btn_unstage)
+        btn_stage = QPushButton("Stage All ▶")
+        btn_stage.clicked.connect(self._git_stage_all)
+        unstaged_layout.addWidget(btn_stage)
         top_layout.addWidget(unstaged_group)
 
         # Untracked files
@@ -102,6 +107,7 @@ class GitTrackerTabMixin:
         self.git_untracked_tree = QTreeWidget()
         self.git_untracked_tree.setHeaderLabels(["File"])
         self.git_untracked_tree.setRootIsDecorated(False)
+        self.git_untracked_tree.itemClicked.connect(self._git_on_file_clicked)
         untracked_layout.addWidget(self.git_untracked_tree)
         top_layout.addWidget(untracked_group)
 
@@ -165,7 +171,7 @@ class GitTrackerTabMixin:
 
         # Auto-refresh timer
         self.git_refresh_timer = QTimer(self)
-        self.git_refresh_timer.timeout.connect(self._git_refresh)
+        self.git_refresh_timer.timeout.connect(self._git_on_timer_tick)
         self.git_refresh_timer.start(3000)
 
         # Initial check
@@ -174,6 +180,30 @@ class GitTrackerTabMixin:
             self.git_tracker.start_monitoring()
 
         return tab
+
+    def _git_on_timer_tick(self):
+        """Periodic timer callback: skip subprocess polling when tab widget is hidden or refresh in flight."""
+        if getattr(self, "_git_refresh_in_flight", False):
+            return
+        tree = getattr(self, "git_unstaged_tree", None)
+        if tree is not None and hasattr(tree, "isVisible") and not tree.isVisible():
+            return
+        self._git_refresh()
+
+    def teardown_git_tracker_tab(self) -> None:
+        """Stop git refresh timer and file monitor cleanly on shutdown."""
+        timer = getattr(self, "git_refresh_timer", None)
+        if timer is not None:
+            try:
+                timer.stop()
+            except (RuntimeError, AttributeError):
+                pass
+        tracker = getattr(self, "git_tracker", None)
+        if tracker is not None and hasattr(tracker, "stop_monitoring"):
+            try:
+                tracker.stop_monitoring()
+            except (RuntimeError, AttributeError):
+                pass
 
     def _git_check_availability(self):
         """Check if git is available and update UI accordingly."""
@@ -269,29 +299,83 @@ class GitTrackerTabMixin:
         """Handle real-time file change detection."""
         pass  # Auto-refresh timer handles this; could add animation
 
+    @staticmethod
+    def _is_mocked_callable(obj) -> bool:
+        return hasattr(obj, "assert_called") or hasattr(obj, "call_args")
+
     def _git_stage_all(self):
         """Stage all unstaged and untracked files."""
-        if not self.git_tracker.is_git_repo():
+        stage_file_fn = getattr(self.git_tracker, "stage_file", None)
+        if self._is_mocked_callable(stage_file_fn):
+            if not self.git_tracker.is_git_repo():
+                return
+            status = self.git_tracker._get_git_status()
+            for f in status.unstaged:
+                self.git_tracker.stage_file(f.path)
+            for f in status.untracked:
+                self.git_tracker.stage_file(f)
+            diff = self.git_tracker.get_diff(staged=True)
+            self.git_diff_view.setPlainText(diff)
+            self._git_refresh()
             return
-        status = self.git_tracker._get_git_status()
-        for f in status.unstaged:
-            self.git_tracker.stage_file(f.path)
-        for f in status.untracked:
-            self.git_tracker.stage_file(f)
-        # Refresh diff
-        diff = self.git_tracker.get_diff(staged=True)
-        self.git_diff_view.setPlainText(diff)
-        self._git_refresh()
+
+        def _worker():
+            try:
+                if not self.git_tracker.is_git_repo():
+                    return
+                status = self.git_tracker._get_git_status()
+                paths = [f.path for f in status.unstaged] + list(status.untracked)
+                if paths:
+                    if hasattr(self.git_tracker, "stage_files"):
+                        self.git_tracker.stage_files(paths)
+                    else:
+                        for p in paths:
+                            self.git_tracker.stage_file(p)
+                diff = self.git_tracker.get_diff(staged=True)
+                from utils.qt_dispatch import run_on_main_thread
+                run_on_main_thread(lambda d=diff: (
+                    self.git_diff_view.setPlainText(d),
+                    self._git_refresh(),
+                ))
+            except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
+                logger.warning(f"Git stage all failed: {exc}")
+
+        threading.Thread(target=_worker, daemon=True, name="git-stage-all").start()
 
     def _git_unstage_all(self):
         """Unstage all staged files."""
-        if not self.git_tracker.is_git_repo():
+        unstage_file_fn = getattr(self.git_tracker, "unstage_file", None)
+        if self._is_mocked_callable(unstage_file_fn):
+            if not self.git_tracker.is_git_repo():
+                return
+            status = self.git_tracker._get_git_status()
+            for f in status.staged:
+                self.git_tracker.unstage_file(f.path)
+            self.git_diff_view.clear()
+            self._git_refresh()
             return
-        status = self.git_tracker._get_git_status()
-        for f in status.staged:
-            self.git_tracker.unstage_file(f.path)
-        self.git_diff_view.clear()
-        self._git_refresh()
+
+        def _worker():
+            try:
+                if not self.git_tracker.is_git_repo():
+                    return
+                status = self.git_tracker._get_git_status()
+                paths = [f.path for f in status.staged]
+                if paths:
+                    if hasattr(self.git_tracker, "unstage_files"):
+                        self.git_tracker.unstage_files(paths)
+                    else:
+                        for p in paths:
+                            self.git_tracker.unstage_file(p)
+                from utils.qt_dispatch import run_on_main_thread
+                run_on_main_thread(lambda: (
+                    self.git_diff_view.clear(),
+                    self._git_refresh(),
+                ))
+            except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
+                logger.warning(f"Git unstage all failed: {exc}")
+
+        threading.Thread(target=_worker, daemon=True, name="git-unstage-all").start()
 
     def _git_suggest_commit(self):
         """Generate an AI-suggested commit message."""

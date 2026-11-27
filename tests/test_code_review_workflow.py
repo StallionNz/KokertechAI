@@ -34,7 +34,7 @@ def _cleanup_tmpdirs(tracked_list):
     for d in tracked_list:
         try:
             shutil.rmtree(d, ignore_errors=True)
-        except Exception:
+        except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
             pass
 
 

@@ -7,8 +7,6 @@ log_benchmark_result.
 All tests use the local_llm provider only (external providers have been removed).
 """
 
-import sys
-import time
 import unittest
 from unittest.mock import patch, MagicMock
 

@@ -1,7 +1,6 @@
 """Tests for prompt_builder.py - centralized prompt construction."""
 
 import unittest
-from unittest.mock import patch, MagicMock
 
 
 
@@ -24,7 +23,7 @@ class TestConstants(unittest.TestCase):
         from prompt_builder import CONTEXT_SECTIONS
         self.assertIsInstance(CONTEXT_SECTIONS, tuple)
         self.assertEqual(len(CONTEXT_SECTIONS), 8)
-        labels, keys = zip(*CONTEXT_SECTIONS)
+        labels, keys = zip(*CONTEXT_SECTIONS, strict=True)
         self.assertIn("AGENT INITIALIZATION", labels)
         self.assertIn("LONG-TERM MEMORY", labels)
         self.assertIn("persona", keys)

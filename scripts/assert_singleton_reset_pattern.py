@@ -85,21 +85,20 @@ _SKIP_DIRS = (
 
 
 def _candidate_module_files(project_root: Path) -> List[Path]:
-    """Return files that may legitimately own a module-level singleton.
+    """Return all tracked runtime module files that may declare a module-level singleton.
 
-    Restricted to ``services/`` ONLY per KNOWLEDGE.md §10 Sprint 17 R12
-    convention. The discriminator is "owns a singleton that flows through
-    ``ServiceRegistry``" -- workflow modules wrap their resets in the
-    factory's helper rather than at the workflow layer, so they don't need
-    their own candidates here (workflow singleton pollution cannot reach
-    the registry without going through ``register_instance``). Tabs /
-    plugins / workflow modules do NOT own singletons; they read from
-    the registry.
+    Scans root ``*.py``, ``services/*.py``, ``tabs/*.py``, ``plugins/*.py``,
+    and ``vault/*.py`` (excluding ``conftest.py``) so module-level singletons
+    anywhere in the runtime tree must carry a ``_reset_X_for_tests()`` helper.
     """
     out: List[Path] = []
-    services_dir = project_root / "services"
-    if services_dir.exists():
-        out.extend(sorted(services_dir.glob("*.py")))
+    for f in sorted(project_root.glob("*.py")):
+        if f.name != "conftest.py":
+            out.append(f)
+    for sub in ("services", "tabs", "plugins", "vault"):
+        sub_dir = project_root / sub
+        if sub_dir.exists():
+            out.extend(sorted(sub_dir.glob("*.py")))
     return out
 
 

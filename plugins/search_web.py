@@ -1,5 +1,6 @@
 import time
 import logging
+import urllib.parse
 import requests
 from bs4 import BeautifulSoup
 
@@ -50,7 +51,8 @@ def execute(intent_json):
         max_results = 5
         
     try:
-        url = f"https://html.duckduckgo.com/html/?q={query}"
+        encoded_query = urllib.parse.quote_plus(str(query))
+        url = f"https://html.duckduckgo.com/html/?q={encoded_query}"
         user_agents = [
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0",

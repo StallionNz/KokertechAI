@@ -10,7 +10,6 @@ import logging
 import threading
 
 import joblib
-import numpy as np
 
 PLUGIN_METADATA = {
     "name": "Classify Intent",
@@ -59,7 +58,7 @@ def _load_model():
             _model = joblib.load(_MODEL_PATH)
             logger.info(f"Intent classifier loaded: {len(_model.classes_)} classes")
             return _model, None
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — classifier load failure returned to caller
             logger.error(f"Failed to load intent classifier model: {e}")
             return None, f"\u274c Failed to load model: {e}"
 
@@ -77,7 +76,7 @@ def execute(intent_json):
         prediction = model.predict([text.strip()])[0]
         probabilities = model.predict_proba([text.strip()])[0]
         confidence = float(max(probabilities))
-        class_probs = dict(zip(model.classes_.tolist(), probabilities.tolist()))
+        class_probs = dict(zip(model.classes_.tolist(), probabilities.tolist(), strict=True))
 
         result = {
             "intent": str(prediction),
@@ -91,6 +90,6 @@ def execute(intent_json):
             result["note"] = "Low confidence -- the model may not have enough training data for this input."
 
         return json.dumps(result, indent=2)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — classification boundary returned to caller
         logger.error(f"Classification error: {e}")
         return f"\u274c Classification failed: {e}"

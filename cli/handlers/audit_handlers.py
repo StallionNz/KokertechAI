@@ -29,6 +29,7 @@ def cmd_audit(args: str, context: dict) -> bool:
     try:
         from cognitive_auditor import audit_interaction
         report = audit_interaction(last_user, last_ai)
+        context["last_audit_report"] = report
         print_audit_report(report)
     except (ImportError, ValueError, RuntimeError, OSError, TypeError, KeyError, AttributeError) as e:
         print_error(f"Audit failed: {e}")

@@ -24,8 +24,6 @@ NOTE: Historical cross-file QApplication singleton issue (conftest.py) — now r
 
 import pytest
 
-import os
-import sys
 import threading
 import unittest
 from unittest.mock import MagicMock, patch, call, ANY
@@ -577,8 +575,10 @@ class TestAppHotkeysMixin(unittest.TestCase):
     def test_hotkey_voice(self):
         self.hk.log_to_audit = MagicMock()
         self.hk.start_voice_record = MagicMock()
-        self.hk._do_hotkey_voice()
+        with patch("app_hotkeys.QTimer.singleShot") as mock_timer:
+            self.hk._do_hotkey_voice()
         self.hk.start_voice_record.assert_called_once()
+        mock_timer.assert_called_once_with(5000, self.hk.stop_voice_record)
 
     def test_voice_record_start_creates_worker(self):
         """start_voice_record creates a VoiceRecorderWorker and calls start_recording."""
@@ -643,9 +643,10 @@ class TestAppHotkeysMixin(unittest.TestCase):
     # -- _on_wake_word_detected ------------------------------------------------
 
     def test_on_wake_word_detected(self):
-        """Should schedule _do_hotkey_voice via QTimer.singleShot.
-        We can't easily mock QTimer, but verify no crash."""
+        """Should dispatch _do_hotkey_voice onto the main thread without starting live mic hardware."""
+        self.hk._do_hotkey_voice = MagicMock()
         self.hk._on_wake_word_detected()
+        self.hk._do_hotkey_voice.assert_called_once()
         self.hk.file_logger.warning.assert_not_called()
 
     # -- _start_wake_listener success & exception paths -----------------------
@@ -696,9 +697,9 @@ class TestAppHotkeysMixin(unittest.TestCase):
     # -- _on_wake_word_detected exception path --------------------------------
 
     def test_on_wake_word_detected_exception(self):
-        """When QTimer.singleShot raises, logs warning."""
+        """When run_on_main_thread raises, logs warning."""
         self.hk.file_logger = MagicMock()
-        with patch("app_hotkeys.QTimer.singleShot", side_effect=RuntimeError("Timer fail")):
+        with patch("app_hotkeys.run_on_main_thread", side_effect=RuntimeError("Timer fail")):
             self.hk._on_wake_word_detected()
             self.hk.file_logger.warning.assert_called_with(
                 "Wake word callback error: Timer fail"
@@ -707,9 +708,9 @@ class TestAppHotkeysMixin(unittest.TestCase):
     # -- _hotkey_trigger_analysis exception path ------------------------------
 
     def test_hotkey_trigger_analysis_exception(self):
-        """When QTimer.singleShot raises, logs warning."""
+        """When run_on_main_thread raises, logs warning."""
         self.hk.file_logger = MagicMock()
-        with patch("app_hotkeys.QTimer.singleShot", side_effect=RuntimeError("Timer fail")):
+        with patch("app_hotkeys.run_on_main_thread", side_effect=RuntimeError("Timer fail")):
             self.hk._hotkey_trigger_analysis()
             self.hk.file_logger.warning.assert_called_with(
                 "Hotkey trigger error: Timer fail"
@@ -729,14 +730,14 @@ class TestAppHotkeysMixin(unittest.TestCase):
             )
 
     def test_hotkey_read_selected_text_success(self):
-        """When keyboard.send succeeds, dispatches via QTimer."""
+        """When keyboard.send succeeds, dispatches via run_on_main_thread."""
         self.hk.file_logger = MagicMock()
         mock_kb = MagicMock()
         with patch("app_hotkeys._get_keyboard_module", return_value=mock_kb):
-            with patch("app_hotkeys.QTimer") as mock_qtimer:
+            with patch("app_hotkeys.run_on_main_thread") as mock_dispatch:
                 self.hk._hotkey_read_selected_text()
                 mock_kb.send.assert_called_once_with('ctrl+c')
-                mock_qtimer.singleShot.assert_called_once_with(0, self.hk._do_hotkey_read)
+                mock_dispatch.assert_called_once_with(self.hk._do_hotkey_read)
 
     # -- _do_hotkey_read exception path ---------------------------------------
 
@@ -754,9 +755,9 @@ class TestAppHotkeysMixin(unittest.TestCase):
     # -- _hotkey_voice_input exception path -----------------------------------
 
     def test_hotkey_voice_input_exception(self):
-        """When QTimer.singleShot raises, logs warning."""
+        """When run_on_main_thread raises, logs warning."""
         self.hk.file_logger = MagicMock()
-        with patch("app_hotkeys.QTimer.singleShot", side_effect=RuntimeError("Timer fail")):
+        with patch("app_hotkeys.run_on_main_thread", side_effect=RuntimeError("Timer fail")):
             self.hk._hotkey_voice_input()
             self.hk.file_logger.warning.assert_called_with(
                 "Hotkey voice error: Timer fail"
@@ -837,7 +838,7 @@ class TestAppHotkeysMixin(unittest.TestCase):
         # Mock copilot_features
         mock_capture_cls = MagicMock()
         mock_capture = MagicMock()
-        mock_capture.capture.return_value = ("/tmp/screen.png", "Test Window")
+        mock_capture.capture.return_value = ("shots/screen.png", "Test Window")
         mock_capture_cls.return_value = mock_capture
 
         mock_vision_cls = MagicMock()
@@ -891,7 +892,7 @@ class TestAppHotkeysMixin(unittest.TestCase):
         self.hk.log_to_audit.assert_not_called()
 
     @patch("app_hotkeys.QFileDialog.getOpenFileName",
-           return_value=("/tmp/test.png", ""))
+           return_value=("images/test.png", ""))
     def test_action_ocr_file_success(self, mock_dialog):
         """Full OCR flow with mocked PIL and pytesseract."""
         self.hk.log_to_audit = MagicMock()
@@ -928,7 +929,7 @@ class TestAppHotkeysMixin(unittest.TestCase):
                     mock_kc.done.assert_called_once()
 
     @patch("app_hotkeys.QFileDialog.getOpenFileName",
-           return_value=("/tmp/test.png", ""))
+           return_value=("images/test.png", ""))
     def test_action_ocr_file_no_text(self, mock_dialog):
         """OCR returns empty string — shows 'No text found' result."""
         self.hk.log_to_audit = MagicMock()
@@ -964,7 +965,7 @@ class TestAppHotkeysMixin(unittest.TestCase):
                     mock_kc.done.assert_called_once()
 
     @patch("app_hotkeys.QFileDialog.getOpenFileName",
-           return_value=("/tmp/test.png", ""))
+           return_value=("images/test.png", ""))
     def test_action_ocr_file_import_error(self, mock_dialog):
         """When PIL/pytesseract missing, logs ImportError."""
         self.hk.log_to_audit = MagicMock()
@@ -1052,7 +1053,7 @@ class TestAppLifecycleMixin(unittest.TestCase):
         if kc is not None:
             try:
                 kc.done()
-            except Exception:
+            except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
                 pass
             self.lc._active_keepalive = None
 
@@ -1818,7 +1819,7 @@ class TestAppLifecycleMixin(unittest.TestCase):
                     f"cycle {cycle:03d}: expected >=1 worker.finished"
                     f".connect slot, got 0",
                 )
-                for call_idx, call in enumerate(finished_connect_args):
+                for _call_idx, call in enumerate(finished_connect_args):
                     slot = call.args[0]
                     slot()
                 # Production wireup verification: slot cleared on
@@ -2057,7 +2058,7 @@ class TestAppLifecycleMixin(unittest.TestCase):
                 self.lc.handle_ai_response({
                     "final": "Deleting...",
                     "thinking": "",
-                    "command": {"action": "DELETE_FILE", "path": "/tmp/test.txt"},
+                    "command": {"action": "DELETE_FILE", "path": "docs/test.txt"},
                 })
         mock_mb.warning.assert_called_once()
         self.lc.log_to_audit.assert_any_call("HITL: User blocked DELETE_FILE.")
@@ -2492,7 +2493,6 @@ class TestStyledMessageCards(unittest.TestCase):
     def test_user_card_uses_default_timestamp_when_not_provided(self):
         html = self.ui._format_user_card("Hello")
         # Default timestamp is current time in HH:MM:SS format
-        import re
         self.assertRegex(html, r"· \d{2}:\d{2}:\d{2}")
 
     def test_user_card_escapes_html_in_content(self):

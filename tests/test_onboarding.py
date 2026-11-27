@@ -18,9 +18,9 @@ class TestOnboardingScript(unittest.TestCase):
         self.mock_vault.store_memory.return_value = 42
         self.patcher = patch.dict("sys.modules", {"memory_vault": self.mock_vault})
         self.patcher.start()
-        import onboarding
         # Module is already deleted from sys.modules in setUp,
         # so import triggers fresh execution. DO NOT add reload().
+        import onboarding  # noqa: F401 — fresh import runs onboarding's module-level code under the patched vault
 
     def tearDown(self):
         if hasattr(self, "patcher"):

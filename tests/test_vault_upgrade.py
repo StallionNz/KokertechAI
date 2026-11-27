@@ -23,7 +23,6 @@ import os
 import pathlib
 import shutil
 import sqlite3
-import sys
 import tempfile
 import unittest
 from contextlib import contextmanager

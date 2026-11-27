@@ -17,14 +17,13 @@ Design:
     never touched.
   - Every assertion traces a specific stage in the production pipeline.
 """
-import json
 import os
 import shutil
 import sqlite3
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 from ai_base import AIProvider
 
@@ -148,7 +147,7 @@ class TestCallChainEndToEnd(unittest.TestCase):
         from services import get_services
         try:
             get_services().reset()
-        except Exception:
+        except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
             pass
 
         # Create and register the test provider BEFORE controller init
@@ -215,7 +214,7 @@ class TestCallChainEndToEnd(unittest.TestCase):
     def tearDown(self):
         try:
             self.ctrl.shutdown()
-        except Exception:
+        except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
             pass
         self._evict_patcher.stop()
         self._pool_patcher.stop()
@@ -502,7 +501,6 @@ class TestCallChainEndToEnd(unittest.TestCase):
         )
 
         tokens = []
-        initial_stream_count = self.test_provider._call_count
 
         result = self.ctrl.process_input(
             "hello stream",

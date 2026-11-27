@@ -307,7 +307,7 @@ def semantic_search(query: str, top_k: int = 5, candidate_limit: int = 50) -> li
 # 2. FTS5 SYNCHRONIZATION HOOKS & HEALTH
 # ═══════════════════════════════════════════════════════════════════════
 
-def _fts_sync_core_insert(conn, row_id: int, content: str):
+def _fts_sync_core_insert(conn, row_id: int, content: str, commit: bool = True):
     """Insert a row into core_memories_fts after a core_memories INSERT."""
     if not _is_fts_sync_enabled():
         return
@@ -316,49 +316,112 @@ def _fts_sync_core_insert(conn, row_id: int, content: str):
             "INSERT INTO core_memories_fts (rowid, content) VALUES (?, ?)",
             (row_id, content)
         )
-        conn.commit()
+        if commit:
+            conn.commit()
     except sqlite3.OperationalError as e:
         _get_logger().warning(f"_fts_sync_core_insert failed for row {row_id}: {e}")
 
 
-def _fts_sync_core_delete(conn, row_id: int):
-    """Remove a row from core_memories_fts after a core_memories DELETE."""
+_FTS_TABLES = {
+    "core_memories_fts": ("core_memories", "content", "id"),
+    "episodic_journal_fts": ("episodic_journal", "summary", "id"),
+}
+
+
+def _fts_row_indexed(conn, fts_table: str, row_id: int) -> Optional[bool]:
+    """Return whether *row_id* is present in an external-content FTS5 index.
+
+    Uses the FTS5 ``<table>_docsize`` shadow table, which holds exactly one
+    row per indexed document. Returns None when the shadow table is not
+    available (e.g. ``columnsize=0`` or FTS5 missing) so callers can fall
+    back to the legacy delete path.
+
+    Issuing an external-content ``'delete'`` command for a rowid that was
+    never indexed corrupts the index ("database disk image is malformed"),
+    so deletes must be skipped for unindexed rows.
+    """
+    if fts_table not in _FTS_TABLES:
+        raise ValueError(f"Unknown FTS table: {fts_table}")
+    try:
+        row = conn.execute(
+            f"SELECT 1 FROM {fts_table}_docsize WHERE id = ?", (row_id,)  # noqa: S608 — fts_table validated against _FTS_TABLES (raises otherwise)
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return row is not None
+
+
+def _fts_remove_row(conn, fts_table: str, row_id: int, old_value: Optional[str]) -> None:
+    """Remove *row_id* from an external-content FTS5 index if it is indexed."""
+    content_table, column, key = _FTS_TABLES[fts_table]
+    indexed = _fts_row_indexed(conn, fts_table, row_id)
+    if indexed is False:
+        return
+    value = old_value
+    if value is None:
+        try:
+            row = conn.execute(
+                f"SELECT {column} FROM {content_table} WHERE {key} = ?", (row_id,)  # noqa: S608 — table, column and key come from the _FTS_TABLES allowlist
+            ).fetchone()
+            if row is not None:
+                value = row[0]
+        except sqlite3.OperationalError:
+            value = None
+    if value is not None:
+        try:
+            conn.execute(
+                f"INSERT INTO {fts_table}({fts_table}, rowid, {column}) VALUES('delete', ?, ?)",
+                (row_id, value),
+            )
+            return
+        except sqlite3.OperationalError as exc:
+            _get_logger().debug(f"_fts_remove_row special delete failed for row {row_id}; falling back to plain DELETE: {exc}")
+    conn.execute(f"DELETE FROM {fts_table} WHERE rowid = ?", (row_id,))  # noqa: S608 — fts_table validated against _FTS_TABLES (raises otherwise)
+
+
+def _fts_sync_core_delete(
+    conn, row_id: int, old_content: Optional[str] = None, commit: bool = True
+):
+    """Remove a row from core_memories_fts before (or with explicit content after) a core_memories DELETE."""
     if not _is_fts_sync_enabled():
         return
     try:
-        conn.execute("DELETE FROM core_memories_fts WHERE rowid = ?", (row_id,))
-        conn.commit()
+        _fts_remove_row(conn, "core_memories_fts", row_id, old_content)
+        if commit:
+            conn.commit()
     except sqlite3.OperationalError as e:
         _get_logger().warning(f"core_memories_fts delete failed for row {row_id}: {e}")
+        if not commit:
+            raise
 
 
-def _fts_sync_core_update(conn, row_id: int, old_content: Optional[str], new_content: str):
-    """Update core_memories_fts after a core_memories UPDATE."""
+def _fts_sync_core_update(
+    conn, row_id: int, old_content: Optional[str], new_content: str, commit: bool = True
+):
+    """Update core_memories_fts within the core_memories UPDATE transaction."""
     if not _is_fts_sync_enabled():
         return
     try:
-        if old_content:
-            try:
-                conn.execute(
-                    "INSERT INTO core_memories_fts(core_memories_fts, rowid, content) VALUES('delete', ?, ?)",
-                    (row_id, old_content),
-                )
-            except sqlite3.OperationalError:
-                conn.execute("DELETE FROM core_memories_fts WHERE rowid = ?", (row_id,))
-        else:
-            conn.execute("DELETE FROM core_memories_fts WHERE rowid = ?", (row_id,))
-
+        _fts_remove_row(conn, "core_memories_fts", row_id, old_content or None)
         conn.execute(
             "INSERT INTO core_memories_fts (rowid, content) VALUES (?, ?)",
             (row_id, new_content),
         )
-        conn.commit()
+        if commit:
+            conn.commit()
     except sqlite3.OperationalError as e:
         _get_logger().warning(f"_fts_sync_core_update failed for row {row_id}: {e}")
+        if not commit:
+            raise
 
 
-def _fts_sync_episodic_insert(conn, row_id: int, summary: str):
-    """Insert a row into episodic_journal_fts after an episodic_journal INSERT."""
+def _fts_sync_episodic_insert(conn, row_id: int, summary: str, commit: bool = True):
+    """Insert a row into episodic_journal_fts inside the journal INSERT transaction.
+
+    ``commit=False`` means the CALLER owns the transaction: a failure is
+    re-raised so the caller can roll the journal row back. Swallowing it there
+    is what left an entry stored but permanently unsearchable.
+    """
     if not _is_fts_sync_enabled():
         return
     try:
@@ -366,45 +429,48 @@ def _fts_sync_episodic_insert(conn, row_id: int, summary: str):
             "INSERT INTO episodic_journal_fts (rowid, summary) VALUES (?, ?)",
             (row_id, summary)
         )
-        conn.commit()
+        if commit:
+            conn.commit()
     except sqlite3.OperationalError as e:
         _get_logger().warning(f"episodic_journal_fts insert failed for row {row_id}: {e}")
+        if not commit:
+            raise
 
 
-def _fts_sync_episodic_delete(conn, row_id: int):
-    """Remove a row from episodic_journal_fts after an episodic_journal DELETE."""
+def _fts_sync_episodic_delete(
+    conn, row_id: int, old_summary: Optional[str] = None, commit: bool = True
+):
+    """Remove a row from episodic_journal_fts before (or with explicit summary after) an episodic_journal DELETE."""
     if not _is_fts_sync_enabled():
         return
     try:
-        conn.execute("DELETE FROM episodic_journal_fts WHERE rowid = ?", (row_id,))
-        conn.commit()
+        _fts_remove_row(conn, "episodic_journal_fts", row_id, old_summary)
+        if commit:
+            conn.commit()
     except sqlite3.OperationalError as e:
         _get_logger().warning(f"episodic_journal_fts delete failed for row {row_id}: {e}")
+        if not commit:
+            raise
 
 
-def _fts_sync_episodic_update(conn, row_id: int, old_summary: Optional[str], new_summary: str):
-    """Update episodic_journal_fts after an episodic_journal UPDATE."""
+def _fts_sync_episodic_update(
+    conn, row_id: int, old_summary: Optional[str], new_summary: str, commit: bool = True
+):
+    """Update episodic_journal_fts within the episodic_journal UPDATE transaction."""
     if not _is_fts_sync_enabled():
         return
     try:
-        if old_summary:
-            try:
-                conn.execute(
-                    "INSERT INTO episodic_journal_fts(episodic_journal_fts, rowid, summary) VALUES('delete', ?, ?)",
-                    (row_id, old_summary),
-                )
-            except sqlite3.OperationalError:
-                conn.execute("DELETE FROM episodic_journal_fts WHERE rowid = ?", (row_id,))
-        else:
-            conn.execute("DELETE FROM episodic_journal_fts WHERE rowid = ?", (row_id,))
-
+        _fts_remove_row(conn, "episodic_journal_fts", row_id, old_summary or None)
         conn.execute(
             "INSERT INTO episodic_journal_fts (rowid, summary) VALUES (?, ?)",
             (row_id, new_summary),
         )
-        conn.commit()
+        if commit:
+            conn.commit()
     except sqlite3.OperationalError as e:
         _get_logger().warning(f"_fts_sync_episodic_update failed for row {row_id}: {e}")
+        if not commit:
+            raise
 
 
 def rebuild_fts_index():
@@ -502,7 +568,10 @@ def init_search() -> bool:
         cfg["fts_rebuild_on_start"] = False
         try:
             from config import save_settings
-            save_settings()
+            if not save_settings():
+                _get_logger().debug(
+                    "Could not persist reset fts_rebuild_on_start: config write failed"
+                )
         except (ImportError, OSError, ValueError, RuntimeError, TypeError) as e:
             _get_logger().debug(f"Could not persist reset fts_rebuild_on_start: {e}")
 

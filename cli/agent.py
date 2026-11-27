@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from cli.diff_viewer import compute_unified_diff, confirm_diff
 from cli.project_context import ProjectContext, detect
-from config import is_within_workspace
+from config import is_secret_workspace_path, is_within_workspace
 from logging_config import get_logger
 from services.code_intelligence import CodeIntelligence
 
@@ -61,13 +61,29 @@ class CodingAgent:
         workspace: Optional[str] = None,
         controller: Optional[Any] = None,
         linter_cmd: Optional[str] = None,
+        output_dir: Optional[str] = None,
     ):
         if not workspace:
             from config import WORKSPACE_DIR
             workspace = WORKSPACE_DIR if os.path.isdir(WORKSPACE_DIR) else os.getcwd()
         self.workspace = os.path.abspath(workspace)
         self.controller = controller
-        self.code_intel = CodeIntelligence(self.workspace, linter_cmd=linter_cmd)
+        # Where generated output lands. None keeps CodeIntelligence's own
+        # allowlist ("agent_output"); an explicit directory REPLACES it, so a
+        # routed write can never fall outside the write policy by construction.
+        if output_dir is None:
+            self.code_intel = CodeIntelligence(self.workspace, linter_cmd=linter_cmd)
+            allowlist = self.code_intel.write_allowlist
+            self.output_dir = allowlist[0] if allowlist else ""
+        else:
+            self.output_dir = (
+                self._normalise_output_dir(output_dir) if str(output_dir).strip() else ""
+            )
+            self.code_intel = CodeIntelligence(
+                self.workspace,
+                linter_cmd=linter_cmd,
+                write_allowlist=(self.output_dir,) if self.output_dir else (),
+            )
 
         try:
             self.project_context: ProjectContext = detect(self.workspace)
@@ -77,6 +93,45 @@ class CodingAgent:
 
         self._undo_stack: List[FileChangeRecord] = []
         self._redo_stack: List[FileChangeRecord] = []
+
+    @staticmethod
+    def _normalise_output_dir(output_dir: str) -> str:
+        """Normalize a caller-supplied output directory to a policy key.
+
+        Rejects absolute paths and traversal: a routed write must stay inside
+        the workspace, so the directory itself must be a plain relative path.
+        Raises ValueError so a bad configuration fails at construction rather
+        than turning every write into a permission error.
+        """
+        raw = str(output_dir).strip()
+        parts = [p for p in raw.replace("\\", "/").split("/") if p and p != "."]
+        if not parts or ".." in parts or os.path.isabs(raw):
+            raise ValueError(
+                "output_dir must be a relative directory inside the workspace, got "
+                + repr(output_dir)
+            )
+        return "/".join(parts).lower()
+
+    def _generated_output_path(self, path: str) -> Optional[str]:
+        """Return the output-dir location for generated `path`, or None.
+
+        Preserves the requested subdirectory structure (``services/x.py`` ->
+        ``agent_output/services/x.py``) so generated modules stay organised.
+        Returns None when the path cannot be expressed inside the output dir.
+        """
+        if not self.output_dir:
+            return None
+        try:
+            rel = os.path.relpath(str(self.code_intel._validate_path(path)), self.workspace)
+        except ValueError:
+            return None
+        parts = [p for p in rel.replace("\\", "/").split("/") if p and p != "."]
+        if not parts or ".." in parts:
+            return None
+        rel_key = "/".join(parts).lower()
+        if rel_key == self.output_dir or rel_key.startswith(self.output_dir + "/"):
+            return None
+        return self.output_dir + "/" + "/".join(parts)
 
     # ── Undo / Redo System ──────────────────────────────────────────────
 
@@ -90,14 +145,22 @@ class CodingAgent:
         """True if there are modifications in the redo stack."""
         return len(self._redo_stack) > 0
 
+    def _resolve_checkpoint_path(self, raw_path: str) -> str:
+        raw_str = str(raw_path or "").strip()
+        if not raw_str:
+            return os.path.abspath(self.workspace)
+        if os.path.isabs(raw_str):
+            return os.path.abspath(raw_str)
+        clean_path = raw_str.lstrip("\\/")
+        return os.path.abspath(os.path.join(self.workspace, clean_path))
+
     def undo(self) -> Tuple[bool, str]:
         """Roll back the most recent file change."""
         if not self._undo_stack:
             return False, "Undo stack is empty."
 
-        record = self._undo_stack.pop()
-        clean_path = str(record.path).strip().lstrip("\\/")
-        abs_path = os.path.abspath(os.path.join(self.workspace, clean_path))
+        record = self._undo_stack[-1]
+        abs_path = self._resolve_checkpoint_path(record.path)
         norm_ws = os.path.normcase(os.path.abspath(self.workspace))
         if not is_within_workspace(abs_path, self.workspace) or os.path.normcase(abs_path) == norm_ws:
             return False, f"Security Exception: Target path '{record.path}' is outside the workspace or is workspace root."
@@ -117,6 +180,7 @@ class CodingAgent:
                 os.replace(tmp_path, abs_path)
                 tmp_path = None
 
+            self._undo_stack.pop()
             self._redo_stack.append(record)
             desc = f"Rolled back changes to '{record.path}'"
             if record.description:
@@ -137,9 +201,8 @@ class CodingAgent:
         if not self._redo_stack:
             return False, "Redo stack is empty."
 
-        record = self._redo_stack.pop()
-        clean_path = str(record.path).strip().lstrip("\\/")
-        abs_path = os.path.abspath(os.path.join(self.workspace, clean_path))
+        record = self._redo_stack[-1]
+        abs_path = self._resolve_checkpoint_path(record.path)
         norm_ws = os.path.normcase(os.path.abspath(self.workspace))
         if not is_within_workspace(abs_path, self.workspace) or os.path.normcase(abs_path) == norm_ws:
             return False, f"Security Exception: Target path '{record.path}' is outside the workspace or is workspace root."
@@ -159,6 +222,7 @@ class CodingAgent:
                 os.replace(tmp_path, abs_path)
                 tmp_path = None
 
+            self._redo_stack.pop()
             self._undo_stack.append(record)
             desc = f"Reapplied changes to '{record.path}'"
             if record.description:
@@ -182,7 +246,33 @@ class CodingAgent:
         confirm: bool = False,
     ) -> Tuple[bool, str]:
         """Write content to a file with automatic undo checkpointing and optional diff confirmation."""
-        abs_path = os.path.join(self.workspace, path)
+        try:
+            validated_path = self.code_intel._validate_path(path)
+        except ValueError as e:
+            return False, f"Security Exception: {e}"
+        abs_path = os.path.realpath(str(validated_path))
+
+        # Generated output must land where the CodeIntelligence write policy
+        # allows it. A NEW file the policy would refuse (importable Python in an
+        # existing package, an auto-imported root module, a protected directory)
+        # is routed under the output directory instead of failing -- or worse,
+        # landing on a protected path. An EXISTING protected file is never
+        # rerouted: a silent copy would let the agent report an edit to app code
+        # it never made, so the write policy's refusal stands. Secrets are never
+        # routed either: renaming .env to agent_output/.env hides nothing.
+        routed_from: Optional[str] = None
+        if (
+            not os.path.exists(abs_path)
+            and not is_secret_workspace_path(abs_path, self.workspace)
+            and not self.code_intel.write_policy_allows(path)
+        ):
+            routed = self._generated_output_path(path)
+            if routed is not None:
+                routed_from = path
+                path = routed
+                validated_path = self.code_intel._validate_path(path)
+                abs_path = os.path.realpath(str(validated_path))
+
         old_content: Optional[str] = None
         if os.path.exists(abs_path):
             try:
@@ -214,7 +304,8 @@ class CodingAgent:
                 )
             )
             self._redo_stack.clear()
-            return True, f"Successfully wrote '{path}'"
+            note = f" (routed from '{routed_from}': protected path)" if routed_from else ""
+            return True, f"Successfully wrote '{path}'{note}"
         except (OSError, ValueError) as e:
             return False, f"Write failed: {e}"
 
@@ -228,7 +319,11 @@ class CodingAgent:
         confirm: bool = False,
     ) -> Tuple[bool, str]:
         """Apply targeted replacement in a file with checkpointing and diff preview."""
-        abs_path = os.path.join(self.workspace, path)
+        try:
+            validated_path = self.code_intel._validate_path(path)
+        except ValueError as e:
+            return False, f"Security Exception: {e}"
+        abs_path = os.path.realpath(str(validated_path))
         if not os.path.exists(abs_path):
             return False, f"File not found: '{path}'"
 

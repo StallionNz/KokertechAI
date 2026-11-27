@@ -136,7 +136,8 @@ class CodeIntelligenceFactory:
 
     def has(self, workspace_pattern: str) -> bool:
         """Check whether `workspace_pattern` is registered."""
-        return workspace_pattern in self._patterns
+        with self._lock:
+            return workspace_pattern in self._patterns
 
     def reset(self, clear_registrations: bool = False) -> None:
         """Clear cached instances; with `clear_registrations=True` also wipe registrations.
@@ -151,7 +152,8 @@ class CodeIntelligenceFactory:
 
     def registered_patterns(self) -> list[str]:
         """Return sorted list of registered workspace patterns (debug/test helper)."""
-        return sorted(self._patterns.keys())
+        with self._lock:
+            return sorted(self._patterns.keys())
 
 
 # Module-level singleton stays set after construction so subsequent

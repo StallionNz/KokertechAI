@@ -136,6 +136,42 @@ class TestVaultJournalSubmodule(unittest.TestCase):
         search_results = vault.journal.search_episodic("modular")
         self.assertGreaterEqual(len(search_results), 1)
 
+    def test_store_episodic_rolls_back_when_fts_sync_fails(self):
+        """ANTI-FRAGILITY: ``vault.journal.store_episodic`` commits the journal
+        row and its FTS entry as ONE transaction.
+
+        The 2026-11-19 audit found the row committed first and the FTS helper
+        swallowing ``sqlite3.OperationalError``: a failed sync left a stored
+        entry that no FTS-backed search could ever find, with nothing to repair
+        it. ``_get_mv`` is pinned to None so the modular ``vault.search``
+        branch runs regardless of whether ``memory_vault`` happens to be
+        imported by another test module.
+
+        The ``assertEqual`` fires if the commit moves back in front of the sync
+        or the helper starts swallowing the error again.
+        """
+        import sqlite3
+
+        before = {e["id"] for e in vault.journal.get_recent_episodic(limit=1000)}
+        with patch.object(vault.journal, "_get_mv", return_value=None), \
+             patch.object(
+                 vault.search,
+                 "_fts_sync_episodic_insert",
+                 side_effect=sqlite3.OperationalError("fts unavailable"),
+             ):
+            with self.assertRaises(sqlite3.OperationalError):
+                vault.journal.store_episodic(
+                    summary="atomic modular episode",
+                    session_id="test_sess_atomic",
+                    importance=8,
+                )
+        after = {e["id"] for e in vault.journal.get_recent_episodic(limit=1000)}
+        self.assertEqual(
+            before,
+            after,
+            "the journal row must be rolled back together with its FTS entry",
+        )
+
 
 class TestVaultSearchSubmodule(unittest.TestCase):
     """Test vault.search query expansion, BM25, and hybrid search."""

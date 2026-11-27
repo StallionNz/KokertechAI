@@ -4,8 +4,13 @@ Refactored: orchestrates mixins from app_ui, app_hotkeys, app_plugins, app_lifec
 """
 import os
 import sys
+import time
 import threading
 import sqlite3
+
+from utils.tls_guard import reserve_pyarrow_tls_slots
+
+reserve_pyarrow_tls_slots()
 
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QIcon
@@ -13,7 +18,10 @@ from PyQt6.QtWidgets import QApplication, QMainWindow, QMessageBox
 
 from kokertechController import KokertechController
 from logging_config import get_logger
-from config import CONFIG, WORKSPACE_DIR, check_last_save_integrity, restore_backup
+from config import (
+    CONFIG, WORKSPACE_DIR, check_last_save_integrity, integrity_issue_messages,
+    restore_backup,
+)
 from copilot_features import VoiceOutput
 
 # Tab mixins
@@ -23,10 +31,10 @@ from tabs import (
     WorkflowTabMixin, ComputerUseTabMixin, HealthTabMixin, GitTrackerTabMixin,
     ChatHistoryTabMixin, ThemeBuilderTabMixin, RagTabMixin,
     SessionBrowserTabMixin, WebViewTabMixin, SessionLogTabMixin,
-    MemoryBrowserTabMixin,
+    SessionJournalTabMixin, MemoryBrowserTabMixin,
     ScheduledActionsTabMixin, PluginStoreTabMixin,
     PersonaABTestingTabMixin, MCPClientTabMixin,
-    ProgressTabMixin,
+    ToolAuditTabMixin, ProgressTabMixin,
     DashboardContext,
 )
 
@@ -52,10 +60,15 @@ class KokertechDashboard(
     WorkflowTabMixin, ComputerUseTabMixin, HealthTabMixin, GitTrackerTabMixin,
     ChatHistoryTabMixin, RagTabMixin, SessionBrowserTabMixin,
     ThemeBuilderTabMixin, WebViewTabMixin,
-    SessionLogTabMixin, ProgressTabMixin, MemoryBrowserTabMixin,
-    ScheduledActionsTabMixin, PluginStoreTabMixin,
-    PersonaABTestingTabMixin, MCPClientTabMixin,
+    SessionLogTabMixin, SessionJournalTabMixin, ProgressTabMixin,
+    MemoryBrowserTabMixin, ScheduledActionsTabMixin, PluginStoreTabMixin,
+    PersonaABTestingTabMixin, MCPClientTabMixin, ToolAuditTabMixin,
 ):
+    """Main KokertechAI desktop dashboard window.
+
+    Coordinates core lifecycle, themes, and tab mixins via shared ``self.ctx``
+    (``DashboardContext``) and ``ContextAwareTabMixin`` composition boundaries.
+    """
     audit_signal = pyqtSignal(str)
 
     def __init__(self):
@@ -142,32 +155,45 @@ class KokertechDashboard(
                     return
                 if not (provider.model_file or "").strip():
                     provider.model_file = target_model
-                with provider._inference_lock:
-                    if provider._model_instance is not None:
-                        self.file_logger.info("[Pre-warm] Model already loaded — skipping")
-                        self._set_model_status("🟢 Model ready", "#10B981")
-                        if hasattr(self, "refresh_model_status_ui"):
-                            from utils.qt_dispatch import run_on_main_thread
-                            run_on_main_thread(self.refresh_model_status_ui)
-                        return
-                    model_path = provider._resolve_model_path(target_model)
-                    if not model_path:
+
+                start = time.time()
+                prewarm_fn = getattr(provider, "prewarm", None)
+                if callable(prewarm_fn):
+                    ok, elapsed = prewarm_fn(target_model)
+                elif callable(getattr(provider, "is_loaded", None)) and provider.is_loaded():
+                    self.file_logger.info("[Pre-warm] Model already loaded — skipping")
+                    self._set_model_status("🟢 Model ready", "#10B981")
+                    if hasattr(self, "refresh_model_status_ui"):
+                        from utils.qt_dispatch import run_on_main_thread
+                        run_on_main_thread(self.refresh_model_status_ui)
+                    return
+                elif callable(getattr(provider, "swap_model", None)):
+                    self.file_logger.info(
+                        f"[Pre-warm] Loading model: {os.path.basename(target_model)} …"
+                    )
+                    res = provider.swap_model(target_model)
+                    if not isinstance(res, dict):
+                        res = {"ok": bool(res)}
+                    elapsed = float(res.get("load_time_ms", 0) or 0) / 1000.0
+                    if elapsed <= 0:
+                        elapsed = time.time() - start
+                    ok = bool(res.get("ok", False))
+                    if not ok and "not found" in str(res.get("error", "")).lower():
                         self.file_logger.warning(
                             f"[Pre-warm] Model file not found: {target_model} "
-                            f"(searched in {provider.models_dir})"
+                            f"(searched in {getattr(provider, 'models_dir', '')})"
                         )
                         self._set_model_status("❌ Model file not found", "#EF4444")
                         return
-                    self.file_logger.info(
-                        f"[Pre-warm] Loading model: {os.path.basename(model_path)} …"
-                    )
-                    start = time.time()
-                    ok = provider._load_model(model_path)
-                    elapsed = time.time() - start
+                else:
+                    self.file_logger.warning("[Pre-warm] Provider does not support prewarm/swap_model")
+                    return
+
                 if ok:
                     self.file_logger.info(
                         f"[Pre-warm] Model loaded in {elapsed:.1f}s "
-                        f"(ctx={provider.configured_n_ctx}, gpu={provider.n_gpu_layers})"
+                        f"(ctx={getattr(provider, 'configured_n_ctx', 0)}, "
+                        f"gpu={getattr(provider, 'n_gpu_layers', 0)})"
                     )
                     self._set_model_status(
                         f"🟢 Model ready ({elapsed:.1f}s)", "#10B981"
@@ -192,7 +218,6 @@ class KokertechDashboard(
             except (ImportError, RuntimeError, OSError, ValueError) as emb_err:
                 self.file_logger.debug(f"[Pre-warm] Embedding pre-warm non-fatal: {emb_err}")
 
-        import os, time, threading
         threading.Thread(target=_load_in_background, daemon=True, name="prewarm-model").start()
         threading.Thread(target=_prewarm_embeddings, daemon=True, name="prewarm-embeddings").start()
 
@@ -201,7 +226,9 @@ class KokertechDashboard(
         self.init_ui()
 
         # Set window icon
-        icon_path = os.path.join(getattr(self.controller, "workspace", WORKSPACE_DIR), "kokertech.ico")
+        from config import _resolve_bundled_dir
+        ws_icon = os.path.join(getattr(self.controller, "workspace", WORKSPACE_DIR), "kokertech.ico")
+        icon_path = ws_icon if os.path.exists(ws_icon) else _resolve_bundled_dir("kokertech.ico")
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
 
@@ -288,9 +315,16 @@ class KokertechDashboard(
             )
             QTimer.singleShot(200, self._check_save_integrity)
 
-    # closeEvent must be defined on KokertechDashboard to override
-    # QMainWindow.closeEvent in the MRO. Delegates to AppLifecycleMixin
-    # which contains the full cleanup logic (timers, workers, threads, etc.).
+    # closeEvent, moveEvent, and resizeEvent must be defined on
+    # KokertechDashboard to override QMainWindow/QWidget in the MRO.
+    def moveEvent(self, event):
+        QMainWindow.moveEvent(self, event)
+        self._schedule_geometry_save()
+
+    def resizeEvent(self, event):
+        QMainWindow.resizeEvent(self, event)
+        self._schedule_geometry_save()
+
     def closeEvent(self, event):
         AppLifecycleMixin.closeEvent(self, event)
 
@@ -351,12 +385,9 @@ class KokertechDashboard(
             if result["ok"]:
                 return
 
-            # Build a descriptive error message
-            issues = []
-            if not result["settings_valid"]:
-                issues.append("app_settings.json is corrupted")
-            if not result["identity_valid"]:
-                issues.append("user_identity.json is corrupted")
+            # Build a descriptive error message. A file that failed to LOAD is
+            # not necessarily corrupt, and the shared helper says which is which.
+            issues = integrity_issue_messages(result)
 
             msg = (
                 "The previous session may have crashed while saving.\n\n"
@@ -391,7 +422,7 @@ class KokertechDashboard(
                     else:
                         QMessageBox.critical(
                             self, "Restore Failed",
-                            "Could not restore from backup. The backup files may have been deleted."
+                            "Could not restore from backup. The backup files may be missing or corrupt."
                         )
             else:
                 msg += (
@@ -404,7 +435,106 @@ class KokertechDashboard(
             self.file_logger.debug(f"Save integrity check error: {e}")
 
 
+_MAX_CRASH_LOG_BYTES = 1_048_576  # 1 MiB rotation cap per crash log
+
+
+def _crash_log_candidate_dirs(source_file: str) -> tuple[str, ...]:
+    """Return writable candidate directories for crash.log, avoiding frozen _MEI*."""
+    import tempfile
+    if getattr(sys, "frozen", False):
+        local_app_data = os.path.join(
+            os.environ.get("LOCALAPPDATA") or os.path.expanduser("~") or tempfile.gettempdir(),
+            "KokertechAI",
+        )
+        return (WORKSPACE_DIR, local_app_data, tempfile.gettempdir())
+    return (os.path.dirname(os.path.abspath(source_file)), tempfile.gettempdir())
+
+
+def _write_crash_log(
+    exc_type,
+    exc_value,
+    exc_traceback,
+    candidate_dirs=None,
+    thread=None,
+    max_bytes: int = _MAX_CRASH_LOG_BYTES,
+) -> bool:
+    """Append an exception traceback to a bounded-size crash.log with tempdir fallback."""
+    import traceback
+    from datetime import datetime, timezone
+
+    ts = datetime.now(timezone.utc).isoformat()
+    dirs = candidate_dirs if candidate_dirs is not None else _crash_log_candidate_dirs(__file__)
+    header = (
+        f"\n--- FATAL EXCEPTION ({ts}) [thread={getattr(thread, 'name', thread)}] ---\n"
+        if thread is not None
+        else f"\n--- FATAL EXCEPTION ({ts}) ---\n"
+    )
+    for target_dir in dirs:
+        try:
+            os.makedirs(target_dir, exist_ok=True)
+            crash_log = os.path.join(target_dir, "crash.log")
+            if os.path.exists(crash_log) and os.path.getsize(crash_log) > max_bytes:
+                backup = crash_log + ".1"
+                try:
+                    os.replace(crash_log, backup)
+                except OSError:
+                    logger.debug("Crash log rotation failed; truncating in place", exc_info=True)
+                    with open(crash_log, "w", encoding="utf-8") as f:
+                        f.write("")
+            with open(crash_log, "a", encoding="utf-8") as f:
+                f.write(header)
+                traceback.print_exception(exc_type, exc_value, exc_traceback, file=f)
+            return True
+        except OSError as err:
+            logger.debug("Failed to write crash.log in %s: %s", target_dir, err)
+            continue
+    return False
+
+
+def _fatal_exception_handler(exc_type, exc_value, exc_traceback, candidate_dirs=None):
+    """Log fatal uncaught exceptions to crash.log and prevent PyQt6 qFatal abort."""
+    if issubclass(exc_type, KeyboardInterrupt):
+        sys.__excepthook__(exc_type, exc_value, exc_traceback)
+        return
+    _write_crash_log(
+        exc_type,
+        exc_value,
+        exc_traceback,
+        candidate_dirs=candidate_dirs if candidate_dirs is not None else _crash_log_candidate_dirs(__file__),
+    )
+    sys.__excepthook__(exc_type, exc_value, exc_traceback)
+
+
+def _thread_exception_handler(args, candidate_dirs=None):
+    """Log uncaught background thread exceptions to crash.log."""
+    exc_type = getattr(args, "exc_type", None)
+    if exc_type is not None and issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
+        return
+    _write_crash_log(
+        exc_type,
+        getattr(args, "exc_value", None),
+        getattr(args, "exc_traceback", None),
+        candidate_dirs=candidate_dirs if candidate_dirs is not None else _crash_log_candidate_dirs(__file__),
+        thread=getattr(args, "thread", None),
+    )
+    orig_hook = getattr(threading, "__excepthook__", None)
+    if callable(orig_hook):
+        orig_hook(args)
+
+
+def install_exception_hooks(sys_hook=None, thread_hook=None) -> None:
+    """Register sys.excepthook and threading.excepthook for runtime entry points."""
+    sys.excepthook = sys_hook or _fatal_exception_handler
+    threading.excepthook = thread_hook or _thread_exception_handler
+
+
 if __name__ == "__main__":
+    install_exception_hooks()
+    from PyQt6.QtGui import QGuiApplication
+    if hasattr(QGuiApplication, "setHighDpiScaleFactorRoundingPolicy"):
+        QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+        )
     app = QApplication(sys.argv)
     window = KokertechDashboard()
     window.show()

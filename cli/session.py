@@ -1,13 +1,13 @@
 """cli.session — Session save/load/archive/template/backup for KokertechAI CLI."""
 
 import gzip
-import logging
 import json
+import logging
 import os
 import shutil
 import zipfile
-from datetime import datetime
 from typing import Optional
+from time_utils import local_stamp_from_epoch, local_stamp_str
 
 logger = logging.getLogger(__name__)
 
@@ -15,6 +15,69 @@ SESSIONS_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), ".sessio
 ARCHIVE_DIR = os.path.join(SESSIONS_DIR, "archive")
 BACKUP_DIR = os.path.join(SESSIONS_DIR, "backups")
 TEMPLATES_DIR = os.path.join(SESSIONS_DIR, "templates")
+_INDEX_FILENAME = "index.json"
+
+
+def _index_path() -> str:
+    return os.path.join(SESSIONS_DIR, _INDEX_FILENAME)
+
+
+def _load_index() -> dict:
+    idx_file = _index_path()
+    if not os.path.isfile(idx_file):
+        return {}
+    try:
+        with open(idx_file, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        if isinstance(payload, dict) and isinstance(payload.get("entries"), dict):
+            return payload["entries"]
+    except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+        logger.warning(f"Session index unreadable; starting empty: {exc}")
+    return {}
+
+
+def _save_index(entries: dict) -> None:
+    idx_file = _index_path()
+    os.makedirs(SESSIONS_DIR, exist_ok=True)
+    tmp = idx_file + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "entries": entries}, f, ensure_ascii=False)
+        os.replace(tmp, idx_file)
+    except OSError as exc:
+        logger.warning(f"Session index save failed: {exc}")
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def _build_index_entry(data: dict, path: str, st: os.stat_result) -> dict:
+    summary = _session_summary(data, path)
+    summary_no_path = {k: v for k, v in summary.items() if k != "path"}
+    return {
+        "mtime_ns": st.st_mtime_ns,
+        "size": st.st_size,
+        "summary": summary_no_path,
+    }
+
+
+def _upsert_index_entry(fname: str, data: dict, path: str) -> None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return
+    entries = _load_index()
+    entries[fname] = _build_index_entry(data, path, st)
+    _save_index(entries)
+
+
+def _remove_index_entry(fname: str) -> None:
+    entries = _load_index()
+    if fname in entries:
+        entries.pop(fname, None)
+        _save_index(entries)
 
 
 def _ensure_dirs() -> None:
@@ -24,7 +87,11 @@ def _ensure_dirs() -> None:
 
 def _safe_name(name: str) -> str:
     safe = "".join(c for c in name if c.isalnum() or c in "_- ").strip()
-    return safe or "session"
+    if not safe:
+        return "session"
+    if safe.lower() == "index":
+        return "session_index"
+    return safe
 
 
 def _path_for(name: str, subdir: str = "") -> str:
@@ -41,13 +108,15 @@ def _read_session_file(path: str) -> Optional[dict]:
         if os.path.isfile(gz_path):
             try:
                 with gzip.open(gz_path, "rt", encoding="utf-8") as f:
-                    return json.load(f)
+                    data = json.load(f)
+                return data if isinstance(data, dict) else None
             except (OSError, json.JSONDecodeError, gzip.BadGzipFile):
                 return None
         return None
     try:
         with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
     except (OSError, json.JSONDecodeError):
         return None
 
@@ -70,10 +139,10 @@ def _session_summary(data: dict, path: str) -> dict:
 def _get_mtime_or_now(path: str) -> str:
     if os.path.isfile(path):
         try:
-            return datetime.fromtimestamp(os.path.getmtime(path)).strftime("%Y-%m-%d %H:%M:%S")
+            return local_stamp_from_epoch(os.path.getmtime(path)).strftime("%Y-%m-%d %H:%M:%S")
         except OSError:
             pass
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return local_stamp_str("%Y-%m-%d %H:%M:%S")
 
 
 # ── Core CRUD ──
@@ -108,7 +177,7 @@ def save_session(name: str, chat_history: list, context_summary: str = "",
         "word_count": sum(len(m.get("content", "").split()) for m in chat_history),
         "config_overrides": config_overrides or {},
         "created": _get_mtime_or_now(path),
-        "updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "updated": local_stamp_str("%Y-%m-%d %H:%M:%S"),
     }
 
     # Backup before save
@@ -119,6 +188,7 @@ def save_session(name: str, chat_history: list, context_summary: str = "",
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
     os.replace(tmp, path)
+    _upsert_index_entry(os.path.basename(path), data, path)
     return path
 
 
@@ -144,19 +214,23 @@ def merge_session(base_name: str, merge_name: str) -> Optional[dict]:
             base["chat_history"].append(m)
             base_content.add(m.get("content", ""))
     base["message_count"] = len(base["chat_history"])
-    base["updated"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    base["updated"] = local_stamp_str("%Y-%m-%d %H:%M:%S")
     base["tags"] = list(set(base.get("tags", []) + merge.get("tags", [])))
     return base
 
 
 def delete_session(name: str) -> bool:
     path = _path_for(name)
+    is_main = True
     if not os.path.isfile(path):
+        is_main = False
         path = _path_for(name, "archive")
         if not os.path.isfile(path):
             return False
     try:
         os.remove(path)
+        if is_main:
+            _remove_index_entry(os.path.basename(path))
         return True
     except OSError:
         return False
@@ -171,13 +245,15 @@ def rename_session(old: str, new: str) -> bool:
         return False
     try:
         os.rename(old_path, new_path)
+        _remove_index_entry(os.path.basename(old_path))
         # Update name inside file
         data = _read_session_file(new_path)
         if data:
             data["name"] = _safe_name(new)
-            data["updated"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            data["updated"] = local_stamp_str("%Y-%m-%d %H:%M:%S")
             with open(new_path, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
+            _upsert_index_entry(os.path.basename(new_path), data, new_path)
         return True
     except OSError:
         return False
@@ -202,21 +278,58 @@ def copy_session(source: str, dest: str) -> bool:
 def list_sessions(tag_filter: str = "", favorites_only: bool = False) -> list:
     _ensure_dirs()
     sessions = []
+    index_entries = _load_index()
+    dirty = False
+    seen = set()
     try:
-        for fname in os.listdir(SESSIONS_DIR):
-            if not fname.endswith(".json"):
-                continue
-            path = os.path.join(SESSIONS_DIR, fname)
-            data = _read_session_file(path)
-            if data is None:
-                continue
-            if tag_filter and tag_filter not in data.get("tags", []):
-                continue
-            if favorites_only and not data.get("favorite", False):
-                continue
-            sessions.append(_session_summary(data, path))
+        with os.scandir(SESSIONS_DIR) as it:
+            for entry in it:
+                fname = entry.name
+                if not fname.endswith(".json") or fname == _INDEX_FILENAME:
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    st = entry.stat()
+                except OSError:
+                    continue
+                seen.add(fname)
+                path = entry.path
+                cached = index_entries.get(fname)
+                if (
+                    isinstance(cached, dict)
+                    and cached.get("mtime_ns") == st.st_mtime_ns
+                    and cached.get("size") == st.st_size
+                    and isinstance(cached.get("summary"), dict)
+                ):
+                    summary = dict(cached["summary"])
+                    summary["path"] = path
+                else:
+                    data = _read_session_file(path)
+                    if data is None:
+                        continue
+                    index_entry = _build_index_entry(data, path, st)
+                    index_entries[fname] = index_entry
+                    summary = dict(index_entry["summary"])
+                    summary["path"] = path
+                    dirty = True
+
+                if tag_filter and tag_filter not in summary.get("tags", []):
+                    continue
+                if favorites_only and not summary.get("favorite", False):
+                    continue
+                sessions.append(summary)
     except OSError:
         pass
+
+    stale_keys = [k for k in index_entries if k not in seen]
+    if stale_keys:
+        for k in stale_keys:
+            index_entries.pop(k, None)
+        dirty = True
+    if dirty:
+        _save_index(index_entries)
+
     # Sort: favorites first, then newest updated first
     sessions.sort(key=lambda s: (s.get("favorite", False), s.get("updated", "")),
                   reverse=True)
@@ -228,7 +341,7 @@ def search_sessions(term: str) -> list:
     results = []
     term_lower = term.lower()
     for fname in os.listdir(SESSIONS_DIR):
-        if not fname.endswith(".json"):
+        if not fname.endswith(".json") or fname == _INDEX_FILENAME:
             continue
         path = os.path.join(SESSIONS_DIR, fname)
         data = _read_session_file(path)
@@ -268,9 +381,10 @@ def toggle_favorite(name: str) -> bool:
     if data is None:
         return False
     data["favorite"] = not data.get("favorite", False)
-    data["updated"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    data["updated"] = local_stamp_str("%Y-%m-%d %H:%M:%S")
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
+    _upsert_index_entry(os.path.basename(path), data, path)
     return True
 
 
@@ -283,6 +397,7 @@ def archive_session(name: str) -> bool:
     dest = os.path.join(ARCHIVE_DIR, os.path.basename(src))
     try:
         shutil.move(src, dest)
+        _remove_index_entry(os.path.basename(src))
         return True
     except OSError:
         return False
@@ -295,6 +410,9 @@ def unarchive_session(name: str) -> bool:
     dest = _path_for(name)
     try:
         shutil.move(src, dest)
+        data = _read_session_file(dest)
+        if data is not None:
+            _upsert_index_entry(os.path.basename(dest), data, dest)
         return True
     except OSError:
         return False
@@ -314,7 +432,7 @@ def list_archived() -> list:
 def _backup_file(path: str) -> None:
     os.makedirs(BACKUP_DIR, exist_ok=True)
     try:
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        ts = local_stamp_str("%Y%m%d_%H%M%S")
         name = os.path.basename(path)
         backup_path = os.path.join(BACKUP_DIR, f"{ts}_{name}")
         shutil.copy2(path, backup_path)
@@ -338,7 +456,7 @@ def integrity_check() -> dict:
     result = {"total": 0, "ok": 0, "corrupt": [], "empty": []}
     try:
         for fname in os.listdir(SESSIONS_DIR):
-            if not fname.endswith(".json"):
+            if not fname.endswith(".json") or fname == _INDEX_FILENAME:
                 continue
             result["total"] += 1
             path = os.path.join(SESSIONS_DIR, fname)
@@ -365,7 +483,7 @@ def session_to_template(name: str, template_name: str) -> bool:
         "system_prompt": "",
         "first_message": "",
         "description": data.get("notes", ""),
-        "created": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "created": local_stamp_str("%Y-%m-%d %H:%M:%S"),
     }
     history = data.get("chat_history", [])
     for m in history:
@@ -390,6 +508,8 @@ def session_from_template(template_name: str, session_name: str = "") -> Optiona
         with open(path, "r", encoding="utf-8") as f:
             template = json.load(f)
     except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(template, dict):
         return None
     history = []
     if template.get("system_prompt"):
@@ -421,7 +541,7 @@ def export_sessions_bulk(tag: Optional[str] = None) -> Optional[str]:
     sessions = list_sessions(tag_filter=tag or "")
     if not sessions:
         return None
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    ts = local_stamp_str("%Y%m%d_%H%M%S")
     zip_name = f"sessions_export_{ts}.zip"
     zip_path = os.path.join(SESSIONS_DIR, zip_name)
     try:
@@ -443,6 +563,8 @@ def import_session(filepath: str, as_name: str = "") -> Optional[str]:
         with open(filepath, "r", encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
         return None
     name = as_name or data.get("name", os.path.basename(filepath).removesuffix(".json"))
     return save_session(
@@ -477,9 +599,10 @@ def set_session_notes(name: str, notes: str) -> bool:
     if data is None:
         return False
     data["notes"] = notes
-    data["updated"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    data["updated"] = local_stamp_str("%Y-%m-%d %H:%M:%S")
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
+    _upsert_index_entry(os.path.basename(path), data, path)
     return True
 
 

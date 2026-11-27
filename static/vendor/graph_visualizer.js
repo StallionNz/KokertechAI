@@ -7,12 +7,12 @@
 
 (function () {
     const NODE_COLORS = {
-        concept: { fill: "#10B981", stroke: "#059669", text: "#A7F3D0" },
-        system: { fill: "#6366F1", stroke: "#4F46E5", text: "#C7D2FE" },
-        entity: { fill: "#EC4899", stroke: "#DB2777", text: "#FBCFE8" },
-        episodic: { fill: "#F59E0B", stroke: "#D97706", text: "#FDE68A" },
-        fact: { fill: "#3B82F6", stroke: "#2563EB", text: "#BFDBFE" },
-        default: { fill: "#8B5CF6", stroke: "#7C3AED", text: "#DDD6FE" }
+        concept: { fill: "#10B981", stroke: "#059669", text: "#A7F3D0", badgeText: "#09090B" },
+        system: { fill: "#6366F1", stroke: "#4F46E5", text: "#C7D2FE", badgeText: "#FFFFFF" },
+        entity: { fill: "#EC4899", stroke: "#DB2777", text: "#FBCFE8", badgeText: "#FFFFFF" },
+        episodic: { fill: "#F59E0B", stroke: "#D97706", text: "#FDE68A", badgeText: "#09090B" },
+        fact: { fill: "#3B82F6", stroke: "#2563EB", text: "#BFDBFE", badgeText: "#FFFFFF" },
+        default: { fill: "#8B5CF6", stroke: "#7C3AED", text: "#DDD6FE", badgeText: "#FFFFFF" }
     };
 
     window.graphVisualizer = function () {
@@ -31,22 +31,81 @@
             canvas: null,
             ctx: null,
             animId: null,
+            _ac: null,
             draggingNode: null,
             isPanning: false,
             panStartX: 0,
             panStartY: 0,
             simRunning: true,
+            settled: false,
+            framesAtRest: 0,
+            prefersReducedMotion: (typeof window !== "undefined" && window.matchMedia)
+                ? window.matchMedia("(prefers-reduced-motion: reduce)").matches
+                : false,
 
             async initGraph() {
+                if (window.__activeGraphViz && window.__activeGraphViz !== this && typeof window.__activeGraphViz.destroy === "function") {
+                    window.__activeGraphViz.destroy();
+                }
+                if (this._ac) {
+                    this._ac.abort();
+                }
+                this._ac = typeof AbortController === "function" ? new AbortController() : null;
+                window.__activeGraphViz = this;
+
                 this.canvas = document.getElementById("graph-canvas");
                 if (!this.canvas) return;
                 this.ctx = this.canvas.getContext("2d");
                 this.resizeCanvas();
-                window.addEventListener("resize", () => this.resizeCanvas());
+                const signalOpts = this._ac ? { signal: this._ac.signal } : undefined;
+                window.addEventListener("resize", () => {
+                    this.resizeCanvas();
+                    this.render();
+                }, signalOpts);
+                document.addEventListener("visibilitychange", () => {
+                    if (document.hidden) {
+                        this.stopSimulation();
+                    } else if (!this.settled) {
+                        this.wakeSimulation();
+                    } else {
+                        this.render();
+                    }
+                }, signalOpts);
 
                 this.bindEvents();
                 await this.loadData();
                 this.startSimulation();
+            },
+
+            destroy() {
+                this.stopSimulation();
+                if (this._ac) {
+                    this._ac.abort();
+                    this._ac = null;
+                }
+                if (window.__activeGraphViz === this) {
+                    window.__activeGraphViz = null;
+                }
+            },
+
+            async downloadCsv(url, filename) {
+                try {
+                    const resp = await fetch(url, { headers: this._authHeaders() });
+                    if (!resp.ok) {
+                        throw new Error("CSV export failed (HTTP " + resp.status + ")");
+                    }
+                    const blob = await resp.blob();
+                    const blobUrl = URL.createObjectURL(blob);
+                    const link = document.createElement("a");
+                    link.href = blobUrl;
+                    link.download = filename || "export.csv";
+                    document.body.appendChild(link);
+                    link.click();
+                    link.remove();
+                    setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+                } catch (err) {
+                    this.error = "CSV export failed: " + (err && err.message ? err.message : String(err));
+                }
             },
 
             resizeCanvas() {
@@ -59,14 +118,41 @@
                 this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
             },
 
+            _authHeaders() {
+                const headers = {};
+                try {
+                    const token = (localStorage.getItem("kokertech_api_token") || "").trim();
+                    if (token) {
+                        headers["Authorization"] = "Bearer " + token;
+                    }
+                } catch (_) {
+                    // localStorage unavailable
+                }
+                return headers;
+            },
+
             async loadData() {
                 this.loading = true;
                 this.error = null;
                 try {
-                    const [nRes, lRes] = await Promise.all([
-                        fetch("/api/v2/graph/nodes?limit=120").then(r => r.json()),
-                        fetch("/api/v2/graph/links?limit=250").then(r => r.json())
+                    const headers = this._authHeaders();
+                    const [nResp, lResp] = await Promise.all([
+                        fetch("/api/v2/graph/nodes?limit=120", { headers }),
+                        fetch("/api/v2/graph/links?limit=250", { headers })
                     ]);
+                    if (!nResp.ok) {
+                        throw new Error("Nodes request failed (HTTP " + nResp.status + ")");
+                    }
+                    if (!lResp.ok) {
+                        throw new Error("Links request failed (HTTP " + lResp.status + ")");
+                    }
+                    const [nRes, lRes] = await Promise.all([nResp.json(), lResp.json()]);
+                    if (nRes && nRes.error) {
+                        throw new Error(nRes.error);
+                    }
+                    if (lRes && lRes.error) {
+                        throw new Error(lRes.error);
+                    }
 
                     const rawNodes = nRes.nodes || [];
                     const rawLinks = lRes.links || [];
@@ -127,7 +213,7 @@
                 } else {
                     this.activeTypes.push(t);
                 }
-                this.simRunning = true;
+                this.wakeSimulation();
             },
 
             typeBadgeClass(type) {
@@ -150,11 +236,66 @@
                 );
             },
 
-            startSimulation() {
-                if (this.animId) cancelAnimationFrame(this.animId);
-                const loop = () => {
-                    this.tickPhysics();
+            stopSimulation() {
+                this.simRunning = false;
+                if (this.animId) {
+                    cancelAnimationFrame(this.animId);
+                    this.animId = null;
+                }
+            },
+
+            wakeSimulation() {
+                this.settled = false;
+                this.framesAtRest = 0;
+                if (this.prefersReducedMotion) {
                     this.render();
+                    return;
+                }
+                if (!this.animId && !document.hidden) {
+                    this.startSimulation();
+                } else {
+                    this.render();
+                }
+            },
+
+            startSimulation() {
+                this.stopSimulation();
+                if (this.prefersReducedMotion) {
+                    for (let i = 0; i < 60; i++) {
+                        if (this.tickPhysics() < 0.05) break;
+                    }
+                    this.settled = true;
+                    this.render();
+                    return;
+                }
+                if (document.hidden) {
+                    return;
+                }
+                this.simRunning = true;
+                this.settled = false;
+                this.framesAtRest = 0;
+                const loop = () => {
+                    if (!this.canvas || !this.canvas.isConnected) {
+                        this.stopSimulation();
+                        return;
+                    }
+                    if (!this.simRunning || document.hidden) {
+                        this.animId = null;
+                        return;
+                    }
+                    const totalMovement = this.tickPhysics();
+                    this.render();
+                    if (!this.draggingNode && !this.isPanning && totalMovement < 0.05) {
+                        this.framesAtRest += 1;
+                        if (this.framesAtRest >= 10) {
+                            this.settled = true;
+                            this.simRunning = false;
+                            this.animId = null;
+                            return;
+                        }
+                    } else {
+                        this.framesAtRest = 0;
+                    }
                     this.animId = requestAnimationFrame(loop);
                 };
                 this.animId = requestAnimationFrame(loop);
@@ -162,7 +303,7 @@
 
             tickPhysics() {
                 const visibleNodes = this.nodes.filter(n => this.isTypeVisible(n.node_type));
-                if (visibleNodes.length === 0) return;
+                if (visibleNodes.length === 0) return 0;
 
                 const width = (this.canvas.width / (window.devicePixelRatio || 1)) || 600;
                 const height = (this.canvas.height / (window.devicePixelRatio || 1)) || 480;
@@ -208,6 +349,7 @@
                 // 3. Center gravity pull + velocity damping
                 const gravityK = 0.008;
                 const damping = 0.88;
+                let totalMovement = 0;
                 for (const n of visibleNodes) {
                     if (n === this.draggingNode) continue;
                     n.vx += (cx - n.x) * gravityK;
@@ -221,7 +363,9 @@
                     // Keep inside canvas bounds
                     n.x = Math.max(30, Math.min(width - 30, n.x));
                     n.y = Math.max(30, Math.min(height - 30, n.y));
+                    totalMovement += Math.abs(n.vx) + Math.abs(n.vy);
                 }
+                return totalMovement;
             },
 
             render() {
@@ -290,7 +434,7 @@
                     ctx.stroke();
 
                     // Node ID badge inside
-                    ctx.fillStyle = "#FFFFFF";
+                    ctx.fillStyle = colors.badgeText || "#FFFFFF";
                     ctx.font = "bold 10px monospace";
                     ctx.textAlign = "center";
                     ctx.textBaseline = "middle";
@@ -307,6 +451,8 @@
             },
 
             bindEvents() {
+                const signalOpts = this._ac ? { signal: this._ac.signal } : undefined;
+                const wheelOpts = this._ac ? { passive: false, signal: this._ac.signal } : { passive: false };
                 const getCoords = (e) => {
                     const rect = this.canvas.getBoundingClientRect();
                     return {
@@ -326,6 +472,7 @@
                         if (dx * dx + dy * dy <= (n.radius + 4) * (n.radius + 4)) {
                             this.draggingNode = n;
                             this.selectNode(n);
+                            this.wakeSimulation();
                             return;
                         }
                     }
@@ -333,7 +480,8 @@
                     this.isPanning = true;
                     this.panStartX = e.clientX - this.panX;
                     this.panStartY = e.clientY - this.panY;
-                });
+                    this.render();
+                }, signalOpts);
 
                 window.addEventListener("mousemove", (e) => {
                     if (this.draggingNode) {
@@ -342,36 +490,68 @@
                         this.draggingNode.y = y;
                         this.draggingNode.vx = 0;
                         this.draggingNode.vy = 0;
+                        this.wakeSimulation();
                     } else if (this.isPanning) {
                         this.panX = e.clientX - this.panStartX;
                         this.panY = e.clientY - this.panStartY;
+                        this.render();
                     }
-                });
+                }, signalOpts);
 
                 window.addEventListener("mouseup", () => {
                     this.draggingNode = null;
                     this.isPanning = false;
-                });
+                }, signalOpts);
 
                 this.canvas.addEventListener("wheel", (e) => {
                     e.preventDefault();
                     const zoomFactor = e.deltaY < 0 ? 1.1 : 0.9;
                     this.zoom = Math.max(0.4, Math.min(3.0, this.zoom * zoomFactor));
-                }, { passive: false });
+                    this.render();
+                }, wheelOpts);
+
+                this.canvas.addEventListener("keydown", (e) => {
+                    const visibleNodes = this.nodes.filter(n => this.isTypeVisible(n.node_type));
+                    if ((e.key === "ArrowRight" || e.key === "ArrowDown") && visibleNodes.length > 0) {
+                        e.preventDefault();
+                        const idx = this.selectedNode ? visibleNodes.findIndex(n => n.id === this.selectedNode.id) : -1;
+                        const nextNode = visibleNodes[(idx + 1) % visibleNodes.length];
+                        this.selectNode(nextNode);
+                        this.render();
+                    } else if ((e.key === "ArrowLeft" || e.key === "ArrowUp") && visibleNodes.length > 0) {
+                        e.preventDefault();
+                        const idx = this.selectedNode ? visibleNodes.findIndex(n => n.id === this.selectedNode.id) : 0;
+                        const prevNode = visibleNodes[(idx - 1 + visibleNodes.length) % visibleNodes.length];
+                        this.selectNode(prevNode);
+                        this.render();
+                    } else if (e.key === "+" || e.key === "=") {
+                        e.preventDefault();
+                        this.zoomIn();
+                    } else if (e.key === "-") {
+                        e.preventDefault();
+                        this.zoomOut();
+                    } else if (e.key === "0") {
+                        e.preventDefault();
+                        this.resetView();
+                    }
+                }, signalOpts);
             },
 
             zoomIn() {
                 this.zoom = Math.min(3.0, this.zoom * 1.2);
+                this.render();
             },
 
             zoomOut() {
                 this.zoom = Math.max(0.4, this.zoom / 1.2);
+                this.render();
             },
 
             resetView() {
                 this.zoom = 1.0;
                 this.panX = 0;
                 this.panY = 0;
+                this.render();
             }
         };
     };

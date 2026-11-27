@@ -14,16 +14,21 @@ restore_session_chats_backup - CLI for restoring from a session_chats_<ts>/manif
 from __future__ import annotations
 
 import argparse
-import datetime
 import fnmatch
 import hashlib
+import logging
 import os
 import shutil
 import sys
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # repo root for shared helpers
+from time_utils import local_stamp_str
+
+logger = logging.getLogger(__name__)
 
 
-PROJECT_ROOT = Path(r"C:\KokertechAI")
+_ENV_WS = os.environ.get("KOKERTECH_WORKSPACE_DIR", "").strip()
+PROJECT_ROOT = Path(_ENV_WS) if _ENV_WS else Path(__file__).resolve().parent.parent
 DEFAULT_EXCLUDES = ("manifest.txt", "*.bak", "*.bak_*", "*.pre_restore*")
 PARTIAL_HASH_CHARS = 12
 CHUNK_SIZE = 65536
@@ -69,10 +74,15 @@ def sha256_of(path):
     return h.hexdigest()
 
 def is_path_safe(rel, root):
-    """Refuse if rel resolves outside root (path-traversal guard)."""
+    """Refuse if rel resolves outside root or targets root itself (path-traversal guard)."""
     try:
+        if rel is None or str(rel).strip() in ("", "."):
+            return False
+        abs_root = root.resolve(strict=False)
         abs_target = (root / rel).resolve(strict=False)
-        abs_target.relative_to(root.resolve(strict=False))
+        if abs_target == abs_root:
+            return False
+        abs_target.relative_to(abs_root)
         return True
     except (ValueError, OSError):
         return False
@@ -87,7 +97,7 @@ def short_hash(sha):
 
 # Timestamped backup-of-current path (Fix 1: collision-safe naming).
 def _pre_restore_path(tgt):
-    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    ts = local_stamp_str("%Y%m%d_%H%M%S")
     return tgt.with_name(tgt.name + ".pre_restore_" + ts)
 
 
@@ -105,6 +115,11 @@ def _atomic_copy(src, tgt):
                 fw.flush()
                 os.fsync(fw.fileno())
         os.replace(str(tmp), str(tgt))
+        # Remove stale SQLite WAL/SHM sidecars so they cannot replay over the restored DB
+        for sidecar in ("-wal", "-shm"):
+            sidecar_path = tgt.with_name(tgt.name + sidecar)
+            if sidecar_path.exists():
+                sidecar_path.unlink()
     else:
         shutil.copy2(str(src), str(tgt))
 
@@ -145,6 +160,9 @@ def build_plan(rows, backup_root, target_root, excludes, only, force, backup_cur
         if not is_path_safe(rel, target_root):
             plan.unsafe.append((rel, "escapes target: " + str(target_root)))
             continue
+        if not is_path_safe(rel, backup_root):
+            plan.unsafe.append((rel, "escapes backup: " + str(backup_root)))
+            continue
         # 2. EXCLUDES.
         if matches_any(rel, excludes) or matches_any(os.path.basename(rel), excludes):
             plan.excluded.append((rel, "excluded (manifest.txt / *.bak* / --exclude)"))
@@ -153,8 +171,11 @@ def build_plan(rows, backup_root, target_root, excludes, only, force, backup_cur
         if only and not matches_any(rel, only):
             plan.filtered.append((rel, "not in --only filters"))
             continue
-        # 4. SOURCE EXISTS + SHA256 MATCH.
+        # 4. SOURCE EXISTS + SYMLINK CHECK + SHA256 MATCH.
         src = backup_root / rel
+        if src.is_symlink():
+            plan.unsafe.append((rel, "symlink source rejected: " + str(src)))
+            continue
         if not src.exists():
             plan.bad_source.append((rel, "source missing: " + str(src)))
             continue
@@ -214,7 +235,7 @@ def render_plan(plan, backup_root, target_root):
 def apply_plan(plan, backup_root, target_root, verbose, apply_hash_verify=True):
     # failures = list of (rel, err, rescue_path_or_None)
     failures = []
-    for rel, size, sha, _op, do_backup in plan.do:
+    for rel, _size, sha, _op, do_backup in plan.do:
         src = backup_root / rel
         tgt = target_root / rel
         rescue_path = None
@@ -233,16 +254,25 @@ def apply_plan(plan, backup_root, target_root, verbose, apply_hash_verify=True):
                     if verbose:
                         print("  FAIL " + rel + ": source sha changed since plan-time")
                     continue
-            # Fix 1: timestamped backup of current target.
+            # Fix 1: timestamped backup of current target (+ SQLite WAL/SHM sidecars).
             if do_backup and tgt.exists():
                 rescue_path = _pre_restore_path(tgt)
                 shutil.copy2(str(tgt), str(rescue_path))
+                if _is_sqlite(tgt.name):
+                    for sidecar in ("-wal", "-shm"):
+                        sidecar_src = tgt.with_name(tgt.name + sidecar)
+                        if sidecar_src.exists():
+                            shutil.copy2(
+                                str(sidecar_src),
+                                str(rescue_path.with_name(rescue_path.name + sidecar)),
+                            )
             tgt.parent.mkdir(parents=True, exist_ok=True)
             # Fix 2: atomic copy for SQLite files, regular copy2 otherwise.
             _atomic_copy(src, tgt)
             if verbose:
                 print("  OK   " + rel)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — DR script: per-item failure is reported and reflected in the exit code
+            logger.debug(f"Restore copy failed for {rel}: {e}")
             failures.append((rel, str(e), str(rescue_path) if rescue_path else None))
             if verbose:
                 print("  FAIL " + rel + ": " + str(e))
@@ -285,6 +315,10 @@ def build_argparser():
         help="Per-file OK/FAIL output during --apply.")
     p.add_argument("--skip-apply-hash", action="store_true",
         help="Disable re-hashing of source files at apply-time (faster but skips TOCTOU check).")
+    p.add_argument("--skip-existing", action="store_true",
+        help="Allow --apply to return exit 0 when all existing targets are skipped.")
+    p.add_argument("--allow-partial", action="store_true",
+        help="Allow --apply to restore valid entries even when corrupt/missing or unsafe entries exist.")
     p.add_argument("--list", action="store_true",
         help="Only list parsed manifest rows (no plan, no apply).")
     return p
@@ -332,6 +366,26 @@ def main(argv=None):
     if not args.apply:
         print("DRY-RUN COMPLETE. No files were copied. Re-run with --apply to perform.")
         return 0
+
+    if (plan.bad_source or plan.unsafe) and not args.allow_partial:
+        print(
+            "ERROR: aborting restore due to "
+            + str(len(plan.bad_source))
+            + " corrupt/missing source(s) and "
+            + str(len(plan.unsafe))
+            + " unsafe path(s) (pass --allow-partial to restore only valid entries).",
+            file=sys.stderr,
+        )
+        return 1
+
+    if not plan.do and plan.exists and not args.skip_existing:
+        print(
+            "ERROR: 0 files copied; "
+            + str(len(plan.exists))
+            + " existing target file(s) skipped (use --force, --backup-current, or --skip-existing).",
+            file=sys.stderr,
+        )
+        return 2
 
     if not args.yes:
         print("About to COPY " + str(len(plan.do)) + " files into " + str(target_root) + ".")

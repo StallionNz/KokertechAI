@@ -41,7 +41,7 @@
 | §8 | [Sub-Agent Personas](#8-sub-agent-personas) | 7 personas (Researcher / Coder / Auditor / Planner / ToolUser / Orchestrator / Synthesizer) with distinct temperature + max_tokens | Read when adding personas or changing `sub_agents.py`. |
 | §9 | [UI Tab System](#9-ui-tab-system) | 24 tab modules across 24 files; imports + thread-safety + error-handling conventions | Read when adding new tabs, threading UI work, or wiring error paths. |
 | §10 | [Coding Conventions](#10-coding-conventions) | Services / Schemas / Registries / Pools naming; Sprint 17 lazy-singleton + factory + isolation conventions | Read when adding new §10-eligible symbols (service / schema / registry / pool / singleton / factory). |
-| §11 | [Configuration System](#11-configuration-system) | `app_settings.json` + `user_identity.json` + `personas.json`; secret-loading priority (keyring → env → legacy); auto-backup | Read when adding CONFIG keys or Settings-tab wiring. |
+| §11 | [Configuration System](#11-configuration-system) | `app_settings.json` + `user_identity.json` + `personas.json`; `local_llm` config + auto-backup | Read when adding CONFIG keys or Settings-tab wiring. |
 | §12 | [Testing Patterns](#12-testing-patterns) | 153-test-file suite, QApplication lifecycle, cross-file isolation, `_suppress_quit` flag, ANTI-FRAGILITY/REGRESSION GUARD doc-comments | Read when writing tests, debugging CI failures, or adopting ANTI-FRAGILITY comments. |
 | §13 | [Common Pitfalls & Gotchas](#13-common-pitfalls--gotchas) | 400 errors, perpetual audit logs, C++ timer errors, cross-file Qt hangs, fd exhaustion, pytest pipe starvation, silent broad-catch bug-masking | Read FIRST when hitting a known error pattern — your bug is probably here. |
 | §14 | [Protocol Preset System](#14-protocol-preset-system) | 3 built-in templates (Structured + Freeform + Concise Coder) editable via Settings; live validation + amber warnings | Read when changing AI prompt protocols or building the protocol editor. |
@@ -492,7 +492,7 @@ from logging_config import get_logger
 - Pattern: `with self._lock:` before reading/writing `self.history`, `self.output`, vault connections
 - QThread workers **must not** update UI directly — use signals
 - **Worker cleanup hooks MUST connect to `worker.finished`** (a Qt-guaranteed end-of-thread signal), never to `worker.reply_signal` / `stream_signal` / `log_signal`. See [§17](#17-worker-signal-wiring-patterns) for the full rationale and anti-patterns.
-- Cross-thread callers of `KeepaliveContext.done()` MUST hop the main thread with `QTimer.singleShot(0, lambda: kc.done())` because `done()` touches the QTimer + button (Qt-affinity-sensitive). See [§18](#18-keepalivecontext----context-manager-status-abort-hook).
+- Cross-thread callers of `KeepaliveContext.done()` MUST hop the main thread via `utils.qt_dispatch.run_on_main_thread(...)`, `QMetaObject.invokeMethod(..., QueuedConnection)`, or `pyqtSignal` (never call `QTimer.singleShot(0, ...)` from a plain `threading.Thread` because it lacks a Qt event loop). See [§18](#18-keepalivecontext----context-manager-status-abort-hook).
 
 ### Error Handling
 ```python
@@ -854,18 +854,14 @@ Reference implementation: `services/code_intelligence_factory.py`. Test contract
 
 | Key | Default | Purpose |
 |-----|---------|---------|
-| `active_provider` | `local_llm` | LM Studio / Ollama / OpenRouter selector |
+| `active_provider` | `local_llm` | In-process local GGUF provider (`LocalLLMProvider` only; no cloud API backends) |
+| `allow_network_tools` | `True` | Consent toggle governing network-capable plugins |
 | `keepalive_max_ticks` | `4` | Stale-tick cap before auto-abort with breadcrumb. Tunable via `start_keepalive(max_ticks=N)`. See [§18](#18-keepalivecontext----context-manager-status-abort-hook). |
 | `chat_history_enabled` | `True` | Persistence on/off (Settings tab). When False, `_save_chat_history()` / `_load_chat_history()` / `_schedule_chat_history_save()` all silently no-op. |
 | `chat_history_debounce_ms` | `500` | Coalesce window for chat-history writes (range 0-60000). |
-| `notifications_enabled` | `True` | Master kill-switch for all desktop toast notifications. When False, `notify()` / `notify_task_complete()` / `notify_error()` all silently no-op. Toggleable from both PyQt6 Settings tab and Flask web UI (`localhost:5050`). |
+| `notifications_enabled` | `True` | Master kill-switch for all desktop toast notifications. When False, `notify()` / `notify_task_complete()` / `notify_error()` all silently no-op. Toggleable from both PyQt6 Settings tab and web UI. |
 | `tool_use_per_tool_timeout` | `30` | Per-tool execution timeout (seconds). |
 | `circuit_breaker_max_fails` | `5` | AI provider failure threshold before circuit-breaker opens. |
-
-### Secret Loading Priority
-1. Windows Credential Manager (keyring)
-2. Environment variable (`KOKERTECH_API_KEY`)
-3. Legacy plaintext in JSON (auto-migrated on first load)
 
 ### Auto-Backup
 - Settings + identity snapshotted to `settings_backups/` before each save
@@ -1210,7 +1206,7 @@ The 3 failing tests (referenced in the compacted row above):
 |-------|-------|-----|
 | 400 Bad Request | Context window exceeded | Auto-truncation in `_summarize_and_evict()` and `process_input()` caps at 2500/1500 chars |
 | **Perpetual "Still processing..." audit log** | Cleanup wired to data signal `worker.reply_signal.connect(lambda _: kc.done())`. If `handle_ai_response` raises, `kc.done()` strands → audit spam. See [§17 Rule 1](#rule-1----lifecycle-signals-for-cleanup-data-signals-for-data). | Wire to `worker.finished`: `self.worker.finished.connect(kc.done)`. Idempotent (double-fire safe). See [§17 Rule 1](#rule-1----lifecycle-signals-for-cleanup-data-signals-for-data). |
-| **C++ error: `QObject::startTimer: Timers can only be used with threads started with QThread`** | `KeepaliveContext.done()` called directly from a worker thread (NOT main thread). `done()` touches the owning QTimer + button -- Qt-affinity-sensitive, crashes if touched off-thread. | Wrap in main-thread hop: `QTimer.singleShot(0, lambda: kc.done())` from `threading.Thread` target. Direct call OK for click-handler code. See [§17 Rule 2](#rule-2----cross-thread-kcdone-callers-must-hop-the-main-thread). |
+| **C++ error: `QObject::startTimer: Timers can only be used with threads started with QThread`** | `KeepaliveContext.done()` called directly from a worker thread (NOT main thread). `done()` touches the owning QTimer + button -- Qt-affinity-sensitive, crashes if touched off-thread. | Marshal via `run_on_main_thread(kc.done)` or `pyqtSignal` (never `QTimer.singleShot` off-thread). See [§17 Rule 2](#rule-2----cross-thread-kcdone-callers-must-hop-the-main-thread). |
 | Cross-file Qt test hangs (Phase 5: **RESOLVED**) | `KokertechDashboard.closeEvent` calls `QApplication.instance().quit()`, setting the internal `closingDown` flag. Once set, Qt's `QWidget::create()` silently skips native window creation. | **Phase 5 fix:** `_suppress_quit` flag (see [§12](#12-testing-patterns)). |
 | `test_hotkey_system.py` hang (**FIXED 2026-07-02**) | `shared_dashboard` fixture creation hang at test #7 (capture buffer) + real `closeEvent` I/O in `test_close_event_unhooks_hotkeys` (consolidation 5s + log-scan 5s + worker teardown 2s×2). | Fixed by patching `_call_with_timeout` + removing worker/thread/timeout attrs in test. All 48 tests pass in 21s (was: hang indefinitely). |
 | `test_hotkey_controller_plugin_integration.py` fixture hang (**FIXED 2026-08-01**) | `create_neural_graph_tab()` spawns `GraphLayoutWorker` (QThread + real sqlite3 conn); via `layout_ready_signal → _on_layout_ready` it paints graph scene items inside `app.processEvents()` during fixture setup. | Full repro + sibling patches: **§13 Pitfall Detail** below. |
@@ -1230,7 +1226,7 @@ The 3 failing tests (referenced in the compacted row above):
 | **tests/ silent-catch audit COMPLETE 2026-08-02 (v0.22.13)** | See **§13 Pitfall Detail** below — 136 test files scanned, 44 sites, 42 legitimate, 2 genuine fixes. |
 | **test teardown dead-code cleanup (v0.22.16)** | See **§13 Pitfall Detail** below — 4 redundant `try/except` wrappers removed (`ignore_errors=True` already swallows). |
 | **root+tabs silent-catch audit COMPLETE 2026-08-02 (v0.22.17)** | See **§13 Pitfall Detail** below — root `*.py` + `tabs/*.py` (78 files): 36 sites, 32 legitimate, 4 upgraded to `logger.debug`. |
-| **Gate 9 silent-catch paydown (separable slice) 2026-11-27** | Baseline 144 → 113 entries in this commit (12 `:Exception` keys remain); 11 breadcrumbs + 16 `silent-catch audit: intentional` markers. | See **§13 Pitfall Detail** below. |
+| **Gate 9 silent-catch paydown COMPLETE 2026-11-27** | Baseline 228 → 97, zero bare `except Exception` sites; 14 audit breadcrumbs, 13 intentional markers, 97 documented best-effort guards. | See **§13 Pitfall Detail** below. |
 | **misnamed doc file rescue (v0.22.18)** | See **§13 Pitfall Detail** below — `save_session.py` was a misnamed session log; converted to `save_session.md` losslessly. |
 
 
@@ -1267,9 +1263,9 @@ The 3 failing tests (referenced in the compacted row above):
 - **Issue:** **root+tabs silent-catch audit COMPLETE 2026-08-02 (v0.22.17)**
 - *Cause:* Extended the silent-catch audit (v0.22.10 services/+plugins/, v0.22.13 tests/) to the remaining source: root `*.py` modules + `tabs/*.py` (78 files). **36** broad/bare `except Exception: pass` sites, 0 silent-return bodies. **32 classified legitimate as-is** (cleanup/teardown guards: `docker_sandbox.py` container kill/remove, `memory_vault.py` conn rollback + pool close, `wake_word.py` PyAudio terminate, `auto_logger.py` interceptor write/flush, `workers.py` thread interrupt, `mcp_server.py` HTTP shutdown, `kokertech_logger.py` makedirs, `auto_linker.py` table create; intentional fallbacks per v0.21.1: `ai_base.py` nvidia-smi VRAM with pre-seeded 0 + `.get()` consumers, `app_core.py` onboarding, `sub_agents.py` callback wrapper, `app_ui.py` provider badge, `kokertech_bridge.py` plugin-disabled lookups, `decompile_from_pyc.py` bytecode parsing, `doc_pipeline.py` progress callbacks, `kokerpro_web.py` intent actions, `ui_components.py` graph fetch). **4 sites upgraded to `logger.debug`** in `agentic_rag.py` (semantic/episodic/outer-memory-vault/web-search fallbacks) — per the v0.22.13 precedent, silent search-path failures masked real FTS5 production bugs earlier this session; debug level avoids spam when `KOKERTECH_SKIP_EMBEDDINGS` makes semantic_search fail by design. Behavior-preserving; 72 tests pass. Init-race audit also clean: no connect-before-set anti-patterns in `tabs/settings_tab.py`. See v0.22.17.
 
-- **Issue:** **Gate 9 silent-catch paydown (separable slice) 2026-11-27**
-- *Cause:* Gate 9 (`scripts/assert_no_new_silent_catches.py`) tolerated 144 baselined silent handlers in this tree, including bare `except Exception: pass` blocks that hid failures behind defaults.
-- *Fix:* Added breadcrumbs (`logger.debug`/`warning` carrying the exception text) to 11 handlers that previously swallowed errors in the CLI, auto-linker, git tracker, workflow parser, and vault, and marked 16 deliberate no-log guards (log-writer recursion, original-stream write/flush, console reconfigure before logging setup, teardown) with `silent-catch audit: intentional`. Baseline re-derived from this tree: 144 → 113, Gate 9 CLEAN (0 new, 0 resolved). The remaining 109 keys (12 `:Exception`) are the sites whose fixes live in the still-uncommitted UI/CLI/vault hardening work; that work takes the baseline to 97.
+- **Issue:** **Gate 9 silent-catch paydown COMPLETE 2026-11-27**
+- *Cause:* Gate 9 (`scripts/assert_no_new_silent_catches.py`) tolerated 228 baselined silent sites, including roughly 90 bare `except Exception: pass` handlers that hid failures behind defaults, so bugs surfaced only as missing features or corrupted state.
+- *Fix:* Added traceback-capable breadcrumbs (`exc_info` where messages cannot carry secrets) to every catch-all across config loading, CLI commands, onboarding, workers, logging, terminal/MCP, plugins, app/core modules, and scripts; used `silent-catch audit: intentional` markers for log-failure, console-setup, and teardown guards. Also taught `KokertechLogger`/`_LevelFilteredLogger` to accept and format `exc_info`. Final audit of the 124 remaining specific-exception entries: 14 received breadcrumbs, 13 got intentional markers, 97 remain as documented best-effort guards. Baseline 228 → 97 with 0 bare `except Exception` keys; Gate 9 reports CLEAN with 0 new and 0 resolved.
 
 - **Issue:** **misnamed doc file rescue (v0.22.18)**
 - *Cause:* `save_session.py` (the v0.22.17 audit's sole parse failure — unterminated `doc = """` string at line 122) turned out to be a Sprint 14 Expansion session log wrapped in a stray string literal, imported nowhere. Converted to `save_session.md` by stripping the wrapper (`sed '1s/^doc = """//'`, 122 lines preserved losslessly) and deleted the `.py`. Root-module AST scan now reports **0 parse failures across 77 files**. KNOWLEDGE §2 table row updated in both copies. See v0.22.18.
@@ -1354,12 +1350,6 @@ When `pytest.ini` disables `pytest-cov` via `-p no:cov`, the pytest-cov entry-po
 | `_delete_protocol_preset()` | Delete selected preset with confirmation |
 | `_validate_protocol()` | Live validation with amber warnings |
 | `_update_protocol_badge()` | Show/hide badge in input row |
-
-### Keyring Integration
-- "Save to Keyring" button next to API key input in Settings
-- Saves to Windows Credential Manager via `save_api_key()` / `save_openrouter_api_key()`
-- Empty input clears stored key from keyring
-- Audit log on save/clear
 
 ---
 
@@ -1513,9 +1503,12 @@ The current `done()` is **synchronous** -- it sets `self._done = True` then call
 Calling `kc.done()` directly from a worker thread produces the **C++ error message** `QObject::startTimer: Timers can only be used with threads started with QThread` and leaves the timer unstopped. If you see this in stderr/log and the audit log fills with "Still processing..." after that line, the forgot-the-hop bug is the cause.
 
 ```python
-# CORRECT -- main-thread hop
-from PyQt6.QtCore import QTimer
-QTimer.singleShot(0, lambda: kc.done())
+# CORRECT -- main-thread hop from plain threading.Thread
+from utils.qt_dispatch import run_on_main_thread
+run_on_main_thread(kc.done)
+# Alternatives: emit a pyqtSignal or QMetaObject.invokeMethod(..., QueuedConnection).
+# FORBIDDEN in plain threading.Thread: QTimer.singleShot(0, lambda: kc.done())
+# (attaches timer to worker thread with no Qt event loop; silently drops callbacks).
 
 # ALSO OK -- direct call (click-handler code is already on main thread).
 self._action_stop_generation()  # button click runs on main thread
@@ -1579,7 +1572,7 @@ The auto-abort safety net (`MAX_TICK_FIRES = 4 x 30s = ~2 min`) would normally c
 ### Anti-patterns to avoid in future code review
 
 - `worker.<data_signal>.connect(lambda _: cleanup_fn())` -- chains cleanup to a data-raising slot.
-- `kc.done()` called directly from a `threading.Thread(target=...)` function without `QTimer.singleShot(0, ...)` wrapping.
+- `kc.done()` called directly from a `threading.Thread(target=...)` function without `utils.qt_dispatch.run_on_main_thread(...)` / `pyqtSignal` / `QueuedConnection` marshalling (or mistakenly using `QTimer.singleShot(0, ...)` from a plain `threading.Thread`).
 - Two distinct cleanup signals (`worker.finished` AND `worker.deleteLater`) wired to two different cleanup functions without idempotence -- second fire races.
 - Forgetting the `_shutting_down` guard on a signal handler that touches widgets during teardown -- crashes the entire close path.
 

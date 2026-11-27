@@ -9,7 +9,6 @@ Tests exercise the actual UI methods that call into memory_vault functions:
 Run: python -m pytest tests/test_sprint13_ui_wiring.py -v
 """
 import os
-import sys
 import json
 import tempfile
 import unittest
@@ -22,7 +21,6 @@ from PyQt6.QtWidgets import QMessageBox  # noqa: I202  -- module-level import in
 # Embedding-load gate handled by conftest.py pytest_configure() which sets
 # KOKERTECH_SKIP_EMBEDDINGS=1 before collection begins.
 
-import memory_vault
 
 
 # Qt setup (headless-safe)

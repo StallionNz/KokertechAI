@@ -11,9 +11,8 @@ Covers:
 - Edge cases: short queries with trigger words, single-word trigger, etc.
 """
 
-import sys
 import unittest
-from unittest.mock import patch, MagicMock, ANY
+from unittest.mock import patch, MagicMock
 
 class TestRAGDetection(unittest.TestCase):
     """Test deep research query detection logic in process_input."""
@@ -99,7 +98,7 @@ class TestRAGDetection(unittest.TestCase):
         for p in self._patches:
             try:
                 p.stop()
-            except Exception:
+            except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
                 pass
 
     def _process(self, text):
@@ -321,7 +320,7 @@ class TestRAGLogging(unittest.TestCase):
         for p in self._patches:
             try:
                 p.stop()
-            except Exception:
+            except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
                 pass
 
     def _log(self, msg):

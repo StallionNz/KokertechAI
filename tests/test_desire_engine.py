@@ -1,8 +1,5 @@
 """Unit tests for desire_engine.py — mocked get_provider, parameter verification."""
 
-import json
-import os
-import sys
 import unittest
 from unittest.mock import patch, MagicMock, ANY
 

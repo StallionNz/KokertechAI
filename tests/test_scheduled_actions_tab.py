@@ -81,7 +81,6 @@ class TestScheduledActionsTabMixin(unittest.TestCase):
         tasks = obj._sa_load_tasks()
         self.assertEqual(tasks, [])
     def test_refresh_tasks_populates_table(self):
-        from PyQt6.QtCore import Qt
         from tabs.scheduled_actions_tab import ScheduledActionsTabMixin
         obj = ScheduledActionsTabMixin()
         self._mk(obj)
@@ -94,19 +93,30 @@ class TestScheduledActionsTabMixin(unittest.TestCase):
              "enabled": 0, "run_count": 0, "last_result": ""},
         ]
         with patch.object(obj, "_sa_load_tasks", return_value=mock_tasks):
-            obj._sa_refresh_tasks()
+            obj._sa_refresh_tasks(background=False)
         self.assertEqual(obj._sa_table.rowCount(), 2)
         self.assertEqual(obj._sa_table.item(0, 0).text(), "Daily Search")
         self.assertEqual(obj._sa_table.item(0, 1).text(), "search_web")
         self.assertEqual(obj._sa_table.item(0, 2).text(), "1h")
         self.assertIn("Total tasks: 2", obj._sa_stats_label.text())
         self.assertIn("Enabled: 1", obj._sa_stats_label.text())
+    def test_refresh_tasks_default_runs_off_gui_thread(self):
+        """The default refresh must hand the SQLite read to a worker thread."""
+        from tabs.scheduled_actions_tab import ScheduledActionsTabMixin
+        obj = ScheduledActionsTabMixin()
+        self._mk(obj)
+        with patch("tabs.scheduled_actions_tab.threading.Thread") as thread_cls:
+            obj._sa_refresh_tasks()
+        thread_cls.assert_called_once()
+        self.assertTrue(thread_cls.call_args.kwargs.get("daemon"))
+        self.assertEqual(obj._sa_table.rowCount(), 0)
+
     def test_refresh_tasks_empty_list(self):
         from tabs.scheduled_actions_tab import ScheduledActionsTabMixin
         obj = ScheduledActionsTabMixin()
         self._mk(obj)
         with patch.object(obj, "_sa_load_tasks", return_value=[]):
-            obj._sa_refresh_tasks()
+            obj._sa_refresh_tasks(background=False)
         self.assertEqual(obj._sa_table.rowCount(), 0)
         self.assertIn("Total tasks: 0", obj._sa_stats_label.text())
     def test_add_task_missing_name_shows_warning(self):
@@ -139,14 +149,14 @@ class TestScheduledActionsTabMixin(unittest.TestCase):
         self._mk(obj)
         obj._shutting_down = True
         with patch.object(obj, "_sa_load_tasks") as mock_load:
-            obj._sa_check_due_tasks()
+            obj._sa_check_due_tasks(background=False)
         mock_load.assert_not_called()
     def test_check_due_tasks_no_due_tasks(self):
         from tabs.scheduled_actions_tab import ScheduledActionsTabMixin
         obj = ScheduledActionsTabMixin()
         self._mk(obj)
         with patch.object(obj, "_sa_load_tasks", return_value=[]):
-            obj._sa_check_due_tasks()
+            obj._sa_check_due_tasks(background=False)
     def test_populate_action_combo_with_registry(self):
         from tabs.scheduled_actions_tab import ScheduledActionsTabMixin
         obj = ScheduledActionsTabMixin()
@@ -175,7 +185,7 @@ class TestScheduledActionsTabMixin(unittest.TestCase):
         self._mk(obj)
         obj._sa_table.setCurrentCell(-1, -1)
         with patch("tabs.scheduled_actions_tab.QMessageBox") as mock_mb, patch.object(obj, "_sa_run_task") as mock_run:
-            obj._sa_run_selected_task_now()
+            obj._sa_run_selected_task_now(background=False)
         mock_mb.information.assert_called_once()
         mock_run.assert_not_called()
 
@@ -195,7 +205,7 @@ class TestScheduledActionsTabMixin(unittest.TestCase):
 
         mock_task = {"id": 42, "name": "Daily Sync", "action": "sync_files", "interval_seconds": 3600}
         with patch.object(obj, "_sa_load_tasks", return_value=[mock_task]), patch.object(obj, "_sa_run_task") as mock_run:
-            obj._sa_run_selected_task_now()
+            obj._sa_run_selected_task_now(background=False)
         mock_run.assert_called_once_with(mock_task)
         obj.log_to_audit.assert_called_once()
         self.assertIn("Daily Sync", obj.log_to_audit.call_args[0][0])
@@ -214,7 +224,7 @@ class TestScheduledActionsTabMixin(unittest.TestCase):
         obj._sa_table.setCurrentCell(0, 0)
 
         with patch.object(obj, "_sa_load_tasks", return_value=[]), patch("tabs.scheduled_actions_tab.QMessageBox") as mock_mb, patch.object(obj, "_sa_run_task") as mock_run:
-            obj._sa_run_selected_task_now()
+            obj._sa_run_selected_task_now(background=False)
         mock_mb.warning.assert_called_once()
         mock_run.assert_not_called()
 

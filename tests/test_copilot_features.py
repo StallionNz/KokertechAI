@@ -4,7 +4,6 @@ Unit tests for copilot_features.py — TTS, screen capture, and vision analysis.
 All heavy dependencies (Piper, winsound, mss, win32gui, PIL, requests) are mocked.
 """
 
-import json
 import os
 import sys
 import builtins
@@ -12,11 +11,17 @@ import tempfile
 import queue
 import threading
 import unittest
-from unittest.mock import patch, Mock, MagicMock, ANY, call
+from unittest.mock import patch, Mock, MagicMock, ANY
 
 # Pre-populate sys.modules for modules imported inside functions.
-sys.modules["mss"] = MagicMock()
-sys.modules["mss.tools"] = MagicMock()
+# The mss stub is installed per module (setUpModule/tearDownModule) rather than
+# at import time: a process-wide MagicMock under "mss" is not a package, so
+# later `from mss.exception import ScreenShotError` failed in every sensory test
+# that ran after this file in a single-process suite run.
+_MSS_STUB_NAMES = ("mss", "mss.tools")
+_MSS_MISSING = object()
+_mss_saved = {}
+
 sys.modules["win32gui"] = MagicMock()
 # PIL is installed — no need to mock it in sys.modules
 
@@ -31,6 +36,23 @@ class _FakeSynthConfig:
         self.length_scale = length_scale
 
 sys.modules["piper.config"].SynthesisConfig = _FakeSynthConfig
+
+
+def setUpModule():
+    """Install the mss stub for this module only (see _MSS_STUB_NAMES)."""
+    for name in _MSS_STUB_NAMES:
+        _mss_saved[name] = sys.modules.get(name, _MSS_MISSING)
+        sys.modules[name] = MagicMock()
+
+
+def tearDownModule():
+    """Restore the prior mss entries so later files import the real package."""
+    for name in _MSS_STUB_NAMES:
+        saved = _mss_saved.pop(name, _MSS_MISSING)
+        if saved is _MSS_MISSING:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = saved
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -168,8 +190,8 @@ class TestVoiceOutputInit(unittest.TestCase):
         # No @patch on _tts_loop — we let the real _tts_loop run because we
         # control its sub-calls via instance patches below.
         # Put a sentinel in the queue so _tts_loop doesn't block forever.
-        import pythoncom
-        import win32com.client
+        import pythoncom  # noqa: F401 — availability probe; patched via dotted path below
+        import win32com.client  # noqa: F401 — availability probe; patched via dotted path below
 
         mock_speaker = Mock()
         voices_mock = Mock()
@@ -179,7 +201,7 @@ class TestVoiceOutputInit(unittest.TestCase):
         voices_mock.Count = 1
         mock_speaker.GetVoices.return_value = voices_mock
 
-        with patch("pythoncom.CoInitialize") as mock_coin:
+        with patch("pythoncom.CoInitialize"):
             with patch("win32com.client.Dispatch", return_value=mock_speaker):
                 from copilot_features import VoiceOutput
                 vo = VoiceOutput.__new__(VoiceOutput)
@@ -315,7 +337,7 @@ class TestVoiceOutputPiper(unittest.TestCase):
         # _play_wav_file raises, which propagates through _speak_piper
         try:
             vo._speak_piper("test")
-        except Exception:
+        except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
             pass
         # Cleanup still happened in the finally block
         mock_remove.assert_called_once()

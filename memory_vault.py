@@ -23,10 +23,12 @@ import math
 import copy
 import importlib.util
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Optional, Union
 import re
 from collections import defaultdict, deque, OrderedDict
+from time_utils import local_now, local_stamp, local_stamp_str, parse_local_stamp
 
 
 try:
@@ -45,8 +47,6 @@ except ImportError:
     requests = _RequestsMissingStub()
 else:
     requests = _requests_real
-
-import re
 
 try:
     import numpy as np
@@ -78,9 +78,10 @@ _session_start_time: datetime | None = None
 
 _MAX_POOL_SIZE = 5
 try:
-    from vault.db import _connection_pool, _pool_lock
+    from vault.db import _all_active_conns, _connection_pool, _pool_lock
 except (ImportError, AttributeError):
     _connection_pool, _pool_lock = threading.local(), threading.Lock()
+    _all_active_conns: set[sqlite3.Connection] = set()
 # Locks
 _session_lock = threading.Lock()
 _embedding_lock = threading.RLock()
@@ -279,7 +280,7 @@ def _conn_is_for_path(conn: sqlite3.Connection, path: str) -> bool:
         return os.path.normcase(os.path.abspath(main_file)) == os.path.normcase(
             os.path.abspath(path)
         )
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — pool probe on a cached connection (logged)
         logger.debug(f"Pool probe failed for a cached connection: {e}")
         return False
 
@@ -304,17 +305,22 @@ def _get_conn() -> sqlite3.Connection:
         # Stale connection bound to a different DB file (e.g. a prior test's
         # temp vault after a DB_PATH change) -- close it and keep looking.
         # Root-cause fix for KNOWLEDGE.md section 20.6 connection-pool bug.
+        with _pool_lock:
+            _all_active_conns.discard(conn)
         try:
             conn.close()
-        except Exception:
+        except Exception:  # noqa: BLE001, S110 — stale pooled connection close
             pass
     
     # Create new connection if pool is empty
     conn = sqlite3.connect(DB_PATH, timeout=15.0)
+    conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA synchronous = NORMAL")
     conn.execute("PRAGMA wal_autocheckpoint = 1000")
     conn.row_factory = sqlite3.Row
+    with _pool_lock:
+        _all_active_conns.add(conn)
     return conn
 
 
@@ -323,7 +329,7 @@ def _return_conn(conn: Optional[sqlite3.Connection]) -> None:
     if conn is not None:
         try:
             conn.rollback()
-        except Exception:
+        except Exception:  # noqa: BLE001, S110 — connection rollback when returned to the pool
             pass  # rollback ignore
         if not hasattr(_connection_pool, 'pool'):
             _connection_pool.pool = []
@@ -331,6 +337,7 @@ def _return_conn(conn: Optional[sqlite3.Connection]) -> None:
             if len(_connection_pool.pool) < _MAX_POOL_SIZE:
                 _connection_pool.pool.append(conn)
             else:
+                _all_active_conns.discard(conn)
                 conn.close()
 
 
@@ -352,11 +359,15 @@ def _clear_connection_pool() -> None:
     except (ImportError, AttributeError):
         pass  # graceful fallback
     with _pool_lock:
+        conns_to_close = list(_all_active_conns)
+        _all_active_conns.clear()
         while hasattr(_connection_pool, 'pool') and _connection_pool.pool:
-            try:
-                _connection_pool.pool.pop().close()
-            except Exception:
-                pass  # cleanup
+            conns_to_close.append(_connection_pool.pool.pop())
+    for c in conns_to_close:
+        try:
+            c.close()
+        except Exception:  # noqa: BLE001, S110 — pool drain close
+            pass  # cleanup
 
 def checkpoint_wal(mode: str = "PASSIVE", db_path: Optional[str] = None) -> tuple[int, int, int]:
     """Execute SQLite WAL checkpoint and return (busy, log_frames, checkpointed_frames).
@@ -404,7 +415,7 @@ def checkpoint_wal(mode: str = "PASSIVE", db_path: Optional[str] = None) -> tupl
 
 def auto_checkpoint_wal(
     threshold_bytes: Optional[Union[int, sqlite3.Connection]] = None,
-    mode: str = "TRUNCATE",
+    mode: str = "PASSIVE",
     db_path: Optional[str] = None,
     conn: Optional[sqlite3.Connection] = None,
 ) -> bool:
@@ -455,6 +466,13 @@ def auto_checkpoint_wal(
 
 def close_vault(checkpoint_wal_first: bool = True) -> None:
     """Flush pending WAL frames and close all pooled connections."""
+    global _tagger_executor
+    if _tagger_executor is not None:
+        try:
+            _tagger_executor.shutdown(wait=False)
+        except (RuntimeError, OSError):
+            pass
+        _tagger_executor = None
     if checkpoint_wal_first and os.path.isfile(DB_PATH):
         try:
             checkpoint_wal(mode="PASSIVE", db_path=DB_PATH)
@@ -514,9 +532,7 @@ def ensure_tables_exist(force: bool = False):
                 weight REAL DEFAULT 1.0,
                 confidence REAL DEFAULT 1.0,
                 created_at TEXT DEFAULT (datetime('now','localtime')),
-                timestamp TEXT DEFAULT (datetime('now','localtime')),
-                FOREIGN KEY (source_id) REFERENCES core_memories(id) ON DELETE CASCADE,
-                FOREIGN KEY (target_id) REFERENCES core_memories(id) ON DELETE CASCADE
+                timestamp TEXT DEFAULT (datetime('now','localtime'))
             );
 
             CREATE TABLE IF NOT EXISTS bias_ledger (
@@ -602,9 +618,7 @@ def ensure_tables_exist(force: bool = False):
                 source_memory_id INTEGER,
                 source_type TEXT DEFAULT 'auto',
                 metadata TEXT DEFAULT '{}',
-                created_at TEXT DEFAULT (datetime('now','localtime')),
-                FOREIGN KEY (source_entity_id) REFERENCES kg_entities(id) ON DELETE CASCADE,
-                FOREIGN KEY (target_entity_id) REFERENCES kg_entities(id) ON DELETE CASCADE
+                created_at TEXT DEFAULT (datetime('now','localtime'))
             );
 
             CREATE TABLE IF NOT EXISTS search_log (
@@ -626,7 +640,10 @@ def ensure_tables_exist(force: bool = False):
             CREATE INDEX IF NOT EXISTS idx_kg_relationships_target ON kg_relationships(target_entity_id);
             CREATE INDEX IF NOT EXISTS idx_memory_links_source ON memory_links(source_id);
             CREATE INDEX IF NOT EXISTS idx_memory_links_target ON memory_links(target_id);
-            CREATE INDEX IF NOT EXISTS idx_bias_ledger_agent ON bias_ledger(agent_id, id DESC); CREATE INDEX IF NOT EXISTS idx_growth_arcs_agent ON growth_arcs(agent_id, id DESC); CREATE INDEX IF NOT EXISTS idx_persona_votes_a ON persona_votes(persona_a); CREATE INDEX IF NOT EXISTS idx_persona_votes_b ON persona_votes(persona_b); CREATE INDEX IF NOT EXISTS idx_persona_votes_winner ON persona_votes(winner); CREATE INDEX IF NOT EXISTS idx_search_log_timestamp ON search_log(timestamp DESC); PRAGMA user_version = 2;""")
+            CREATE INDEX IF NOT EXISTS idx_bias_ledger_agent ON bias_ledger(agent_id, id DESC); CREATE INDEX IF NOT EXISTS idx_growth_arcs_agent ON growth_arcs(agent_id, id DESC); CREATE INDEX IF NOT EXISTS idx_persona_votes_a ON persona_votes(persona_a); CREATE INDEX IF NOT EXISTS idx_persona_votes_b ON persona_votes(persona_b); CREATE INDEX IF NOT EXISTS idx_persona_votes_winner ON persona_votes(winner); CREATE INDEX IF NOT EXISTS idx_search_log_timestamp ON search_log(timestamp DESC);""")
+        cur_ver = conn.execute("PRAGMA user_version").fetchone()[0]
+        if cur_ver < 2:
+            conn.execute("PRAGMA user_version = 2")
         # Ensure backward compatibility: safe schema migration for memory_links
         try:
             cursor = conn.execute("PRAGMA table_info(memory_links)")
@@ -692,7 +709,7 @@ def _get_embedding(text: str) -> Optional[list]:
                 _embedding_cache.popitem(last=False) if hasattr(_embedding_cache, "popitem") else _embedding_cache.pop(next(iter(_embedding_cache)))
             _embedding_cache[cache_key] = emb_list
         return emb_list
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — embedding failure (logged)
         logger.warning(f"Embedding failed: {e}")
         return None
 
@@ -775,8 +792,29 @@ def _check_embedding_dims(embedding, context: str) -> None:
         )
 
 
+_tagger_executor_lock = threading.Lock()
+_tagger_executor: Optional[ThreadPoolExecutor] = None
+
+
+def _get_tagger_executor() -> ThreadPoolExecutor:
+    """Return a bounded ThreadPoolExecutor (max 2 workers) for async LLM tagging."""
+    global _tagger_executor
+    with _tagger_executor_lock:
+        if _tagger_executor is None or getattr(_tagger_executor, "_shutdown", False):
+            _tagger_executor = ThreadPoolExecutor(
+                max_workers=2, thread_name_prefix="vault-tagger"
+            )
+        return _tagger_executor
+
+
 def _invalidate_vector_cache() -> None:
     """Drop the cached embedding matrix after any core_memories write."""
+    try:
+        from vault.core import _invalidate_vector_cache as _core_invalidate
+        _core_invalidate()
+        return
+    except (ImportError, AttributeError):
+        pass
     with _vector_cache_lock:
         _vector_matrix_cache.valid = False
 
@@ -910,13 +948,13 @@ def _search_vectors_by_embedding(query_emb, top_k: int) -> list:
     placeholders = ",".join("?" * len(top_ids))
     with get_conn() as conn:
         rows = conn.execute(
-            f"SELECT id, node_type, content FROM core_memories WHERE id IN ({placeholders})",
+            f"SELECT id, node_type, content FROM core_memories WHERE id IN ({placeholders})",  # noqa: S608 — placeholders are generated '?' tokens; ids passed as parameters
             top_ids,
         ).fetchall()
     by_id = {r["id"]: (r["node_type"], r["content"]) for r in rows}
     return [
         (mem_id, by_id[mem_id][0], by_id[mem_id][1], float(scores[idx]))
-        for idx, mem_id in zip(top_idx.tolist(), top_ids)
+        for idx, mem_id in zip(top_idx.tolist(), top_ids, strict=True)
         if mem_id in by_id
     ]
 
@@ -964,12 +1002,13 @@ def _update_tags_async(memory_id: int, content: str):
             conn.execute("UPDATE core_memories SET tags = ? WHERE id = ?",
                          (json.dumps(tags), memory_id))
             conn.commit()
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — tag update write (data-loss warning)
         logger.warning(f"Tag update failed for memory {memory_id}: {e}")
 
 
 def store_memory(content: str, node_type: str = "fact", importance: int = 5,
-                 triples: list = None, extract_triples: bool = False) -> int:
+                 triples: list = None, extract_triples: bool = False,
+                 embedding: list = None) -> int:
     """Store a new memory in core_memories.
 
     Returns the new row ID. Also spawns an async tag-extraction thread
@@ -977,7 +1016,8 @@ def store_memory(content: str, node_type: str = "fact", importance: int = 5,
     Optionally attaches structured RDF triples (<Subject, Predicate, Object, Timestamp>).
     """
     ensure_tables_exist()
-    embedding = _get_embedding(content)
+    if embedding is None:
+        embedding = _get_embedding(content)
     _check_embedding_dims(embedding, "store_memory")
     embedding_blob = _encode_embedding(embedding) if embedding is not None else None
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
@@ -994,7 +1034,14 @@ def store_memory(content: str, node_type: str = "fact", importance: int = 5,
         _fts_sync_core_insert(conn, mem_id, content)
     finally:
         _return_conn(conn)
-    _invalidate_vector_cache()
+    if embedding_blob is not None:
+        try:
+            from vault.core import _append_to_vector_cache
+            _append_to_vector_cache(mem_id, embedding_blob)
+        except (ImportError, AttributeError):
+            _invalidate_vector_cache()
+    else:
+        _invalidate_vector_cache()
     auto_checkpoint_wal()
 
     # Ingest structured semantic triples attached to this memory
@@ -1045,14 +1092,15 @@ def store_memory(content: str, node_type: str = "fact", importance: int = 5,
         except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as err:
             logger.debug(f"Failed to extract triples for memory {mem_id}: {err}")
 
-    # Async tag extraction (fire-and-forget, opt-in via vault_llm_tag_extraction)
+    # Async tag extraction (bounded worker pool, opt-in via vault_llm_tag_extraction)
     if CONFIG.get("vault_llm_tag_extraction", False):
-        threading.Thread(target=_update_tags_async, args=(mem_id, content), daemon=True).start()
+        _get_tagger_executor().submit(_update_tags_async, mem_id, content)
     return mem_id
 
 
 def store_memories_batch(items: list, node_type: str = "document",
-                         importance: int = 5) -> list:
+                         importance: int = 5,
+                         precomputed_embeddings: list = None) -> list:
     """Insert many core memories in one transaction; return their row IDs.
 
     ``items`` may be content strings or dicts with optional ``content``,
@@ -1082,43 +1130,58 @@ def store_memories_batch(items: list, node_type: str = "document",
 
     ensure_tables_exist()
 
-    try:
-        from vault.core import get_embeddings_batch
+    if isinstance(precomputed_embeddings, list) and len(precomputed_embeddings) == len(contents):
+        embeddings = precomputed_embeddings
+    else:
+        try:
+            from vault.core import get_embeddings_batch
 
-        embeddings = get_embeddings_batch(contents)
-    except (ImportError, AttributeError, RuntimeError, OSError) as e:
-        logger.debug(f"Batch embeddings unavailable, using per-item lookup: {e}")
-        embeddings = [_get_embedding(content) for content in contents]
+            embeddings = get_embeddings_batch(contents)
+        except (ImportError, AttributeError, RuntimeError, OSError) as e:
+            logger.debug(f"Batch embeddings unavailable, using per-item lookup: {e}")
+            embeddings = [_get_embedding(content) for content in contents]
 
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     conn = _get_conn()
     mem_ids: list[int] = []
+    cache_pairs: list[tuple[int, Optional[bytes]]] = []
+    all_have_blobs = True
     try:
         for content, kind, imp, embedding in zip(
             contents, node_types, importances, embeddings, strict=False
         ):
             _check_embedding_dims(embedding, "store_memories_batch")
             blob = _encode_embedding(embedding) if embedding is not None else None
+            if blob is None:
+                all_have_blobs = False
             cursor = conn.execute(
                 "INSERT INTO core_memories (timestamp, content, node_type, importance_score, embedding, tags) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (ts, content, kind, imp, blob, "[]"),
             )
-            mem_ids.append(cursor.lastrowid)
+            mem_id = cursor.lastrowid
+            mem_ids.append(mem_id)
+            cache_pairs.append((mem_id, blob))
+            # Sync FTS5 inside the same transaction before the single batch commit.
+            _fts_sync_core_insert(conn, mem_id, content, commit=False)
         conn.commit()
-        for mem_id, content in zip(mem_ids, contents, strict=False):
-            _fts_sync_core_insert(conn, mem_id, content)
     finally:
         _return_conn(conn)
 
-    _invalidate_vector_cache()
+    if all_have_blobs and cache_pairs:
+        try:
+            from vault.core import _append_batch_to_vector_cache
+            _append_batch_to_vector_cache(cache_pairs)
+        except (ImportError, AttributeError):
+            _invalidate_vector_cache()
+    else:
+        _invalidate_vector_cache()
     auto_checkpoint_wal()
 
     if CONFIG.get("vault_llm_tag_extraction", False):
+        executor = _get_tagger_executor()
         for mem_id, content in zip(mem_ids, contents, strict=False):
-            threading.Thread(
-                target=_update_tags_async, args=(mem_id, content), daemon=True
-            ).start()
+            executor.submit(_update_tags_async, mem_id, content)
 
     return mem_ids
 
@@ -1143,7 +1206,7 @@ def _decode_embedding(raw):
         if isinstance(raw, str):
             return np.array(json.loads(raw), dtype=np.float32)
         return np.array(raw, dtype=np.float32)
-    except Exception:
+    except Exception:  # noqa: BLE001 — embedding decode fallback to None
         return None
 
 
@@ -1171,7 +1234,7 @@ def _cosine_similarity(a, b) -> float:
         if norm_a == 0 or norm_b == 0:
             return 0.0
         return float(np.dot(a_arr, b_arr) / (norm_a * norm_b))
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — cosine similarity fallback to 0.0
         logger.debug(f"_cosine_similarity failed (graceful fallback to 0.0): {e}")
         return 0.0
 
@@ -1195,7 +1258,7 @@ def semantic_search(query: str, top_k: int = 5, candidate_limit: int = 50) -> li
         try:
             alpha = adaptive_alpha(query)
             return hybrid_search(query, top_k, alpha, candidate_limit)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — hybrid search fallback to vector search
             logger.debug(f"hybrid_search failed, falling back to pure vector search: {e}")
     # Fallback: pure vector search
     query_emb = _get_embedding(query)
@@ -1229,16 +1292,19 @@ def semantic_search(query: str, top_k: int = 5, candidate_limit: int = 50) -> li
     return [(r["id"], r["node_type"], r["content"], float(r["importance_score"]) / 10.0) for r in rows]
 
 
-def retrieve_all_memories() -> str:
-    """Return a formatted string of all core memories.
+def retrieve_all_memories(limit: int = 100, offset: int = 0) -> str:
+    """Return a formatted string of core memories (paginated).
 
     Returns "No core memories yet." if none exist.
     """
     ensure_tables_exist()
+    effective_limit = 100 if (limit is None or int(limit) <= 0) else int(limit)
+    effective_offset = max(0, int(offset or 0))
     try:
         with get_conn() as conn:
             rows = conn.execute(
-                "SELECT id, node_type, content FROM core_memories ORDER BY id DESC"
+                "SELECT id, node_type, content FROM core_memories ORDER BY id DESC LIMIT ? OFFSET ?",
+                (effective_limit, effective_offset),
             ).fetchall()
     except sqlite3.Error as e:
         logger.error(f"Vault retrieval failed: {e}")
@@ -1823,7 +1889,7 @@ def log_bias(agent_id: str, bias_type: str, confidence_score: float = 0.5, descr
     Returns the new row ID.
     """
     ensure_tables_exist()
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ts = local_stamp_str("%Y-%m-%d %H:%M:%S")
     with get_conn() as conn:
         cursor = conn.execute(
             "INSERT INTO bias_ledger (timestamp, agent_id, bias_type, confidence_score, description) "
@@ -1855,7 +1921,7 @@ def log_growth(agent_id: str, event_description: str, energy_shift: float = 0.0)
     Returns the new row ID.
     """
     ensure_tables_exist()
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ts = local_stamp_str("%Y-%m-%d %H:%M:%S")
     with get_conn() as conn:
         cursor = conn.execute(
             "INSERT INTO growth_arcs (timestamp, agent_id, event_description, energy_shift) "
@@ -1885,43 +1951,40 @@ def get_growth_arc(agent_id: str, limit: int = 10) -> list:
 # 5. FTS5 — FULL-TEXT SEARCH
 # ═══════════════════════════════════════════════════════════════════════
 
-def _fts_sync_core_insert(conn, row_id: int, content: str):
+def _fts_sync_core_insert(conn, row_id: int, content: str, commit: bool = True):
     """Insert a row into core_memories_fts after a core_memories INSERT."""
     if not _FTS_SYNC_ENABLED:
         return
     try:
         conn.execute(
-            "INSERT INTO core_memories_fts (rowid, content) VALUES (?, ?)",
-            (row_id, content)
+            "INSERT INTO core_memories_fts (rowid, content) VALUES (?, ?)", (row_id, content)
         )
-        conn.commit()
+        if commit:
+            conn.commit()
     except sqlite3.OperationalError as e:
         logger = get_logger(name="MemoryVault")
         logger.warning(f"_fts_sync_core_insert failed for row {row_id}: {e}")
 
 
-def _fts_sync_core_delete(conn, row_id: int):
-    """Remove a row from core_memories_fts after a core_memories DELETE."""
-    if not _FTS_SYNC_ENABLED:
-        return
-    try:
-        conn.execute("DELETE FROM core_memories_fts WHERE rowid = ?", (row_id,))
-        conn.commit()
-    except sqlite3.OperationalError as e:
-        # Breadcrumb (silent-catch audit): a failed FTS delete silently
-        # desyncs the index and masks real bugs in later searches
-        # (see test_neural_graph FTS-rebuild lesson).
-        logger.warning(f"core_memories_fts delete failed for row {row_id}: {e}")
+def _fts_sync_core_delete(conn, row_id: int, old_content: Optional[str] = None, commit: bool = True):
+    """Remove a row from core_memories_fts before (or with explicit content after) a core_memories DELETE."""
+    from vault.search import _fts_sync_core_delete as _v_fts_sync_core_delete
+    _v_fts_sync_core_delete(conn, row_id, old_content=old_content, commit=commit)
 
 
-def _fts_sync_core_update(conn, row_id: int, old_content: Optional[str], new_content: str):
+def _fts_sync_core_update(conn, row_id: int, old_content: Optional[str], new_content: str, commit: bool = True):
     """Update core_memories_fts after a core_memories UPDATE."""
     from vault.search import _fts_sync_core_update as _v_fts_sync_core_update
-    _v_fts_sync_core_update(conn, row_id, old_content, new_content)
+    _v_fts_sync_core_update(conn, row_id, old_content, new_content, commit=commit)
 
 
-def _fts_sync_episodic_insert(conn, row_id: int, summary: str):
-    """Insert a row into episodic_journal_fts after an episodic_journal INSERT."""
+def _fts_sync_episodic_insert(conn, row_id: int, summary: str, commit: bool = True):
+    """Insert a row into episodic_journal_fts inside the journal INSERT transaction.
+
+    ``commit=False`` means the CALLER owns the transaction: a failure is
+    re-raised so the caller can roll the journal row back. Swallowing it there
+    desyncs the index -- the entry stays stored and every search misses it.
+    """
     if not _FTS_SYNC_ENABLED:
         return
     try:
@@ -1929,30 +1992,24 @@ def _fts_sync_episodic_insert(conn, row_id: int, summary: str):
             "INSERT INTO episodic_journal_fts (rowid, summary) VALUES (?, ?)",
             (row_id, summary)
         )
-        conn.commit()
+        if commit:
+            conn.commit()
     except sqlite3.OperationalError as e:
-        # Breadcrumb (silent-catch audit): FTS insert failure desyncs the
-        # journal index -- future searches silently miss this entry.
         logger.warning(f"episodic_journal_fts insert failed for row {row_id}: {e}")
+        if not commit:
+            raise
 
 
-def _fts_sync_episodic_delete(conn, row_id: int):
-    """Remove a row from episodic_journal_fts after an episodic_journal DELETE."""
-    if not _FTS_SYNC_ENABLED:
-        return
-    try:
-        conn.execute("DELETE FROM episodic_journal_fts WHERE rowid = ?", (row_id,))
-        conn.commit()
-    except sqlite3.OperationalError as e:
-        # Breadcrumb (silent-catch audit): stale FTS rows keep deleted
-        # journal entries searchable -- desync that masks real bugs.
-        logger.warning(f"episodic_journal_fts delete failed for row {row_id}: {e}")
+def _fts_sync_episodic_delete(conn, row_id: int, old_summary: Optional[str] = None, commit: bool = True):
+    """Remove a row from episodic_journal_fts before (or with explicit summary after) an episodic_journal DELETE."""
+    from vault.search import _fts_sync_episodic_delete as _v_fts_sync_episodic_delete
+    _v_fts_sync_episodic_delete(conn, row_id, old_summary=old_summary, commit=commit)
 
 
-def _fts_sync_episodic_update(conn, row_id: int, old_summary: Optional[str], new_summary: str):
+def _fts_sync_episodic_update(conn, row_id: int, old_summary: Optional[str], new_summary: str, commit: bool = True):
     """Update episodic_journal_fts after an episodic_journal UPDATE."""
     from vault.search import _fts_sync_episodic_update as _v_fts_sync_episodic_update
-    _v_fts_sync_episodic_update(conn, row_id, old_summary, new_summary)
+    _v_fts_sync_episodic_update(conn, row_id, old_summary, new_summary, commit=commit)
 
 
 def rebuild_fts_index():
@@ -2260,7 +2317,7 @@ def log_search(query: str, result_count: int, latency_ms: float,
     """Log search query + metrics to search_log table."""
     ensure_tables_exist()
     meta_json, max_rows = json.dumps(metadata or {}), int(CONFIG.get("search_log_max_rows", 5000))
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ts = local_stamp_str("%Y-%m-%d %H:%M:%S")
     with get_conn() as conn:
         row_id = conn.execute(
             "INSERT INTO search_log (timestamp, query, result_count, latency_ms, search_type, metadata) "
@@ -2309,7 +2366,7 @@ def hybrid_search(query: str, top_k: int = 5, alpha: float = 0.6, candidate_limi
     # 2. Keyword (FTS5) search
     try:
         keyword_results = fts5_search(expand_query(query), top_k)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — FTS5 keyword search fallback
         logger.debug(f"FTS5 keyword search failed in hybrid_search (graceful fallback): {e}")
         keyword_results = []
 
@@ -2377,7 +2434,7 @@ def extract_entities_regex(text: str) -> list:
     # Detect entity type from context only for 'concept' types
     # (don't override pattern-detected types like 'date', 'url', 'person')
     pattern_types = {pt for _, pt in _ENTITY_PATTERNS}
-    for name, ent in list(found.items()):
+    for ent in found.values():
         if ent["entity_type"] not in pattern_types:
             ent["entity_type"] = detect_entity_type_from_text(ent["name"], text)
     return list(found.values())
@@ -2434,7 +2491,7 @@ def extract_entities_llm(text: str, timeout: int = 30) -> list:
         # Validate shape
         return [{"name": e["name"], "entity_type": e.get("entity_type", "concept")}
                 for e in entities if isinstance(e, dict) and "name" in e]
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — LLM entity extraction failure (logged)
         logger.warning(f"LLM entity extraction failed: {e}")
         return []
 
@@ -2551,7 +2608,7 @@ def extract_relationships(text: str, entities: list, use_llm: bool = False) -> l
                                     "rel_type": "llm_extracted",
                                 })
                                 existing.add(key)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — LLM relationship extraction failure (logged)
             logger.warning(f"LLM relationship extraction failed: {e}")
     return relationships
 
@@ -2580,11 +2637,11 @@ def store_entity(name: str, entity_type: str = "concept",
     if CONFIG.get("graphrag_entity_embeddings", False):
         try:
             embedding = _get_embedding(name)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — entity embedding fallback
             logger.debug(f"Entity embedding failed for '{name}' (graceful fallback): {e}")
             embedding = None
     embedding_blob = _encode_embedding(embedding) if embedding is not None else None
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ts = local_stamp_str("%Y-%m-%d %H:%M:%S")
     with get_conn() as conn:
         # Check if entity exists
         existing = conn.execute(
@@ -2759,38 +2816,17 @@ def get_entity_relationships(entity_id: int, direction: str = "both",
 
 
 def graph_traverse(start_entity_id: int, depth: int = 2,
-                   rel_type: str = None) -> dict:
-    """BFS traversal from a starting entity.
-
-    Returns a dict with 'entities' (list of entity dicts) and
-    'relationships' (list of relationship dicts).
-    """
-    ensure_tables_exist()
-    seen_entities = set()
-    seen_rels = set()
-    entities = []
-    relationships = []
-    queue = deque([(start_entity_id, 0)])
-    while queue:
-        eid, d = queue.popleft()
-        if eid in seen_entities or d > depth:
-            continue
-        seen_entities.add(eid)
-        ent = get_entity(entity_id=eid)
-        if ent:
-            entities.append(ent)
-        rels = get_entity_relationships(eid, rel_type=rel_type)
-        for r in rels:
-            rid = r["id"]
-            if rid not in seen_rels:
-                seen_rels.add(rid)
-                relationships.append(r)
-            if d < depth:
-                if r.get("direction") == "outgoing" and r["target_entity_id"] not in seen_entities:
-                    queue.append((r["target_entity_id"], d + 1))
-                elif r.get("direction") == "incoming" and r["source_entity_id"] not in seen_entities:
-                    queue.append((r["source_entity_id"], d + 1))
-    return {"entities": entities, "relationships": relationships}
+                   rel_type: str = None, min_confidence: float = 0.0) -> dict:
+    """Level-batched BFS traversal from a starting entity."""
+    from vault.graph import graph_traverse as _v_graph_traverse
+    return _v_graph_traverse(
+        start_entity_id,
+        depth=depth,
+        rel_type=rel_type,
+        min_confidence=min_confidence,
+        _get_conn_fn=get_conn,
+        _ensure_fn=ensure_tables_exist,
+    )
 
 
 def get_graph_stats() -> dict:
@@ -2886,41 +2922,13 @@ def _bigram_similarity(s1: str, s2: str) -> float:
 
 
 def fuzzy_merge_entities(threshold: float = 0.85) -> int:
-    """Merge entities with similar names using fuzzy string matching.
-
-    Finds pairs of entities with name similarity >= threshold, merges
-    the lower-mentioned into the higher-mentioned. Returns number of
-    merges performed.
-    """
-    ensure_tables_exist()
-    with get_conn() as conn:
-        entities = conn.execute(
-            "SELECT id, name, mention_count FROM kg_entities ORDER BY mention_count DESC"
-        ).fetchall()
-        merges, deleted_ids = 0, set()
-        for i, e1 in enumerate(entities):
-            if e1["id"] in deleted_ids:
-                continue
-            for e2 in entities[i + 1:]:
-                if e2["id"] not in deleted_ids and _bigram_similarity(e1["name"], e2["name"]) >= threshold:
-                    if e2["mention_count"] > e1["mention_count"]:
-                        primary, secondary = e2, e1
-                    else:
-                        primary, secondary = e1, e2
-                    conn.execute(
-                        "UPDATE kg_relationships SET source_entity_id = ? WHERE source_entity_id = ?",
-                        (primary["id"], secondary["id"])
-                    )
-                    conn.execute(
-                        "UPDATE kg_relationships SET target_entity_id = ? WHERE target_entity_id = ?",
-                        (primary["id"], secondary["id"])
-                    )
-                    conn.execute("DELETE FROM kg_entities WHERE id = ?", (secondary["id"],))
-                    deleted_ids.add(secondary["id"]); merges += 1
-                    if secondary["id"] == e1["id"]:
-                        break
-        conn.commit() if merges > 0 else None
-    return merges
+    """Merge entities with similar names using bigram-indexed candidate blocking."""
+    from vault.graph import fuzzy_merge_entities as _v_fuzzy_merge
+    return _v_fuzzy_merge(
+        threshold=threshold,
+        _get_conn_fn=get_conn,
+        _ensure_fn=ensure_tables_exist,
+    )
 
 
 def path_confidence(path: list) -> float:
@@ -3001,7 +3009,7 @@ def export_graph(fmt: str = "json") -> dict:
             del e["embedding"]
     return {
         "format": "kokertech-kg-v1",
-        "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "exported_at": local_stamp_str("%Y-%m-%d %H:%M:%S"),
         "entity_count": len(entities),
         "relationship_count": len(relationships),
         "entities": entities,
@@ -3018,7 +3026,7 @@ def import_graph(data: str) -> dict:
     ensure_tables_exist()
     try:
         graph = json.loads(data) if isinstance(data, str) else data
-        entity_count, rel_count, entity_id_map, ts = 0, 0, {}, datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        entity_count, rel_count, entity_id_map, ts = 0, 0, {}, local_stamp_str("%Y-%m-%d %H:%M:%S")
         with get_conn() as conn:
             for e in graph.get("entities", []):
                 name, etype, desc = str(e["name"]).strip(), e.get("entity_type") or "concept", e.get("description", "")
@@ -3038,7 +3046,7 @@ def import_graph(data: str) -> dict:
                     rel_count += 1
             conn.commit()
         return {"entities_imported": entity_count, "relationships_imported": rel_count}
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — graph import boundary (logged)
         logger.error(f"Graph import failed: {e}")
         return {"entities_imported": 0, "relationships_imported": 0, "error": str(e)}
 
@@ -3185,7 +3193,7 @@ def llm_extract_with_fallback(text: str, timeout: int = 30) -> list:
         if isinstance(entities, list):
             return [{"name": e["name"], "entity_type": e.get("entity_type", "concept")}
                     for e in entities if isinstance(e, dict) and "name" in e]
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — fallback LLM extraction (logged)
         logger.warning(f"Fallback LLM extraction failed: {e}")
     return []
 
@@ -3256,7 +3264,7 @@ def _cross_encoder_rerank(query: str, results: list, max_candidates: int = 20) -
                 candidates[i] = candidates[i] + (score_val,)
         candidates.sort(key=lambda x: x[3] if len(x) > 3 else 0.0, reverse=True)
         return candidates + results[max_candidates:]
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — cross-encoder rerank fallback (logged)
         logger.warning(f"Cross-encoder rerank failed: {e}")
         return results
 
@@ -3267,7 +3275,7 @@ def _cross_encoder_rerank(query: str, results: list, max_candidates: int = 20) -
 
 def _generate_session_id() -> str:
     """Generate a unique session ID string."""
-    now = datetime.now()
+    now = local_stamp()
     return f"session_{now.strftime('%Y%m%d_%H%M%S')}_{now.microsecond:06d}"
 
 
@@ -3287,7 +3295,7 @@ def get_current_session_id() -> str:
         if _current_session_id is not None and _current_session_id not in _session_state.get("invalidated", set()):
             return _current_session_id
         sid = _generate_session_id()
-        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        ts = local_stamp_str("%Y-%m-%d %H:%M:%S")
         with get_conn() as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO session_metadata (session_id, start_time, entry_count) VALUES (?, ?, 0)",
@@ -3317,7 +3325,7 @@ def start_new_session(summary: str = "", metadata: dict = None) -> str:
                 conn.commit()
         # Create new session
         sid = _generate_session_id()
-        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        ts = local_stamp_str("%Y-%m-%d %H:%M:%S")
         with get_conn() as conn:
             conn.execute(
                 "INSERT INTO session_metadata (session_id, start_time, entry_count) VALUES (?, ?, 0)",
@@ -3365,7 +3373,7 @@ def get_session_context(limit: int = 10) -> str:
         # graceful fallback
         pass
     ensure_tables_exist()
-    with get_conn() as conn:
+    with get_conn():
         return "No episodic journal entries yet."
     # end get_session_context
 
@@ -3377,9 +3385,17 @@ def delete_session(session_id: str) -> bool:
     """
     ensure_tables_exist()
     with get_conn() as conn:
-        eids = [r["id"] for r in conn.execute("SELECT id FROM episodic_journal WHERE session_id = ?", (session_id,)).fetchall()]
-        conn.execute("DELETE FROM episodic_journal WHERE session_id = ?", (session_id,)); conn.execute("DELETE FROM session_metadata WHERE session_id = ?", (session_id,))
-        conn.commit(); [_fts_sync_episodic_delete(conn, eid) for eid in eids]
+        rows = conn.execute(
+            "SELECT id, summary FROM episodic_journal WHERE session_id = ?",
+            (session_id,),
+        ).fetchall()
+        for row in rows:
+            _fts_sync_episodic_delete(
+                conn, row["id"], old_summary=row["summary"], commit=False
+            )
+        conn.execute("DELETE FROM episodic_journal WHERE session_id = ?", (session_id,))
+        conn.execute("DELETE FROM session_metadata WHERE session_id = ?", (session_id,))
+        conn.commit()
     return True
 
 
@@ -3399,7 +3415,7 @@ def store_episodic(summary: str, session_id: str = None,
         session_id = get_current_session_id()
     tags_json = json.dumps(tags or [])
     meta_json = json.dumps(metadata or {})
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ts = local_stamp_str("%Y-%m-%d %H:%M:%S")
     with get_conn() as conn:
         cursor = conn.execute(
             "INSERT INTO episodic_journal (timestamp, session_id, summary, tags, importance_score, metadata) "
@@ -3412,9 +3428,19 @@ def store_episodic(summary: str, session_id: str = None,
             "UPDATE session_metadata SET entry_count = entry_count + 1 WHERE session_id = ?",
             (session_id,)
         )
+        # FTS sync FIRST, inside the same transaction as the journal row. A
+        # failed sync rolls the insert back: an entry that is stored but
+        # unsearchable is worse than a refused write, because nothing ever
+        # repairs it and every FTS-backed search silently misses it.
+        try:
+            _fts_sync_episodic_insert(conn, eid, summary, commit=False)
+        except sqlite3.OperationalError as e:
+            conn.rollback()
+            logger.error(
+                f"store_episodic rolled back: episodic FTS sync failed for entry #{eid}: {e}"
+            )
+            raise
         conn.commit()
-        # FTS sync (inside with block while conn is open)
-        _fts_sync_episodic_insert(conn, eid, summary)
     return eid
 
 
@@ -3432,7 +3458,7 @@ def search_episodic(query: str, top_k: int = 5) -> list:
         episodic_results = [(r[0], "episodic", r[2], r[3]) for r in fts_results if r[1] == "episodic"]
         if episodic_results:
             return episodic_results
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — FTS5 episodic search fallback to substring
         logger.debug(f"FTS5 episodic search failed, falling back to substring matching: {e}")
     # Fallback: substring matching
     with get_conn() as conn:
@@ -3475,12 +3501,17 @@ def get_recent_episodic(limit: int = 10, session_id: str = None) -> list:
     return result
 
 
-def consolidate_episodic(importance_threshold: int = 6, max_age_days: int = 7) -> int:
+def consolidate_episodic(
+    importance_threshold: int = 6,
+    max_age_days: int = 7,
+    batch_size: int = 64,
+) -> int:
     """Promote high-importance or old episodic entries to core_memories.
 
     Entries with importance_score >= importance_threshold or timestamp
     older than max_age_days are copied to core_memories with a
-    '[EPISODIC:]' prefix. Returns the count of entries promoted.
+    '[EPISODIC:]' prefix in bounded atomic batches. Returns the count of
+    entries promoted.
 
     REGRESSION GUARD (2026-09-22 re-pollution): idempotent via the
     episodic_journal.promoted marker. Historical context: every call
@@ -3491,36 +3522,31 @@ def consolidate_episodic(importance_threshold: int = 6, max_age_days: int = 7) -
     regardless of how many times consolidation runs. The promoted flag
     is set in the SAME transaction as the core_memories insert so a
     crash cannot double-promote.
+
+    Batching & Performance Contract:
+        - Qualifying rows are chunked by ``batch_size`` (default 64).
+        - Embeddings are precomputed once per batch via
+          ``vault.core.get_embeddings_batch()`` (honoring
+          ``KOKERTECH_SKIP_EMBEDDINGS`` and degrading gracefully if
+          the embedder is unavailable).
+        - Within each batch, ``core_memories`` inserts, FTS5 inserts
+          (``commit=False``), and the batch
+          ``UPDATE episodic_journal SET promoted = 1`` execute inside
+          ONE atomic SQLite transaction (rolled back on error).
+        - Delegates to ``vault.journal.consolidate_episodic`` (which
+          also preserves compatibility when tests mock ``store_memory``).
+
+    Args:
+        importance_threshold: Minimum ``importance_score`` to promote.
+        max_age_days: Promote unpromoted entries older than this many days.
+        batch_size: Maximum rows committed per atomic batch transaction.
     """
-    ensure_tables_exist()
-    _ensure_promoted_column()
-    cutoff = (datetime.now() - timedelta(days=max_age_days)).strftime("%Y-%m-%d %H:%M:%S")
-    with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT id, summary, importance_score FROM episodic_journal "
-            "WHERE promoted = 0 "
-            "AND (importance_score >= ? OR timestamp < ?)",
-            (importance_threshold, cutoff)
-        ).fetchall()
-        count = 0
-        for r in rows:
-            content = f"[EPISODIC: {r['summary']}]"
-            try:
-                store_memory(content, node_type="episodic",
-                             importance=r["importance_score"])
-            except Exception as e:
-                logger.warning(f"Consolidation failed for episodic #{r['id']}: {e}")
-                continue
-            # Mark promoted in the same transaction scope as the store
-            # above (store_memory commits its own insert; this commit
-            # closes the journal-side half of the promotion).
-            conn.execute("UPDATE episodic_journal SET promoted = 1 WHERE id = ?",
-                         (r['id'],))
-            conn.commit()
-            count += 1
-    if count > 0:
-        auto_checkpoint_wal()
-    return count
+    from vault.journal import consolidate_episodic as _ce
+    return _ce(
+        importance_threshold=importance_threshold,
+        max_age_days=max_age_days,
+        batch_size=batch_size,
+    )
 
 
 def get_episodic_context(limit: int = 10, session_id: str = None,
@@ -3534,27 +3560,31 @@ def get_episodic_context(limit: int = 10, session_id: str = None,
     Returns a multi-line string or "No episodic journal entries yet." if empty.
     """
     ensure_tables_exist()
+    # Score a bounded candidate pool instead of only the newest ``limit * 2``
+    # rows: with that window the documented importance weighting was
+    # unreachable for anything older than the last few entries.
+    candidate_limit = min(max(limit * 10, 50), 500)
     with get_conn() as conn:
         if session_id:
             rows = conn.execute(
                 "SELECT * FROM episodic_journal WHERE session_id = ? ORDER BY id DESC LIMIT ?",
-                (session_id, limit * 2)
+                (session_id, candidate_limit)
             ).fetchall()
         else:
             rows = conn.execute(
                 "SELECT * FROM episodic_journal ORDER BY id DESC LIMIT ?",
-                (limit * 2,)
+                (candidate_limit,)
             ).fetchall()
     if not rows:
         return "No episodic journal entries yet."
 
-    now = datetime.now()
+    now = local_now()
     scored = []
     for r in rows:
         d = dict(r)
         timestamp_str = d.get("timestamp", "")
         try:
-            ts = datetime.strptime(timestamp_str[:19], "%Y-%m-%d %H:%M:%S")
+            ts = parse_local_stamp(timestamp_str[:19])
             hours_ago = (now - ts).total_seconds() / 3600.0
         except (ValueError, IndexError):
             hours_ago = 0
@@ -3596,12 +3626,11 @@ def global_search(query: str, top_k: int = 5, include_keywords: bool = True) -> 
     results = []
 
     # Search core memories
-    query_lower = query.lower()
     try:
         semantic = semantic_search(query, top_k=top_k)
         for r in semantic:
             results.append({"source": "core", "id": r[0], "content": r[2], "score": r[3]})
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — semantic search in global search (logged)
         logger.debug(f"Semantic search failed in global search (graceful fallback): {e}")
 
     # Search episodic journal
@@ -3609,7 +3638,7 @@ def global_search(query: str, top_k: int = 5, include_keywords: bool = True) -> 
         episodic = search_episodic(query, top_k=top_k)
         for r in episodic:
             results.append({"source": "episodic", "id": r[0], "content": r[2], "score": r[3]})
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — episodic search in global search (logged)
         logger.debug(f"Episodic search failed in global search (graceful fallback): {e}")
 
     # Include keyword results if requested
@@ -3633,19 +3662,22 @@ def global_search(query: str, top_k: int = 5, include_keywords: bool = True) -> 
 # ═══════════════════════════════════════════════════════════════════════
 
 def record_persona_vote(prompt: str, persona_a: str, persona_b: str,
-                         response_a: str, response_b: str,
-                         winner: str = "", notes: str = "") -> int:
+                         response_a: str = "", response_b: str = "",
+                         winner: str = "", notes: str = "",
+                         chosen_persona: str = None, feedback: str = "") -> int:
     """Record a persona comparison vote.
 
     Returns the vote ID.
     """
     ensure_tables_exist()
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ts = local_stamp_str("%Y-%m-%d %H:%M:%S")
+    win = winner or chosen_persona or ""
+    n = notes or feedback or ""
     with get_conn() as conn:
         cursor = conn.execute(
             "INSERT INTO persona_votes (timestamp, prompt, persona_a, persona_b, response_a, response_b, winner, notes) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (ts, prompt, persona_a, persona_b, response_a, response_b, winner, notes)
+            (ts, prompt, persona_a, persona_b, response_a, response_b, win, n)
         )
         conn.commit()
         return cursor.lastrowid
@@ -3667,31 +3699,51 @@ def update_persona_vote(vote_id: int, winner: str, notes: str = "") -> bool:
 
 
 def get_persona_leaderboard(limit: int = 10) -> list:
-    """Return aggregate win counts per persona.
+    """Return aggregate win/loss/tie counts per persona.
 
-    Returns a list of dicts: ``[{"persona": str, "wins": int, "total": int}]``
-    sorted by win rate descending.
+    Returns a list of dicts sorted by win rate descending:
+    ``[{"persona": str, "wins": int, "losses": int, "ties": int, "total": int, "win_rate": float}]``.
     """
     ensure_tables_exist()
     with get_conn() as conn:
         rows = conn.execute(
             "WITH personas AS ("
-            "  SELECT persona_a AS persona FROM persona_votes "
+            "  SELECT persona_a AS persona FROM persona_votes WHERE persona_a IS NOT NULL AND persona_a != '' "
             "  UNION "
-            "  SELECT persona_b AS persona FROM persona_votes"
+            "  SELECT persona_b AS persona FROM persona_votes WHERE persona_b IS NOT NULL AND persona_b != ''"
             ") "
             "SELECT p.persona AS persona, "
             "       COUNT(v.id) AS total, "
-            "       SUM(CASE WHEN v.winner = p.persona THEN 1 ELSE 0 END) AS wins "
+            "       SUM(CASE WHEN v.winner = p.persona "
+            "                 OR (UPPER(v.winner) = 'A' AND v.persona_a = p.persona) "
+            "                 OR (UPPER(v.winner) = 'B' AND v.persona_b = p.persona) "
+            "            THEN 1 ELSE 0 END) AS wins, "
+            "       SUM(CASE WHEN LOWER(v.winner) = 'tie' THEN 1 ELSE 0 END) AS ties, "
+            "       SUM(CASE WHEN v.winner IS NOT NULL AND v.winner != '' AND LOWER(v.winner) != 'tie' "
+            "                 AND NOT (v.winner = p.persona "
+            "                          OR (UPPER(v.winner) = 'A' AND v.persona_a = p.persona) "
+            "                          OR (UPPER(v.winner) = 'B' AND v.persona_b = p.persona)) "
+            "            THEN 1 ELSE 0 END) AS losses "
             "FROM personas p "
             "JOIN persona_votes v ON (v.persona_a = p.persona OR v.persona_b = p.persona) "
             "GROUP BY p.persona"
         ).fetchall()
-    leaderboard = {
-        r["persona"]: {"persona": r["persona"], "wins": int(r["wins"] or 0), "total": int(r["total"] or 0)}
-        for r in rows
-    }
-    return sorted(leaderboard.values(), key=lambda x: x["wins"] / max(x["total"], 1), reverse=True)[:limit]
+    leaderboard = {}
+    for r in rows:
+        wins = int(r["wins"] or 0)
+        losses = int(r["losses"] or 0)
+        ties = int(r["ties"] or 0)
+        total = int(r["total"] or 0)
+        win_rate = round(wins / max(total, 1), 4)
+        leaderboard[r["persona"]] = {
+            "persona": r["persona"],
+            "wins": wins,
+            "losses": losses,
+            "ties": ties,
+            "total": total,
+            "win_rate": win_rate,
+        }
+    return sorted(leaderboard.values(), key=lambda x: x["win_rate"], reverse=True)[:limit]
 
 
 def get_recent_persona_votes(limit: int = 10) -> list:
@@ -3719,13 +3771,25 @@ def get_core_memory_by_id(memory_id: int) -> dict:
     return dict(row) if row else None
 
 
-def get_all_core_memories(limit: int = 100) -> list:
-    """Return all core memories as dicts, ordered by id DESC."""
+def get_all_core_memories(
+    limit: int = 100, offset: int = 0, include_embeddings: bool = False
+) -> list:
+    """Return paginated core memories as dicts, ordered by id DESC.
+
+    Omits ``embedding`` BLOB columns by default unless ``include_embeddings=True``.
+    """
     ensure_tables_exist()
+    effective_limit = 100 if (limit is None or int(limit) <= 0) else int(limit)
+    effective_offset = max(0, int(offset or 0))
+    cols = (
+        "*"
+        if include_embeddings
+        else "id, timestamp, content, node_type, importance_score, tags"
+    )
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT * FROM core_memories ORDER BY id DESC LIMIT ?",
-            (limit,)
+            f"SELECT {cols} FROM core_memories ORDER BY id DESC LIMIT ? OFFSET ?",  # noqa: S608 — column list is a module literal, not user input
+            (effective_limit, effective_offset),
         ).fetchall()
     return [dict(r) for r in rows]
 
@@ -3740,20 +3804,20 @@ def update_entry_content(entry_id: int, new_content: str, source: str = "core") 
     return _uec(entry_id, new_content, source=source)
 
 
-def boost_entry_importance(entry_id: int, increment: int = 1) -> bool:
-    """Increment the importance score of an entry.
+def boost_entry_importance(
+    entry_id: int, increment: int = 1, source: str = "episodic"
+) -> int:
+    """Increment the importance score of an episodic or core entry, clamped to [1, 10].
 
-    Works for both core_memories and episodic_journal.
-    Returns True on success.
+    Args:
+        entry_id: Row ID to update in the target table.
+        increment: Signed delta applied to ``importance_score``.
+        source: ``'episodic'`` (default, ``episodic_journal``) or ``'core'`` (``core_memories``).
+
+    Returns the updated importance score (1..10) on success, or -1 if missing.
     """
-    ensure_tables_exist()
-    with get_conn() as conn:
-        conn.execute(
-            "UPDATE core_memories SET importance_score = MIN(10, importance_score + ?) WHERE id = ?",
-            (increment, entry_id)
-        )
-        conn.commit()
-    return True
+    from vault.core import boost_entry_importance as _bei
+    return _bei(entry_id, increment=increment, source=source)
 
 
 def delete_entry(entry_id: int, source: str = "core") -> bool:
@@ -3762,16 +3826,21 @@ def delete_entry(entry_id: int, source: str = "core") -> bool:
     """
     ensure_tables_exist()
     table = "core_memories" if source == "core" else "episodic_journal"
+    text_col = "content" if source == "core" else "summary"
     with get_conn() as conn:
+        row = conn.execute(
+            f"SELECT {text_col} FROM {table} WHERE id = ?", (entry_id,)  # noqa: S608 — table and column come from literal branches
+        ).fetchone()
+        old_text = row[0] if row else None
+        if source == "core":
+            _fts_sync_core_delete(conn, entry_id, old_content=old_text, commit=False)
+        else:
+            _fts_sync_episodic_delete(conn, entry_id, old_summary=old_text, commit=False)
         if source == "core" and CONFIG.get("graphrag_cascade_cleanup", False):
             conn.execute("DELETE FROM memory_links WHERE source_id = ? OR target_id = ?", (entry_id, entry_id))
             conn.execute("DELETE FROM kg_relationships WHERE source_memory_id = ?", (entry_id,))
-        conn.execute(f"DELETE FROM {table} WHERE id = ?", (entry_id,))
+        conn.execute(f"DELETE FROM {table} WHERE id = ?", (entry_id,))  # noqa: S608 — table comes from a literal branch
         conn.commit()
-        if source == "core":
-            _fts_sync_core_delete(conn, entry_id)
-        else:
-            _fts_sync_episodic_delete(conn, entry_id)
     if source == "core":
         _invalidate_vector_cache()
     auto_checkpoint_wal()
@@ -3791,13 +3860,18 @@ def delete_memory_node(node_id: int) -> bool:
     ensure_tables_exist()
     conn = sqlite3.connect(DB_PATH, timeout=15.0)
     try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        row = conn.execute(
+            "SELECT content FROM core_memories WHERE id = ?", (node_id,)
+        ).fetchone()
+        old_content = row[0] if row else None
+        _fts_sync_core_delete(conn, node_id, old_content=old_content, commit=False)
         conn.execute(
             "DELETE FROM memory_links WHERE source_id = ? OR target_id = ?",
             (node_id, node_id),
         )
         conn.execute("DELETE FROM core_memories WHERE id = ?", (node_id,))
         conn.commit()
-        _fts_sync_core_delete(conn, node_id)
         auto_checkpoint_wal(conn)
     finally:
         conn.close()
@@ -3825,9 +3899,9 @@ def generate_daily_summary(log_callback=None) -> int:
     if not CONFIG.get("daily_summary_llm_enabled", False) and not hasattr(get_provider, "_mock_name"):
         return 0
     ensure_tables_exist()
-    cutoff = (datetime.now() - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+    cutoff = (local_stamp() - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
     with get_conn() as conn:
-            today_start = datetime.now().strftime("%Y-%m-%d")
+            today_start = local_stamp_str("%Y-%m-%d")
             existing = conn.execute(
                 "SELECT COUNT(*) AS c FROM episodic_journal "
                 "WHERE tags LIKE '%daily-summary%' AND timestamp >= ?",
@@ -3907,7 +3981,7 @@ def generate_daily_summary(log_callback=None) -> int:
                         (json.dumps(old_meta), e["id"])
                     )
                     conn.commit()
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 — daily summary metadata write (data-loss warning)
                 logger.warning(f"Daily summary metadata update failed (vault write — possible data loss): {e}")
         if log_callback:
             log_callback(f"Daily summary stored: {summary_text[:100]}...")

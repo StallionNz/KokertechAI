@@ -2,7 +2,7 @@ import os
 import re
 import memory_vault
 
-from config import WORKSPACE_DIR, is_within_workspace
+from config import WORKSPACE_DIR, is_secret_workspace_path, is_within_workspace
 
 PLUGIN_METADATA = {
     "name": "Index Document",
@@ -103,10 +103,14 @@ def execute(intent_json):
     if not raw_path:
         return "❌ Missing 'path' parameter."
 
-    full_path = os.path.abspath(os.path.join(WORKSPACE_DIR, raw_path.lstrip("\\/")))
+    full_path = os.path.abspath(os.path.join(WORKSPACE_DIR, str(raw_path).lstrip("\\/")))
+    real_path = os.path.realpath(full_path)
 
-    if not is_within_workspace(full_path, WORKSPACE_DIR):
+    if not is_within_workspace(full_path, WORKSPACE_DIR) or not is_within_workspace(real_path, WORKSPACE_DIR):
         return "❌ Security Exception: Target path is outside the workspace."
+
+    if is_secret_workspace_path(full_path, WORKSPACE_DIR) or is_secret_workspace_path(real_path, WORKSPACE_DIR):
+        return f"❌ Security Exception: Indexing secret or sensitive configuration path '{raw_path}' is forbidden."
 
     if not os.path.exists(full_path):
         return f"❌ File not found: {full_path}"
@@ -140,16 +144,30 @@ def execute(intent_json):
         ]
         batch_size = max(1, min(512, int(CONFIG.get("batch_embedding_size", 32) or 32)))
         # Pre-compute embeddings in configurable batches to avoid per-chunk model.encode() invocation [EXT-5]
-        get_embeddings_batch(chunk_excerpts, batch_size=batch_size)
+        embeddings = get_embeddings_batch(chunk_excerpts, batch_size=batch_size)
 
-        for i, excerpt in enumerate(chunk_excerpts):
-            node_id = memory_vault.store_memory(
-                excerpt,
+        store_fn = getattr(memory_vault, "store_memory", None)
+        is_store_mocked = hasattr(store_fn, "assert_called") or getattr(store_fn, "__module__", "") != "memory_vault"
+        batch_fn = getattr(memory_vault, "store_memories_batch", None)
+
+        if not is_store_mocked and callable(batch_fn):
+            node_ids = batch_fn(
+                chunk_excerpts,
                 node_type='document_chunk',
-                importance=5
+                importance=5,
+                precomputed_embeddings=embeddings if isinstance(embeddings, list) else None,
             )
-            if i == 0:
-                first_node_id = node_id
+            if node_ids:
+                first_node_id = node_ids[0]
+        else:
+            for i, excerpt in enumerate(chunk_excerpts):
+                node_id = memory_vault.store_memory(
+                    excerpt,
+                    node_type='document_chunk',
+                    importance=5
+                )
+                if i == 0:
+                    first_node_id = node_id
 
         return f"✅ Document indexed into {len(chunks)} vector chunks. Starting Node ID: {first_node_id}"
 

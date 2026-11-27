@@ -73,7 +73,7 @@ class HiveService:
 
         return False, ""
 
-    def execute_hive_flow(
+    def execute_hive_flow(  # noqa: C901 — legacy god-function; decomposition tracked in LINT_DEBT_REPORT_KokertechAI_20261125.md §8
         self,
         goal: str,
         log_callback: Optional[Callable[[str], None]] = None,
@@ -236,10 +236,12 @@ class HiveService:
                 candidates_history = candidates
                 _log("⚖️ [HIVE: AUDITOR] Comparing speculative candidates...")
                 _stream("\n⚖️ *Auditor selecting superior candidate…*\n\n")
+                candidates_block = "\n\n".join(
+                    f"Candidate {idx}:\n{cand}" for idx, cand in enumerate(candidates, 1)
+                )
                 eval_prompt = (
                     f"User Goal:\n{goal}\n\n"
-                    f"Candidate 1:\n{candidates[0]}\n\n"
-                    f"Candidate 2:\n{candidates[1]}\n\n"
+                    f"{candidates_block}\n\n"
                     f"Select the superior candidate that best satisfies zero-trust invariants, "
                     f"clean error handling, and complete functionality. Return ONLY the code of the winning candidate."
                 )

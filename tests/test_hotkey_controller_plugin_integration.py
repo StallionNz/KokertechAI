@@ -21,9 +21,8 @@ NOTE: The original 51 cross-file QApp isolation failures (conftest.py) are now r
 import gc
 import json
 import os
-import sys
 import unittest
-from unittest.mock import patch, MagicMock, call, PropertyMock
+from unittest.mock import patch, MagicMock, call
 
 import pytest
 
@@ -43,11 +42,11 @@ def _safe_close(w):
     try:
         w._suppress_quit = True
         w.close()
-    except Exception:
+    except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
         pass
     try:
         w.deleteLater()
-    except Exception:
+    except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
         pass
     from PyQt6.QtWidgets import QApplication
     app = QApplication.instance()
@@ -693,7 +692,6 @@ class TestConfigModePropagation(unittest.TestCase):
         """
         from config import CONFIG
         # Set up dashboard with real keyboard mock
-        import app_core
         mock_kb = MagicMock()
         with patch("app_hotkeys._get_keyboard_module", return_value=mock_kb):
             window, _ = _create_dashboard_with_mocks()
@@ -739,7 +737,7 @@ class TestDashboardSendPromptPluginDispatch(unittest.TestCase):
                 try:
                     if hasattr(old, 'requestInterruption'):
                         old.requestInterruption()
-                except Exception:
+                except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
                     pass
             setattr(self.window, attr, None)
         self.window._ab_test_running = False
@@ -770,7 +768,6 @@ class TestDashboardSendPromptPluginDispatch(unittest.TestCase):
         a model and hang for 5-15s+). handle_ai_response does not call
         process_input, so the patch does not affect that part of the test.
         """
-        from PyQt6.QtWidgets import QMessageBox
 
         mock_result = {
             "final": "[MOCK] System status check complete.",

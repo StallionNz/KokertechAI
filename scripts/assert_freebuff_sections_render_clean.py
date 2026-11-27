@@ -235,8 +235,8 @@ def main(argv=None):
     argv = argv if argv is not None else sys.argv[1:]
     try:
         sys.stdout.reconfigure(encoding="utf-8")
-        # silent-catch audit: intentional — console reconfigure is best-effort and runs before logging setup.
     except (AttributeError, ValueError):
+        # silent-catch audit: intentional — console reconfigure is best-effort and runs before logging setup.
         pass
     ec, payload = _summary()
     if "--json" in argv:
@@ -265,7 +265,7 @@ def main(argv=None):
     print("  Blockquote break:  " + str(payload["total_blockquote_break_violations"]))
     print("  Bare backslash:    " + str(payload["total_bare_backslash_violations"]))
     print("")
-    for num, ps in payload["per_section"].items():
+    for _num, ps in payload["per_section"].items():
         if ps["pipe_count"] or ps["blockquote_count"] or ps["bare_count"]:
             print(
                 "-- section " + str(ps["num"])

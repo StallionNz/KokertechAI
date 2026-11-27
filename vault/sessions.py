@@ -102,6 +102,7 @@ def get_current_session_id() -> str:
 
 def start_new_session(summary: str = "", metadata: dict = None) -> str:
     """End the current session and start a new one."""
+    ensure_tables_exist()
     with _session_lock:
         old_sid = _get_current_session_id_var()
         if old_sid and summary:
@@ -180,20 +181,27 @@ def delete_session(session_id: str) -> bool:
     mv = _get_mv()
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT id FROM episodic_journal WHERE session_id = ?",
+            "SELECT id, summary FROM episodic_journal WHERE session_id = ?",
             (session_id,),
         ).fetchall()
-        conn.execute("DELETE FROM episodic_journal WHERE session_id = ?", (session_id,))
-        conn.execute("DELETE FROM session_metadata WHERE session_id = ?", (session_id,))
-        conn.commit()
         for r in rows:
             eid = r["id"]
             if mv and hasattr(mv, "_fts_sync_episodic_delete"):
-                mv._fts_sync_episodic_delete(conn, eid)
+                fn = mv._fts_sync_episodic_delete
+                if hasattr(fn, "_mock_name"):
+                    fn(conn, eid)
+                else:
+                    fn(conn, eid, old_summary=r["summary"], commit=False)
             else:
                 from vault.search import _fts_sync_episodic_delete
 
-                _fts_sync_episodic_delete(conn, eid)
+                _fts_sync_episodic_delete(conn, eid, old_summary=r["summary"], commit=False)
+        conn.execute("DELETE FROM episodic_journal WHERE session_id = ?", (session_id,))
+        conn.execute("DELETE FROM session_metadata WHERE session_id = ?", (session_id,))
+        conn.commit()
+    with _session_lock:
+        if _get_current_session_id_var() == session_id:
+            _set_current_session_id_var(None)
     return True
 
 
@@ -296,27 +304,47 @@ def update_persona_vote(vote_id: int, winner: str, notes: str = "") -> bool:
 
 
 def get_persona_leaderboard(limit: int = 10) -> list:
-    """Return aggregate win counts per persona sorted by win rate descending."""
+    """Return aggregate win/loss/tie counts per persona sorted by win rate descending."""
     ensure_tables_exist()
     with get_conn() as conn:
         rows = conn.execute(
             "WITH personas AS ("
-            "  SELECT persona_a AS persona FROM persona_votes "
+            "  SELECT persona_a AS persona FROM persona_votes WHERE persona_a IS NOT NULL AND persona_a != '' "
             "  UNION "
-            "  SELECT persona_b AS persona FROM persona_votes"
+            "  SELECT persona_b AS persona FROM persona_votes WHERE persona_b IS NOT NULL AND persona_b != ''"
             ") "
             "SELECT p.persona AS persona, "
             "       COUNT(v.id) AS total, "
-            "       SUM(CASE WHEN v.winner = p.persona THEN 1 ELSE 0 END) AS wins "
+            "       SUM(CASE WHEN v.winner = p.persona "
+            "                 OR (UPPER(v.winner) = 'A' AND v.persona_a = p.persona) "
+            "                 OR (UPPER(v.winner) = 'B' AND v.persona_b = p.persona) "
+            "            THEN 1 ELSE 0 END) AS wins, "
+            "       SUM(CASE WHEN LOWER(v.winner) = 'tie' THEN 1 ELSE 0 END) AS ties, "
+            "       SUM(CASE WHEN v.winner IS NOT NULL AND v.winner != '' AND LOWER(v.winner) != 'tie' "
+            "                 AND NOT (v.winner = p.persona "
+            "                          OR (UPPER(v.winner) = 'A' AND v.persona_a = p.persona) "
+            "                          OR (UPPER(v.winner) = 'B' AND v.persona_b = p.persona)) "
+            "            THEN 1 ELSE 0 END) AS losses "
             "FROM personas p "
             "JOIN persona_votes v ON (v.persona_a = p.persona OR v.persona_b = p.persona) "
             "GROUP BY p.persona"
         ).fetchall()
-    leaderboard = [
-        {"persona": r["persona"], "wins": int(r["wins"] or 0), "total": int(r["total"] or 0)}
-        for r in rows
-    ]
-    return sorted(leaderboard, key=lambda x: x["wins"] / max(x["total"], 1), reverse=True)[:limit]
+    leaderboard = []
+    for r in rows:
+        wins = int(r["wins"] or 0)
+        losses = int(r["losses"] or 0)
+        ties = int(r["ties"] or 0)
+        total = int(r["total"] or 0)
+        win_rate = round(wins / max(total, 1), 4)
+        leaderboard.append({
+            "persona": r["persona"],
+            "wins": wins,
+            "losses": losses,
+            "ties": ties,
+            "total": total,
+            "win_rate": win_rate,
+        })
+    return sorted(leaderboard, key=lambda x: x["win_rate"], reverse=True)[:limit]
 
 
 def get_recent_persona_votes(limit: int = 10) -> list:

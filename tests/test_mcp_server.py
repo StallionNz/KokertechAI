@@ -1,6 +1,6 @@
 """Unit tests for mcp_server.py."""
-import json, sys, unittest
-from unittest.mock import MagicMock, patch
+import json, unittest
+from unittest.mock import patch
 
 
 class TestPluginToMCPTool(unittest.TestCase):
@@ -89,6 +89,26 @@ class TestHandleCallTool(unittest.TestCase):
             result = handle_call_tool("FAILING", {})
         self.assertTrue(result["isError"])
         self.assertIn("[ERROR] Command failed", result["content"][0]["text"])
+
+    def test_in_band_refusal_returns_is_error(self):
+        """ANTI-FRAGILITY: ❌ refusals and [BLOCKED] denials set isError=True.
+
+        Only [ERROR]/[EXECUTION FATAL ERROR] used to be flagged, so an MCP client
+        was told a workspace-escape refusal succeeded.
+        """
+        from mcp_server import handle_call_tool
+        for refusal in (
+            "❌ Security Exception: Target path is outside the strictly enforced workspace.",
+            "[BLOCKED] Network tool execution requires explicit user authorization in Settings.",
+        ):
+            with self.subTest(refusal=refusal[:20]):
+                with patch("mcp_server.registry") as r:
+                    r.plugins = {"GUARDED": object()}
+                    r.is_enabled.return_value = True
+                    r.execute_command.return_value = refusal
+                    result = handle_call_tool("GUARDED", {})
+                self.assertTrue(result["isError"])
+                self.assertEqual(result["content"][0]["text"], refusal)
 
 class TestHandleJsonRPC(unittest.TestCase):
     def test_parse_error(self):
@@ -180,15 +200,15 @@ class TestParseArgs(unittest.TestCase):
 
     def test_custom_host(self):
         from mcp_server import _parse_args
-        args = _parse_args(["--http", "--host", "0.0.0.0"])
-        self.assertEqual(args["host"], "0.0.0.0")
+        args = _parse_args(["--http", "--host", "0.0.0.0"])  # noqa: S104 — parser test input; no socket is bound
+        self.assertEqual(args["host"], "0.0.0.0")  # noqa: S104 — parser test input; no socket is bound
         self.assertTrue(args["http"])
 
     def test_all_flags(self):
         from mcp_server import _parse_args
-        args = _parse_args(["--http", "--host", "0.0.0.0", "--port", "9090"])
+        args = _parse_args(["--http", "--host", "0.0.0.0", "--port", "9090"])  # noqa: S104 — parser test input; no socket is bound
         self.assertTrue(args["http"])
-        self.assertEqual(args["host"], "0.0.0.0")
+        self.assertEqual(args["host"], "0.0.0.0")  # noqa: S104 — parser test input; no socket is bound
         self.assertEqual(args["port"], 9090)
 
     def test_invalid_port_falls_back_to_default(self):

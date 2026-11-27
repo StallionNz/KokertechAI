@@ -1,6 +1,5 @@
 """Unit tests for doc_pipeline.py (Sprint 4 Stream F)."""
 import unittest
-import sys
 import os
 import tempfile
 from unittest.mock import MagicMock, patch
@@ -114,7 +113,7 @@ class TestProcessBatch(unittest.TestCase):
 
     def setUp(self):
         self.files = []
-        for i, content in enumerate(["Alpha", "Beta", "Gamma"]):
+        for _i, content in enumerate(["Alpha", "Beta", "Gamma"]):
             p = _make_tmp_file(".txt", content)
             self.files.append(p)
 
@@ -251,7 +250,7 @@ class TestPipelineResult(unittest.TestCase):
     def test_defaults(self):
         from doc_pipeline import PipelineResult
         r = PipelineResult(
-            filepath="/tmp/test.txt", status="skipped", file_type="unknown")
+            filepath="docs/test.txt", status="skipped", file_type="unknown")
         self.assertEqual(r.status, "skipped")
         self.assertEqual(r.file_type, "unknown")
         self.assertEqual(r.extracted_text, "")

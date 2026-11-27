@@ -5,8 +5,6 @@ import pytest
 
 from PyQt6.QtWidgets import QPushButton, QLabel
 
-import app_core
-from logging_config import get_logger
 
 # QApplication provided by conftest.py (session-scoped qapp fixture + shared_dashboard)
 
@@ -44,7 +42,7 @@ NOTE: The original 51 cross-file QApp isolation failures (conftest.py) are now r
         # Stop the per-test patch
         try:
             self._refresh_patch.stop()
-        except Exception:
+        except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
             pass
         gc.collect()
 
@@ -368,7 +366,7 @@ NOTE: The original 51 cross-file QApp isolation failures (conftest.py) are now r
 
     def test_sidebar_rebuild_db_vectors_button(self):
         """The REBUILD DB VECTORS sidebar button exists, has a
-        tooltip, and the dashboard exposes run_vault_cleaner."""
+        tooltip, and triggers non-destructive rebuild_db_vectors (not vault_cleaner.run)."""
         btn = None
         for child in self.window.findChildren(QPushButton):
             if child.text().strip() == "REBUILD DB VECTORS":
@@ -378,20 +376,37 @@ NOTE: The original 51 cross-file QApp isolation failures (conftest.py) are now r
         tooltip = btn.toolTip()
         assert tooltip, "Button should have a non-empty tooltip"
         assert "Rebuild" in tooltip, f"Tooltip should mention 'Rebuild', got: {tooltip!r}"
-        # Handler is a direct method reference (clicked.connect(run_vault_cleaner));
-        # verify the method exists and can be called (matching the existing
-        # test pattern in this file -- call the handler directly, not via click)
-        assert hasattr(self.window, "run_vault_cleaner")
-        with patch.object(self.window, "run_vault_cleaner") as m:
-            self.window.run_vault_cleaner()
-        m.assert_called_once()
+        assert hasattr(self.window, "rebuild_db_vectors")
+        import memory_vault
+        import vault_cleaner
+        with patch.object(vault_cleaner, "run") as mock_clean, \
+             patch.object(memory_vault, "rebuild_fts_index") as mock_fts, \
+             patch.object(memory_vault, "_invalidate_vector_cache") as mock_inv, \
+             patch.object(memory_vault, "heal_vector_cache_if_needed") as mock_heal:
+            btn.click()
+        mock_clean.assert_not_called()
+        mock_fts.assert_called_once()
+        mock_inv.assert_called_once()
+        mock_heal.assert_called_once()
+
+    def test_ab_vote_bar_attached_and_chat_block_cap_set(self):
+        assert self.window.ab_vote_bar.parentWidget() is not None
+        assert self.window.chat_display.document().maximumBlockCount() == 2000
+
+    def test_tool_audit_session_journal_and_mcp_tabs_mounted(self):
+        titles = [self.window.tabs.tabText(i) for i in range(self.window.tabs.count())]
+        assert "Tool Audit" in titles
+        assert "Session Journal" in titles
+        assert "MCP Client" in titles
 
     def test_sidebar_tts_test_button(self):
         """The TTS Test sidebar button exists, has a tooltip, and
         calls voice_output.speak("Voice output is working.") when clicked."""
         btn = None
         for child in self.window.findChildren(QPushButton):
-            if child.text().strip() == "Test":
+            if child.objectName() == "SidebarTtsTestBtn" or (
+                child.text().strip() == "Test" and "voice" in child.toolTip().lower()
+            ):
                 btn = child
                 break
         assert btn is not None, "TTS Test button not found in sidebar"

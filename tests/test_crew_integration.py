@@ -5,7 +5,6 @@ Sprint 8: Covers CrewOrchestrator, _get_llm(), is_crewai_available(), run_crew_t
 CrewAI path, SubAgent fallback path, and edge cases.
 """
 
-import sys
 import unittest
 from unittest.mock import patch, MagicMock
 
@@ -251,7 +250,7 @@ class TestRunCrewai(unittest.TestCase):
         orchestrator._available = True
         with patch("crew_integration._get_llm", return_value=MagicMock()):
             with patch("crew_integration.logger"):
-                result = orchestrator._run_crewai(
+                orchestrator._run_crewai(
                     "task", ["NonExistent", "Coder"], "sequential"
                 )
 

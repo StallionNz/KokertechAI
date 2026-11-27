@@ -34,9 +34,7 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
 import threading
-import time
 from typing import Optional
 
 from logging_config import get_logger
@@ -122,6 +120,9 @@ class HistoryService:
 
     def write_summary(self, summary: str) -> None:
         """Persist current compressed_context_summary to disk."""
+        if summary is not None:
+            if not self.compressed_context_summary or not self.compressed_context_summary.endswith(f"- {summary}"):
+                self.compressed_context_summary = str(summary)
         try:
             with open(self.summary_file, "w", encoding="utf-8") as f:
                 f.write(self.compressed_context_summary)
@@ -317,8 +318,9 @@ class HistoryService:
             try:
                 with open(settings_path, "r", encoding="utf-8") as f:
                     cfg = json.load(f)
-                    target_model = cfg.get("model_name", target_model)
-            except (OSError, json.JSONDecodeError, ValueError, KeyError) as e:
+                    if isinstance(cfg, dict):
+                        target_model = cfg.get("model_name", target_model)
+            except (OSError, json.JSONDecodeError, ValueError, KeyError, TypeError) as e:
                 logger.debug(f"app_settings.json read failed in summarize_and_evict (graceful fallback): {e}")
 
         try:
@@ -342,10 +344,10 @@ class HistoryService:
                 return
             summary = result["content"]
             summary = re.sub(
-                r'<(?:thinking|thought)>.*?</(?:thinking|thought)>',
+                r'<(?:think|thinking|thought)>.*?</(?:think|thinking|thought)>',
                 "",
                 summary,
-                flags=re.DOTALL,
+                flags=re.DOTALL | re.IGNORECASE,
             ).strip()
             self.compressed_context_summary += f"\n- {summary}"
             self.write_summary(summary)

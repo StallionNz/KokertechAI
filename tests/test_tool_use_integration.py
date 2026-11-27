@@ -311,7 +311,7 @@ class TestRegistryException:
             mock_registry.execute_command.side_effect = RuntimeError("boom")
 
             agent = ToolUseAgent()
-            result = agent.execute("Search for something")
+            agent.execute("Search for something")
 
         # _run_one_tool catches the RuntimeError and retries 3 times, then
         # returns a formatted error string. The error is injected back into
@@ -345,7 +345,7 @@ class TestToolSchemasPassed:
                    return_value=MOCK_SCHEMAS), \
              patch("plugin_registry.registry"):
             agent = ToolUseAgent()
-            result = agent.execute("Quick question")
+            agent.execute("Quick question")
 
         # Check that tools kwarg was passed
         call_kwargs = provider.chat_completion.call_args[1]

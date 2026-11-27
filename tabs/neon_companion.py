@@ -48,6 +48,7 @@ class NeonCompanionWidget(QWidget):
     activated = pyqtSignal()
     context_requested = pyqtSignal(QPoint)
     roaming_changed = pyqtSignal(bool)
+    hidden_by_user = pyqtSignal()
 
     STATES = ("idle", "working", "attention", "success")
     STATE_COLORS = {
@@ -76,6 +77,7 @@ class NeonCompanionWidget(QWidget):
         super().__init__(parent)
         self.setMinimumSize(220, 240)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName("Kokertech AI Floating Companion")
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self._phase = 0.0
         self._paused = False
@@ -764,6 +766,7 @@ class NeonCompanionWidget(QWidget):
             return
         elif key == Qt.Key.Key_Escape:
             self.hide()
+            self.hidden_by_user.emit()
             event.accept()
             return
         super().keyPressEvent(event)

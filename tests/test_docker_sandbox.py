@@ -4,8 +4,6 @@ Sprint 8: Covers Docker execution, local fallback, timeout, and config.
 """
 
 import pytest
-import os
-import sys
 from unittest.mock import patch, MagicMock
 
 from docker_sandbox import (
@@ -33,6 +31,7 @@ class TestSandboxConfig:
         assert cfg.timeout == DEFAULT_TIMEOUT
         assert cfg.network_disabled is True
         assert cfg.max_output_chars == 10000
+        assert cfg.allow_local_fallback is False
 
     def test_custom_values(self):
         cfg = SandboxConfig(image="python:3.12-slim", memory_limit="512m", timeout=60, network_disabled=False)
@@ -112,16 +111,24 @@ class TestLocalExecution:
 
 
 class TestExecuteCode:
-    def test_local_fallback_when_docker_unavailable(self):
+    def test_fail_closed_by_default_when_docker_unavailable(self):
+        """REGRESSION GUARD (Batch 2B): execute_code fails closed when Docker is unavailable and fallback not opted-in."""
         with patch("docker_sandbox.is_docker_available", return_value=False):
             r = execute_code("print(99)")
+            assert r.exit_code == -1
+            assert r.docker_used is False
+            assert "disabled" in r.error.lower()
+
+    def test_local_fallback_when_docker_unavailable(self):
+        with patch("docker_sandbox.is_docker_available", return_value=False):
+            r = execute_code("print(99)", allow_local_fallback=True)
             assert r.exit_code == 0
             assert "99" in r.stdout
             assert r.docker_used is False
 
     def test_custom_config(self):
         with patch("docker_sandbox.is_docker_available", return_value=False):
-            cfg = SandboxConfig(timeout=5, max_output_chars=100)
+            cfg = SandboxConfig(timeout=5, max_output_chars=100, allow_local_fallback=True)
             r = execute_code("print(2)", config=cfg)
             assert r.exit_code == 0
             assert "2" in r.stdout
@@ -129,13 +136,13 @@ class TestExecuteCode:
     def test_docker_failure_falls_back_to_local(self):
         with patch("docker_sandbox.is_docker_available", return_value=True):
             with patch("docker_sandbox._execute_in_docker", side_effect=RuntimeError("broken")):
-                r = execute_code("print(3)")
+                r = execute_code("print(3)", allow_local_fallback=True)
                 assert r.exit_code == 0
                 assert "3" in r.stdout
 
     def test_duration_ms_populated(self):
         with patch("docker_sandbox.is_docker_available", return_value=False):
-            r = execute_code("print(0)")
+            r = execute_code("print(0)", allow_local_fallback=True)
             assert r.duration_ms >= 0
 
 
@@ -150,7 +157,7 @@ class TestDockerAvailability:
 
     def test_local_fallback_preserves_output(self):
         with patch("docker_sandbox.is_docker_available", return_value=False):
-            r = execute_code("import sys; print(sys.version)")
+            r = execute_code("import sys; print(sys.version)", allow_local_fallback=True)
             assert r.exit_code == 0
             assert len(r.stdout) > 0
             assert r.docker_used is False
@@ -172,7 +179,7 @@ class TestTimeoutBehavior:
         import subprocess as sp
         with patch("docker_sandbox.is_docker_available", return_value=False):
             with patch("docker_sandbox.subprocess.run", side_effect=sp.TimeoutExpired(cmd="python", timeout=1)):
-                r = execute_code("import time; time.sleep(10)")
+                r = execute_code("import time; time.sleep(10)", allow_local_fallback=True)
                 assert r.timed_out is True
                 assert "TIMEOUT:" in r.format_output()
 
@@ -180,18 +187,18 @@ class TestTimeoutBehavior:
 class TestEdgeCases:
     def test_empty_code(self):
         with patch("docker_sandbox.is_docker_available", return_value=False):
-            r = execute_code("")
+            r = execute_code("", allow_local_fallback=True)
             assert r.exit_code == 0
 
     def test_large_output(self):
         with patch("docker_sandbox.is_docker_available", return_value=False):
-            r = execute_code("print(chr(120) * 50000)")
+            r = execute_code("print(chr(120) * 50000)", allow_local_fallback=True)
             assert r.exit_code == 0
             assert len(r.stdout) <= 10050
 
     def test_import_error(self):
         with patch("docker_sandbox.is_docker_available", return_value=False):
-            r = execute_code("import nonexistent_module_xyz")
+            r = execute_code("import nonexistent_module_xyz", allow_local_fallback=True)
             assert r.exit_code != 0
             assert r.success is False
 
@@ -578,3 +585,68 @@ class TestIsDockerAvailableCaching:
             res2 = is_docker_available()
             assert res2 is False
             assert mock_env.call_count == 1
+
+
+class TestDockerHardeningAndAllowlist:
+    """REGRESSION GUARD (Batch 2B): Image allowlist, container hardening flags, and execute_script validation."""
+
+    def test_rejects_untrusted_docker_image_in_execute_code(self):
+        cfg = SandboxConfig(image="evil.registry.io/backdoor:latest", allow_local_fallback=True)
+        with patch("docker_sandbox.is_docker_available", return_value=True):
+            res = execute_code("print(1)", config=cfg)
+        assert res.exit_code == -1
+        assert "allowlist" in res.error.lower()
+        assert res.docker_used is False
+
+    def test_allows_config_custom_docker_sandbox_image(self):
+        from docker_sandbox import is_allowed_docker_image
+        with patch.dict("config.CONFIG", {"docker_sandbox_image": "corp.internal/python:3.12-hardened"}, clear=False):
+            assert is_allowed_docker_image("corp.internal/python:3.12-hardened") is True
+            assert is_allowed_docker_image("attacker.io/evil:latest") is False
+
+    def test_container_run_passes_hardening_flags(self):
+        from docker_sandbox import _execute_in_docker
+        mock_docker_mod = MagicMock()
+        mock_client = MagicMock()
+        mock_container = MagicMock()
+        mock_docker_mod.from_env.return_value = mock_client
+        mock_client.images.get.return_value = MagicMock()
+        mock_client.containers.run.return_value = mock_container
+        mock_container.wait.return_value = {"StatusCode": 0}
+        mock_container.logs.side_effect = [b"ok", b""]
+
+        with patch.dict("sys.modules", {"docker": mock_docker_mod}):
+            res = _execute_in_docker("print('ok')", SandboxConfig())
+
+        assert res.exit_code == 0
+        run_kwargs = mock_client.containers.run.call_args.kwargs
+        assert run_kwargs["cap_drop"] == ["ALL"]
+        assert run_kwargs["security_opt"] == ["no-new-privileges:true"]
+        assert run_kwargs["read_only"] is True
+        assert run_kwargs["pids_limit"] == 64
+        assert run_kwargs["user"] == "65534:65534"
+        assert run_kwargs["tmpfs"] == {"/tmp": "rw,noexec,nosuid,size=64m"}  # noqa: S108
+
+    def test_execute_script_plugin_blocks_untrusted_image(self):
+        import plugins.execute_script as es
+        out = es.execute({"content": "print(1)", "image": "attacker.io/rootkit:latest"})
+        assert "Security Exception" in out
+        assert "allowlist" in out.lower()
+
+    def test_execute_script_plugin_resolves_bundled_plugins_dir(self, tmp_path):
+        import plugins.execute_script as es
+        bundled_dir = tmp_path / "bundled_plugins"
+        bundled_dir.mkdir()
+        sample_script = bundled_dir / "hello_bundled.py"
+        sample_script.write_text("print('bundled ok')\n", encoding="utf-8")
+
+        mock_svc = MagicMock()
+        mock_svc.execute_python_script.return_value = MagicMock(
+            status="success", ok=True, stdout="bundled ok", stderr="", error_message=None
+        )
+        with patch("config._resolve_bundled_dir", return_value=str(bundled_dir)) as mock_res, \
+             patch("services.registry.get_services", return_value={"tool_execution_service": mock_svc}):
+            out = es.execute({"filename": "hello_bundled.py"})
+        mock_res.assert_called_with("plugins")
+        assert "bundled ok" in out
+

@@ -2,10 +2,10 @@
 
 import json
 import os
-import sys
+import shutil
 import tempfile
 import unittest
-from unittest.mock import patch, MagicMock, PropertyMock
+from unittest.mock import patch, MagicMock
 
 # QApplication provided by conftest.py (session-scoped qapp fixture)
 
@@ -25,38 +25,38 @@ class TestIsFirstRun(unittest.TestCase):
     @patch("os.path.exists", return_value=True)
     def test_returns_true_when_flag_missing(self, mock_exists):
         from onboarding_wizard import is_first_run
-        tmp = tempfile.mktemp(suffix=".json")
+        tmp = os.path.join(tempfile.mkdtemp(), "settings.json")
         try:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"some_other_key": True}, f)
             with patch("onboarding_wizard.SETTINGS_PATH", tmp):
                 self.assertTrue(is_first_run())
         finally:
-            os.remove(tmp)
+            shutil.rmtree(os.path.dirname(tmp), ignore_errors=True)
 
     @patch("os.path.exists", return_value=True)
     def test_returns_false_when_flag_present(self, mock_exists):
         from onboarding_wizard import is_first_run
-        tmp = tempfile.mktemp(suffix=".json")
+        tmp = os.path.join(tempfile.mkdtemp(), "settings.json")
         try:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"onboarding_complete": True}, f)
             with patch("onboarding_wizard.SETTINGS_PATH", tmp):
                 self.assertFalse(is_first_run())
         finally:
-            os.remove(tmp)
+            shutil.rmtree(os.path.dirname(tmp), ignore_errors=True)
 
     @patch("os.path.exists", return_value=True)
     def test_returns_true_on_corrupt_json(self, mock_exists):
         from onboarding_wizard import is_first_run
-        tmp = tempfile.mktemp(suffix=".json")
+        tmp = os.path.join(tempfile.mkdtemp(), "settings.json")
         try:
             with open(tmp, "w", encoding="utf-8") as f:
                 f.write("{corrupt json")
             with patch("onboarding_wizard.SETTINGS_PATH", tmp):
                 self.assertTrue(is_first_run())
         finally:
-            os.remove(tmp)
+            shutil.rmtree(os.path.dirname(tmp), ignore_errors=True)
 
 # =============================================================================
 # Tests - mark_onboarding_complete
@@ -67,7 +67,7 @@ class TestMarkOnboardingComplete(unittest.TestCase):
 
     def test_creates_file_with_flag(self):
         from onboarding_wizard import mark_onboarding_complete
-        tmp = tempfile.mktemp(suffix=".json")
+        tmp = os.path.join(tempfile.mkdtemp(), "settings.json")
         try:
             with patch("onboarding_wizard.SETTINGS_PATH", tmp):
                 with patch("os.path.exists", return_value=False):
@@ -76,12 +76,11 @@ class TestMarkOnboardingComplete(unittest.TestCase):
                 data = json.load(f)
             self.assertTrue(data.get("onboarding_complete"))
         finally:
-            if os.path.exists(tmp):
-                os.remove(tmp)
+            shutil.rmtree(os.path.dirname(tmp), ignore_errors=True)
 
     def test_updates_existing_file(self):
         from onboarding_wizard import mark_onboarding_complete
-        tmp = tempfile.mktemp(suffix=".json")
+        tmp = os.path.join(tempfile.mkdtemp(), "settings.json")
         try:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"existing": "value"}, f)
@@ -93,8 +92,7 @@ class TestMarkOnboardingComplete(unittest.TestCase):
             self.assertTrue(data.get("onboarding_complete"))
             self.assertEqual(data.get("existing"), "value")
         finally:
-            if os.path.exists(tmp):
-                os.remove(tmp)
+            shutil.rmtree(os.path.dirname(tmp), ignore_errors=True)
 
     def test_handles_exception_gracefully(self):
         from onboarding_wizard import mark_onboarding_complete
@@ -159,7 +157,7 @@ class TestWelcomePage(unittest.TestCase):
 
     def test_init_creates_welcome_label(self):
         from onboarding_wizard import WelcomePage
-        page = WelcomePage()
+        WelcomePage()
         from onboarding_wizard import QLabel
         self.assertGreaterEqual(QLabel.call_count, 2)
         calls = QLabel.call_args_list
@@ -649,7 +647,7 @@ class TestOnboardingWizard(unittest.TestCase):
         self.wizard.apikey_page.name_input.text.return_value.strip.return_value = "Jacques"
         self.wizard.apikey_page.tone_combo.currentText.return_value = "Direct, blunt, and conversational"
         self.wizard.tts_page.tts_enabled.isChecked.return_value = True
-        with patch.object(self.wizard, "_save_settings") as mock_save:
+        with patch.object(self.wizard, "_save_settings"):
             with patch("onboarding_wizard.mark_onboarding_complete"):
                 self.wizard.accept()
         from config import IDENTITY_CONFIG
@@ -660,7 +658,7 @@ class TestOnboardingWizard(unittest.TestCase):
         self.wizard.provider_page.provider_combo.currentData.return_value = "local_llm"
         self.wizard.apikey_page.name_input.text.return_value.strip.return_value = ""
         self.wizard.tts_page.tts_enabled.isChecked.return_value = False
-        with patch.object(self.wizard, "_save_settings") as mock_save:
+        with patch.object(self.wizard, "_save_settings"):
             with patch("onboarding_wizard.mark_onboarding_complete"):
                 self.wizard.accept()
         from config import CONFIG
@@ -736,6 +734,15 @@ class TestOnboardingWizard(unittest.TestCase):
         with patch("onboarding_wizard.save_settings", side_effect=PermissionError("denied")):
             with patch("onboarding_wizard.save_identity"):
                 self.wizard._save_settings()
+
+    def test_save_settings_warns_when_a_write_returns_false(self):
+        """False is a failure, not a quiet success: the user would re-answer
+        the wizard next launch, so it must leave a breadcrumb."""
+        with patch("onboarding_wizard.save_settings", return_value=False), \
+             patch("onboarding_wizard.save_identity", return_value=True), \
+             patch("onboarding_wizard.logger") as mock_logger:
+            self.wizard._save_settings()
+        mock_logger.warning.assert_called_once()
 
 if __name__ == "__main__":
     unittest.main()

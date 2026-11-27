@@ -3,7 +3,8 @@
 download_starter_model.py — Starter Model Downloader for KokertechAI.
 
 Downloads tested, public GGUF models directly into models/ with no
-Hugging Face token required.
+Hugging Face token required, and verifies exact byte length + SHA-256
+digest before saving.
 
 Usage:
     python scripts/download_starter_model.py
@@ -12,17 +13,18 @@ Usage:
     python scripts/download_starter_model.py --model standard
 """
 
+import argparse
+import hashlib
 import os
 import sys
 import time
-import argparse
-import urllib.request
 import urllib.error
+import urllib.request
 
 # Resolve models directory relative to repository root
 WORKSPACE_DIR = os.environ.get(
     "KOKERTECH_WORKSPACE_DIR",
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
 )
 MODIFIED_MODELS_DIR = os.path.join(WORKSPACE_DIR, "models")
 
@@ -32,22 +34,28 @@ MODELS = {
         "label": "Qwen 2.5 0.5B Instruct (Compact - 468 MB)",
         "url": "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf",
         "size_mb": 468,
-        "desc": "Ultra-fast, runs on any CPU, ideal for quick testing & background workers."
+        "size_bytes": 491400032,
+        "sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+        "desc": "Ultra-fast, runs on any CPU, ideal for quick testing & background workers.",
     },
     "balanced": {
         "name": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
         "label": "Qwen 2.5 1.5B Instruct (Balanced - 1.0 GB)",
         "url": "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
         "size_mb": 1065,
-        "desc": "Great balance of reasoning speed and accuracy."
+        "size_bytes": 1117320736,
+        "sha256": "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e",
+        "desc": "Great balance of reasoning speed and accuracy.",
     },
     "standard": {
         "name": "qwen2.5-3b-instruct-q4_k_m.gguf",
         "label": "Qwen 2.5 3B Instruct (Recommended - 2.0 GB)",
         "url": "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf",
         "size_mb": 2007,
-        "desc": "High intelligence, recommended for general chat and tool-calling."
-    }
+        "size_bytes": 2104932768,
+        "sha256": "626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d",
+        "desc": "High intelligence, recommended for general chat and tool-calling.",
+    },
 }
 
 
@@ -60,10 +68,27 @@ def format_bytes(num_bytes: int) -> str:
     return f"{num_bytes:.1f} TB"
 
 
-def download_with_progress(url: str, dest_path: str) -> bool:
-    """Download file from url to dest_path with progress display."""
+def _cleanup_tmp(tmp_path: str) -> None:
+    if os.path.exists(tmp_path):
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+def download_with_progress(
+    url: str,
+    dest_path: str,
+    expected_sha256: str = "",
+    expected_size: int = 0,
+) -> bool:
+    """Download file from url to dest_path, verifying size and SHA-256 before promoting."""
+    if not expected_sha256:
+        print("\nERROR: Refusing unverified download: no expected SHA-256 digest configured.")
+        return False
+
     tmp_path = dest_path + ".downloading"
-    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
 
     if not url.startswith(("http://", "https://")):
         print(f"\nERROR: Unsupported URL scheme: {url}")
@@ -73,9 +98,10 @@ def download_with_progress(url: str, dest_path: str) -> bool:
     req = urllib.request.Request(url, headers=headers)  # noqa: S310
 
     print(f"\nConnecting to: {url}")
+    hasher = hashlib.sha256()
     try:
         with urllib.request.urlopen(req, timeout=30) as response:  # noqa: S310
-            total_size = int(response.headers.get("content-length", 0))
+            total_size = int(response.headers.get("content-length", 0) or expected_size or 0)
             downloaded = 0
             start_time = time.time()
             chunk_size = 1024 * 1024  # 1MB chunks
@@ -90,6 +116,7 @@ def download_with_progress(url: str, dest_path: str) -> bool:
                     if not chunk:
                         break
                     out_file.write(chunk)
+                    hasher.update(chunk)
                     downloaded += len(chunk)
 
                     elapsed = time.time() - start_time
@@ -109,28 +136,39 @@ def download_with_progress(url: str, dest_path: str) -> bool:
                     sys.stdout.write(status)
                     sys.stdout.flush()
 
-        print("\n\nFinalizing...")
+        print("\n\nVerifying SHA-256 checksum...")
+        if expected_size and downloaded != expected_size:
+            print(
+                f"ERROR: Offline checksum/length verification failed: expected {expected_size} bytes, "
+                f"got {downloaded} bytes. Aborting and deleting partial file."
+            )
+            _cleanup_tmp(tmp_path)
+            return False
+
+        actual_sha256 = hasher.hexdigest().lower()
+        if actual_sha256 != expected_sha256.lower():
+            print(
+                f"ERROR: Offline SHA-256 verification failed!\n"
+                f"  Expected: {expected_sha256.lower()}\n"
+                f"  Actual:   {actual_sha256}\n"
+                "  The downloaded model artifact was rejected and deleted."
+            )
+            _cleanup_tmp(tmp_path)
+            return False
+
         if os.path.exists(dest_path):
             os.remove(dest_path)
         os.replace(tmp_path, dest_path)
-        print(f"SUCCESS: Model saved to {dest_path}")
+        print(f"SUCCESS: Verified model (sha256={actual_sha256[:12]}...) saved to {dest_path}")
         return True
 
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         print(f"\nERROR: Download failed: {e}")
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+        _cleanup_tmp(tmp_path)
         return False
     except KeyboardInterrupt:
         print("\n\nDownload aborted by user.")
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+        _cleanup_tmp(tmp_path)
         return False
 
 
@@ -139,12 +177,12 @@ def main():
     parser.add_argument(
         "--model",
         choices=["compact", "balanced", "standard"],
-        help="Model tier to download (compact, balanced, or standard)"
+        help="Model tier to download (compact, balanced, or standard)",
     )
     parser.add_argument(
         "--dest",
         default=MODIFIED_MODELS_DIR,
-        help="Destination directory for models (default: models/)"
+        help="Destination directory for models (default: models/)",
     )
     args = parser.parse_args()
 
@@ -182,7 +220,12 @@ def main():
             print("Skipped download.")
             return 0
 
-    success = download_with_progress(model_info["url"], target_file)
+    success = download_with_progress(
+        model_info["url"],
+        target_file,
+        expected_sha256=model_info["sha256"],
+        expected_size=model_info["size_bytes"],
+    )
     if success:
         print("\nNext step:")
         print("  Launch KokertechAI (kokertechai gui) and select this model in Settings -> Apply!")

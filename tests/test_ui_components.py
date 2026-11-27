@@ -336,10 +336,23 @@ class TestClusterRegionItem(unittest.TestCase):
             if self.scene.views():
                 painter.begin(self.scene.views()[0].viewport())
                 item.paint(painter, QStyleOptionGraphicsItem(), None)
-        except (RuntimeError, Exception):
+        except (RuntimeError, Exception):  # noqa: S110 — cleanup is best-effort; the assertions are the check
             pass
         finally:
             painter.end()
+
+    def test_dblclick_callback_clearing_scene_does_not_crash(self):
+        """REGRESSION GUARD: _toggle_cluster calls scene.clear() inside mouseDoubleClickEvent,
+        destroying the ClusterRegionItem C++ object before super().mouseDoubleClickEvent runs."""
+        from ui_components import ClusterRegionItem
+        toggled = []
+        item = ClusterRegionItem(
+            0, 0, 100, 50, "#EF4444", type_name="fact", count=5,
+            click_callback=lambda t: (toggled.append(t), self.scene.clear()),
+        )
+        self.scene.addItem(item)
+        item.mouseDoubleClickEvent(None)
+        assert toggled == ["fact"]
 
 if __name__ == "__main__":
     unittest.main()

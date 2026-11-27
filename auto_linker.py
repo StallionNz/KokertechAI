@@ -5,8 +5,6 @@ Sprint 4 Stream E: computes cosine similarity between all disconnected node pair
 using sentence-transformers embeddings and suggests links above a threshold.
 """
 
-import json
-import os
 import sqlite3
 from datetime import datetime, timezone
 from typing import List, Dict, Tuple, Any, Callable, Optional
@@ -136,7 +134,7 @@ def suggest_links(
     # Get sentence-transformer model
     try:
         model = memory_vault._get_model()
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — embedding model load fallback (logged)
         logger.warning(f"Failed to load embedding model in auto_linker: {e}")
         return []
 
@@ -149,41 +147,71 @@ def suggest_links(
     try:
         import numpy as np
         embeddings = model.encode(texts)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — embedding encode fallback (logged)
         logger.warning(f"Failed to encode texts in auto_linker: {e}")
         return []
 
     results = []
-    for i in range(len(valid_ids)):
-        if check_interrupted and check_interrupted():
-            logger.debug("suggest_links interrupted during outer pairwise loop [ENH-22]")
-            return []
-        for j in range(i + 1, len(valid_ids)):
-            if check_interrupted and (j % 20 == 0) and check_interrupted():
-                logger.debug("suggest_links interrupted during inner pairwise loop [ENH-22]")
+    n_valid = len(valid_ids)
+    try:
+        arr = np.asarray(embeddings, dtype=np.float64)
+        if arr.ndim == 2 and arr.shape[0] == n_valid:
+            norms = np.linalg.norm(arr, axis=1, keepdims=True)
+            safe_norms = np.where(norms == 0, 1.0, norms)
+            normed = np.where(norms == 0, 0.0, arr / safe_norms)
+            sim_matrix = normed @ normed.T
+            for i in range(n_valid):
+                if check_interrupted and check_interrupted():
+                    logger.debug("suggest_links interrupted during outer pairwise loop [ENH-22]")
+                    return []
+                row_sims = sim_matrix[i]
+                for j in range(i + 1, n_valid):
+                    if check_interrupted and (j % 20 == 0) and check_interrupted():
+                        logger.debug("suggest_links interrupted during inner pairwise loop [ENH-22]")
+                        return []
+                    score = float(row_sims[j])
+                    if score < threshold:
+                        continue
+                    pair = (valid_ids[i], valid_ids[j])
+                    rev_pair = (valid_ids[j], valid_ids[i])
+                    if pair in linked or rev_pair in linked:
+                        continue
+                    results.append({
+                        "source_id": valid_ids[i],
+                        "source_content": content.get(valid_ids[i], ""),
+                        "target_id": valid_ids[j],
+                        "target_content": content.get(valid_ids[j], ""),
+                        "score": round(score, 4),
+                    })
+        else:
+            raise ValueError("Non-2D embeddings array")
+    except (ValueError, TypeError):
+        for i in range(n_valid):
+            if check_interrupted and check_interrupted():
+                logger.debug("suggest_links interrupted during outer pairwise loop [ENH-22]")
                 return []
-            pair = (valid_ids[i], valid_ids[j])
-            rev_pair = (valid_ids[j], valid_ids[i])
-            if pair in linked or rev_pair in linked:
-                continue
-            # Cosine similarity
             a = embeddings[i]
-            b = embeddings[j]
-            dot = float(np.dot(a, b))
             norm_a = float(np.linalg.norm(a))
-            norm_b = float(np.linalg.norm(b))
-            if norm_a == 0 or norm_b == 0:
-                score = 0.0
-            else:
-                score = dot / (norm_a * norm_b)
-            if score >= threshold:
-                results.append({
-                    "source_id": valid_ids[i],
-                    "source_content": content.get(valid_ids[i], ""),
-                    "target_id": valid_ids[j],
-                    "target_content": content.get(valid_ids[j], ""),
-                    "score": round(float(score), 4),
-                })
+            for j in range(i + 1, n_valid):
+                if check_interrupted and (j % 20 == 0) and check_interrupted():
+                    logger.debug("suggest_links interrupted during inner pairwise loop [ENH-22]")
+                    return []
+                pair = (valid_ids[i], valid_ids[j])
+                rev_pair = (valid_ids[j], valid_ids[i])
+                if pair in linked or rev_pair in linked:
+                    continue
+                b = embeddings[j]
+                dot = float(np.dot(a, b))
+                norm_b = float(np.linalg.norm(b))
+                score = 0.0 if (norm_a == 0 or norm_b == 0) else (dot / (norm_a * norm_b))
+                if score >= threshold:
+                    results.append({
+                        "source_id": valid_ids[i],
+                        "source_content": content.get(valid_ids[i], ""),
+                        "target_id": valid_ids[j],
+                        "target_content": content.get(valid_ids[j], ""),
+                        "score": round(float(score), 4),
+                    })
 
     # Sort by score descending, limit
     results.sort(key=lambda r: r["score"], reverse=True)

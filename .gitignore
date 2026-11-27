@@ -146,6 +146,9 @@ tools/
 # --- Local scan artifacts (Project X-Ray) ---
 /_xray_scan/
 /SCAN_REPORT_*.md
+/SCAN_REPORT_*.sarif
+*.sarif
 /_audit/
 /AUDIT_*.md
+/IMPROVEMENT_ADVISOR_*.md
 

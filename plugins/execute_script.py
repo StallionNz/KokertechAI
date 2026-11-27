@@ -31,13 +31,57 @@ SCHEMA = {
 }
 
 
+def _resolve_sandbox_request(intent_json, default_sandbox: bool) -> tuple[bool, bool, str | None]:
+    """Return ``(use_sandbox, explicitly_requested, error)`` for an intent payload.
+
+    ``sandbox: false`` is forbidden outright. ``sandbox: true`` makes the Docker
+    sandbox mandatory; an omitted value keeps the configured default.
+    """
+    raw = intent_json.get("sandbox")
+    if isinstance(raw, str):
+        raw = raw.strip().lower()
+    if raw is False or raw in ("false", "0", "no"):
+        return False, False, (
+            "❌ Security Exception: Disabling execution sandbox via 'sandbox=false' is forbidden."
+        )
+    explicit = raw is True or raw in ("true", "1", "yes")
+    return bool(default_sandbox or explicit), explicit, None
+
+
+def _default_sandbox_enabled() -> bool:
+    """Resolve the configured default for ``sandbox`` (Docker preferred, local fallback)."""
+    if not isinstance(CONFIG, dict):
+        return True
+    docker_enabled = CONFIG.get("docker_sandbox_enabled")
+    prefer_docker = CONFIG.get("sandbox_prefer_docker")
+    tool_sandbox = CONFIG.get("tool_sandbox_enabled", True)
+    if docker_enabled is None and prefer_docker is None:
+        return bool(tool_sandbox)
+    if prefer_docker is not None and docker_enabled is not None:
+        return bool(docker_enabled) or bool(prefer_docker)
+    if docker_enabled is not None:
+        return bool(docker_enabled)
+    return bool(prefer_docker)
+
+
+def _docker_sandbox_ready() -> bool:
+    """True only when Docker sandboxing is enabled and the daemon answers."""
+    try:
+        from docker_sandbox import is_docker_available
+        return bool(CONFIG.get("docker_sandbox_enabled", False)) and is_docker_available()
+    except (ImportError, OSError, RuntimeError):
+        return False
+
+
 def execute(intent_json):
     """Execute a Python script, optionally using Docker sandbox.
 
     intent_json keys:
         filename  – target script name (default: temp_script.py)
         content   – Python source code to execute (also accepts 'script', 'code', 'source', 'body', 'python')
-        sandbox   – bool; if True, run in Docker sandbox (default: False)
+        sandbox   – bool; if True, Docker sandbox is mandatory: when Docker or the
+                    tool-execution service is unavailable the call is refused
+                    rather than falling back to unsandboxed local execution
         timeout   – int; max seconds (default: 30)
         image     – str; Docker image (default: python:3.11-slim)
     """
@@ -60,24 +104,54 @@ def execute(intent_json):
         or intent_json.get("python")
         or ""
     )
-    default_sandbox = bool(CONFIG.get("sandbox_prefer_docker", False)) if isinstance(CONFIG, dict) else False
-    use_sandbox = intent_json.get("sandbox", default_sandbox)
-    timeout = intent_json.get("timeout", 30)
-    image = intent_json.get("image", "python:3.11-slim")
+    default_timeout = int(CONFIG.get("tool_sandbox_timeout_s", 30)) if isinstance(CONFIG, dict) else 30
+    default_sandbox = _default_sandbox_enabled()
+
+    use_sandbox, sandbox_explicitly_requested, sandbox_error = _resolve_sandbox_request(
+        intent_json, default_sandbox
+    )
+    if sandbox_error:
+        return sandbox_error
+    timeout = intent_json.get("timeout", default_timeout)
+    default_image = (
+        CONFIG.get("docker_sandbox_image", "python:3.11-slim")
+        if isinstance(CONFIG, dict)
+        else "python:3.11-slim"
+    ) or "python:3.11-slim"
+    raw_image = intent_json.get("image")
+    image = default_image if raw_image is None else str(raw_image).strip()
+    from docker_sandbox import is_allowed_docker_image
+    if not is_allowed_docker_image(image):
+        return (
+            f"❌ Security Exception: Docker image '{image}' is not in the allowed sandbox image allowlist."
+        )
+
+    # Fail closed BEFORE any code runs when the caller asked for the sandbox.
+    # The tool-execution service silently falls back to a local subprocess when
+    # Docker is disabled or its daemon is down, so an explicit ``sandbox: true``
+    # has to be verified here; checking the result afterwards would be too late.
+    if sandbox_explicitly_requested and not _docker_sandbox_ready():
+        return "❌ Sandbox unavailable; refusing to execute unsandboxed."
 
     # If code_content is empty, check if filename/path points to an existing file
     if not code_content and (intent_json.get("filename") or intent_json.get("path") or intent_json.get("file")):
         target = intent_json.get("filename") or intent_json.get("path") or intent_json.get("file")
-        # Every candidate must stay inside the workspace. An absolute or
-        # parent-directory target used to be opened here and then executed by
-        # this plugin, which made the file lookup itself a sandbox hole.
-        candidate_paths = [
-            os.path.join(WORKSPACE_DIR, target),
-            os.path.join(WORKSPACE_DIR, "scripts", target),
-            os.path.join(WORKSPACE_DIR, "plugins", target),
+        # Every candidate must stay inside the workspace (or the bundled plugins
+        # directory for frozen PyInstaller builds). An absolute or parent-directory
+        # target used to be opened here and then executed by this plugin, which
+        # made the file lookup itself a sandbox hole.
+        from config import _resolve_bundled_dir, is_secret_workspace_path
+        bundled_plugins_dir = _resolve_bundled_dir("plugins")
+        candidate_pairs = [
+            (os.path.join(WORKSPACE_DIR, target), WORKSPACE_DIR),
+            (os.path.join(WORKSPACE_DIR, "scripts", target), WORKSPACE_DIR),
+            (os.path.join(bundled_plugins_dir, target), bundled_plugins_dir),
         ]
-        for cp in candidate_paths:
-            if not is_within_workspace(cp, WORKSPACE_DIR):
+        for cp, root_dir in candidate_pairs:
+            real_cp = os.path.realpath(cp)
+            if not is_within_workspace(cp, root_dir) or not is_within_workspace(real_cp, root_dir):
+                continue
+            if is_secret_workspace_path(cp, root_dir) or is_secret_workspace_path(real_cp, root_dir):
                 continue
             if os.path.isfile(cp):
                 try:
@@ -123,6 +197,8 @@ def execute(intent_json):
             return f"[EXECUTION COMPLETE]\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
     except (ImportError, KeyError, RuntimeError, OSError, ValueError, AttributeError):
         # Graceful fallback: local execution if tool_execution_service unavailable
+        if sandbox_explicitly_requested:
+            return "❌ Sandbox unavailable; refusing to execute unsandboxed."
         pass
 
     # --- Local path fallback ------------------------------------------
@@ -134,9 +210,10 @@ def execute(intent_json):
             return f"❌ Script blocked by security policy: {reason}"
     except ValueError as e:
         return f"❌ Script blocked by security policy: {e}"
-    except (ImportError, AttributeError):
-        # graceful fallback: allow local execution if CommandPolicyGuard is unavailable
-        pass
+    except (ImportError, AttributeError) as e:
+        # Fail closed: a missing security module must never mean "run it anyway".
+        logger.warning(f"CommandPolicyGuard unavailable; refusing local execution: {e}")
+        return "❌ Security Exception: command policy guard unavailable; refusing to execute unscreened code."
 
     scratch_dir = os.path.join(WORKSPACE_DIR, "_scratch")
     os.makedirs(scratch_dir, exist_ok=True)

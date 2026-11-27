@@ -1,5 +1,9 @@
 import memory_vault
 
+from logging_config import get_logger
+
+logger = get_logger(name="SemanticSearch")
+
 PLUGIN_METADATA = {
     "name": "Semantic Search",
     "description": "Searches the vector memory vault for semantically similar memories to a query",
@@ -35,5 +39,6 @@ def execute(intent_json):
             output.append(f"[Node ID: {node_id} | Type: {node_type} | Match: {score:.2f}]\n{content}\n")
 
         return "\n".join(output)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — semantic search boundary returned to caller
+        logger.warning(f"Semantic search failed: {e}", exc_info=True)
         return f"❌ Semantic search failed: {str(e)}"

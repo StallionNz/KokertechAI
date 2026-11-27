@@ -244,7 +244,8 @@ try:
         result8 is not None,
         f"100K chars processed without crash (response: {text8!r})",
     )
-except Exception as e:
+except Exception as e:  # noqa: BLE001 — smoke harness: failures are collected into the report, not raised
+    # silent-catch audit: intentional — the exception is folded into the smoke report below.
     msg = str(e)[:100]
     s8_ok += check(
         "overflow" in msg.lower() or "budget" in msg.lower(),
@@ -254,13 +255,26 @@ except Exception as e:
 stage_done("Overflow guard", t0, s8_total, s8_ok)
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  STAGE 9 — Memory vault
+#  STAGE 9 — Memory vault (isolated temp vault to protect production DB)
 # ═══════════════════════════════════════════════════════════════════════════
 t0 = stage_header("Memory vault")
 s9_ok = 0
 s9_total = 3
 
-# Restore the real store_memory for this stage
+import shutil as _shutil
+import tempfile as _tempfile
+import vault.db as _vault_db
+
+# Restore the real store_memory inside an isolated temp vault directory
+_smoke_tmp_dir = _tempfile.mkdtemp(prefix="kokertech_smoke_vault_")
+_orig_mv_db_path = memory_vault.DB_PATH
+_orig_vdb_db_path = _vault_db.DB_PATH
+_orig_mv_init = getattr(memory_vault, "_db_initialized", False)
+memory_vault._clear_connection_pool()
+_smoke_db_path = os.path.join(_smoke_tmp_dir, "smoke_vault.db")
+memory_vault.DB_PATH = _smoke_db_path
+_vault_db.DB_PATH = _smoke_db_path
+_vault_db.set_db_initialized(False)
 memory_vault.store_memory = _original_store_memory
 
 try:
@@ -278,6 +292,11 @@ try:
     s9_ok += check(isinstance(mid, int), f"memory_id={mid}")
 finally:
     memory_vault.store_memory = lambda *a, **kw: None
+    memory_vault._clear_connection_pool()
+    memory_vault.DB_PATH = _orig_mv_db_path
+    _vault_db.DB_PATH = _orig_vdb_db_path
+    _vault_db.set_db_initialized(_orig_mv_init)
+    _shutil.rmtree(_smoke_tmp_dir, ignore_errors=True)
 
 stage_done("Memory vault", t0, s9_total, s9_ok)
 

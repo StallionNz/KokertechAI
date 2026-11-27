@@ -160,5 +160,98 @@ class TestGraphRAGCascadeCleanup(unittest.TestCase):
         self.assertEqual(len(link_rows), 0)
 
 
+class TestBoostEntryImportance(unittest.TestCase):
+    """ANTI-FRAGILITY: boost_entry_importance targets the right table, clamps [1,10], and returns int."""
+
+    def test_boost_episodic_default_mutates_episodic_only_and_returns_int(self):
+        """Default source='episodic' updates episodic_journal (not core_memories) and returns int score."""
+        from vault.db import ensure_tables_exist, get_conn
+        import memory_vault
+
+        ensure_tables_exist()
+        with get_conn() as conn:
+            core_id = conn.execute(
+                "INSERT INTO core_memories (content, node_type, importance_score) VALUES ('core row', 'fact', 5)"
+            ).lastrowid
+            ep_id = conn.execute(
+                "INSERT INTO episodic_journal (session_id, summary, importance_score) VALUES ('s1', 'ep row', 5)"
+            ).lastrowid
+            conn.commit()
+
+        new_score = vc.boost_entry_importance(ep_id, increment=2)
+        self.assertIs(type(new_score), int)
+        self.assertEqual(new_score, 7)
+
+        # Also verify memory_vault delegation behaves identically
+        new_score2 = memory_vault.boost_entry_importance(ep_id, increment=1)
+        self.assertIs(type(new_score2), int)
+        self.assertEqual(new_score2, 8)
+
+        with get_conn() as conn:
+            ep_row = conn.execute(
+                "SELECT importance_score FROM episodic_journal WHERE id = ?", (ep_id,)
+            ).fetchone()
+            core_row = conn.execute(
+                "SELECT importance_score FROM core_memories WHERE id = ?", (core_id,)
+            ).fetchone()
+        self.assertEqual(ep_row[0], 8)
+        self.assertEqual(core_row[0], 5)
+
+    def test_boost_core_source_mutates_core_only(self):
+        """Explicit source='core' updates core_memories without touching episodic_journal."""
+        from vault.db import ensure_tables_exist, get_conn
+
+        ensure_tables_exist()
+        with get_conn() as conn:
+            core_id = conn.execute(
+                "INSERT INTO core_memories (content, node_type, importance_score) VALUES ('core row', 'fact', 4)"
+            ).lastrowid
+            ep_id = conn.execute(
+                "INSERT INTO episodic_journal (session_id, summary, importance_score) VALUES ('s1', 'ep row', 4)"
+            ).lastrowid
+            conn.commit()
+
+        new_score = vc.boost_entry_importance(core_id, increment=3, source="core")
+        self.assertIs(type(new_score), int)
+        self.assertEqual(new_score, 7)
+
+        with get_conn() as conn:
+            core_row = conn.execute(
+                "SELECT importance_score FROM core_memories WHERE id = ?", (core_id,)
+            ).fetchone()
+            ep_row = conn.execute(
+                "SELECT importance_score FROM episodic_journal WHERE id = ?", (ep_id,)
+            ).fetchone()
+        self.assertEqual(core_row[0], 7)
+        self.assertEqual(ep_row[0], 4)
+
+    def test_boost_clamps_between_1_and_10(self):
+        """Importance score is clamped cleanly to [1, 10] for large positive/negative increments."""
+        from vault.db import ensure_tables_exist, get_conn
+
+        ensure_tables_exist()
+        with get_conn() as conn:
+            ep_id = conn.execute(
+                "INSERT INTO episodic_journal (session_id, summary, importance_score) VALUES ('s1', 'clamp row', 5)"
+            ).lastrowid
+            conn.commit()
+
+        self.assertEqual(vc.boost_entry_importance(ep_id, increment=20), 10)
+        self.assertEqual(vc.boost_entry_importance(ep_id, increment=-50), 1)
+
+    def test_boost_missing_or_invalid_id_returns_minus_one(self):
+        """Missing row or invalid ID returns -1; invalid source raises ValueError."""
+        from vault.db import ensure_tables_exist
+
+        ensure_tables_exist()
+        self.assertEqual(vc.boost_entry_importance(999999, increment=1, source="episodic"), -1)
+        self.assertEqual(vc.boost_entry_importance(999999, increment=1, source="core"), -1)
+        self.assertEqual(vc.boost_entry_importance(0, increment=1), -1)
+        self.assertEqual(vc.boost_entry_importance(-3, increment=1), -1)
+        self.assertEqual(vc.boost_entry_importance(True, increment=1), -1)
+        with self.assertRaises(ValueError):
+            vc.boost_entry_importance(1, increment=1, source="unknown")
+
+
 if __name__ == "__main__":
     unittest.main()

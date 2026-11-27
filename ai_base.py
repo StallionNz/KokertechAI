@@ -13,11 +13,9 @@ import time
 import json
 import hashlib
 import random
-import subprocess
 import threading
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from abc import ABC, abstractmethod
-from pathlib import Path
 from typing import Optional
 
 from config import CONFIG
@@ -31,36 +29,44 @@ _BACKENDS_LOADED, _DLL_DIR_HANDLES = False, []
 def _init_llama_gpu_backend(load_backends: bool = False) -> None:
     """Ensure llama-cpp-python binds to hardware-accelerated Vulkan/CUDA binaries.
 
-    Configures LLAMA_CPP_LIB_PATH and DLL search directories at import time.
+    Configures LLAMA_CPP_LIB_PATH and DLL search directories from the immutable
+    application installation root (never an arbitrary writable models_dir).
     Dynamic backend registration (Vulkan GPU device probe) is deferred
     until load_backends=True (on first model load) to avoid import overhead.
     """
     global _BACKENDS_LOADED
-    workspace = os.path.dirname(os.path.abspath(__file__))
+    app_dir = os.path.realpath(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))))
     candidates = [
-        os.path.join(workspace, "models", "lp"),
-        os.path.join(CONFIG.get("models_dir", ""), "lp") if "models_dir" in CONFIG else "",
+        os.path.join(app_dir, "models", "lp"),
     ]
     for lp in candidates:
-        if lp and os.path.isdir(lp) and os.path.isfile(os.path.join(lp, "llama.dll")):
+        real_lp = os.path.realpath(lp) if lp else ""
+        if real_lp and os.path.isdir(real_lp) and os.path.isfile(os.path.join(real_lp, "llama.dll")):
             # Standalone server binaries in models/lp are not ctypes ABI-compatible; keep wheel DLL
             os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
             if hasattr(os, "add_dll_directory"):
                 try:
-                    _DLL_DIR_HANDLES.append(os.add_dll_directory(lp))
+                    _DLL_DIR_HANDLES.append(os.add_dll_directory(real_lp))
                 except OSError:
                     pass  # graceful fallback: non-fatal if already registered or path invalid
-            if lp not in os.environ.get("PATH", ""):
-                os.environ["PATH"] = lp + os.pathsep + os.environ.get("PATH", "")
+            if real_lp not in os.environ.get("PATH", ""):
+                os.environ["PATH"] = real_lp + os.pathsep + os.environ.get("PATH", "")
             if load_backends and not _BACKENDS_LOADED:
                 try:
                     import ctypes
-                    ggml_path = os.path.join(lp, "ggml.dll")
+                    ggml_path = os.path.join(real_lp, "ggml.dll")
                     if os.path.isfile(ggml_path):
+                        expected_sha = str(CONFIG.get("ggml_dll_sha256", "") or "").strip().lower()
+                        if expected_sha:
+                            with open(ggml_path, "rb") as _df:
+                                actual_sha = hashlib.sha256(_df.read()).hexdigest().lower()
+                            if actual_sha != expected_sha:
+                                logger.error("Refusing to load ggml.dll: SHA-256 mismatch")
+                                break
                         ggml = ctypes.CDLL(ggml_path)
                         if hasattr(ggml, "ggml_backend_load_all_from_path"):
                             ggml.ggml_backend_load_all_from_path.argtypes = [ctypes.c_char_p]
-                            ggml.ggml_backend_load_all_from_path(lp.encode("utf-8"))
+                            ggml.ggml_backend_load_all_from_path(real_lp.encode("utf-8"))
                             _BACKENDS_LOADED = True
                 except (OSError, RuntimeError, ValueError) as err:
                     logger.debug(f"ggml backend load failed: {err}")
@@ -464,15 +470,34 @@ def cached_chat_completion(provider: AIProvider, messages: list,
         if replay_mode == "record" and replay_hash:
             from action_replay import get_replay
             get_replay().record(replay_hash, result)
-        with _RESPONSE_CACHE_LOCK:
-            max_size = CONFIG.get("response_cache_max_size", _RESPONSE_CACHE_MAX)
-            if len(_RESPONSE_CACHE) >= max_size:
-                # LRU eviction: pop the first (least recently used) item
-                _RESPONSE_CACHE.pop(next(iter(_RESPONSE_CACHE)))
-            _RESPONSE_CACHE[key] = {
-                "result": dict(result),  # store a copy
-                "ts": time.time(),
-            }
+        # Validate the cap before it is used as a comparison target. A config
+        # value of 0 (the obvious way to turn the cache off), a negative, or a
+        # None/str used to reach `len(cache) >= max_size` and then
+        # `next(iter(cache))` on an EMPTY dict -- StopIteration raised HERE,
+        # after inference had already completed, so the caller lost the answer
+        # it had just paid for and got an exception instead. A non-positive cap
+        # now means "do not cache": the result is still returned untouched.
+        try:
+            max_size = int(CONFIG.get("response_cache_max_size", _RESPONSE_CACHE_MAX) or 0)
+        except (TypeError, ValueError):
+            max_size = 0
+        if max_size > 0:
+            with _RESPONSE_CACHE_LOCK:
+                if len(_RESPONSE_CACHE) >= max_size:
+                    # LRU eviction: pop the first (least recently used) item.
+                    # `next(iter(...), None)` rather than the bare form so an
+                    # empty cache can never raise from inside the lock.
+                    oldest_key = next(iter(_RESPONSE_CACHE), None)
+                    if oldest_key is not None:
+                        _RESPONSE_CACHE.pop(oldest_key, None)
+                _RESPONSE_CACHE[key] = {
+                    "result": dict(result),  # store a copy
+                    "ts": time.time(),
+                }
+        else:
+            logger.debug(
+                "Response cache disabled: response_cache_max_size=%r", max_size
+            )
 
     return result
 
@@ -868,15 +893,16 @@ def retry_with_backoff(fn, *args,
             if attempt >= max_attempts:
                 raise
             if cancel_event and cancel_event.is_set():
-                raise last_error
+                # last_error is this attempt's exception: bare raise keeps its traceback.
+                raise
             delay = base_delay_ms * (backoff_factor ** (attempt - 1))
             delay = min(delay, max_delay_ms)
             if jitter:
-                delay *= 0.7 + random.random() * 0.3  # 70%-100% of base
+                delay *= 0.7 + random.random() * 0.3  # 70%-100% of base  # noqa: S311 — retry jitter, not security-sensitive
             if on_retry:
                 try:
                     on_retry(attempt, delay, e)
-                except Exception as e2:
+                except Exception as e2:  # noqa: BLE001 — on_retry callback must not break the retry loop
                     logger.debug(f"on_retry callback failed (non-fatal): {e2}")
             if cancel_event:
                 if cancel_event.wait(delay / 1000.0):
@@ -892,8 +918,12 @@ def retry_with_backoff(fn, *args,
 def convert_plugin_schema_to_openai_tool(schema: dict) -> dict:
     """Convert a plugin SCHEMA dict to OpenAI tools format.
 
-    Plugin schemas look like:
-        {"action": "COMMAND_NAME", "param1": "description", ...}
+    Accepts:
+      1. Already-wrapped OpenAI tool dicts: ``{"type": "function", "function": {...}}``
+      2. OpenAI function-spec dicts (e.g. from ``registry.get_tools_for_llm()``):
+         ``{"name": "CMD", "description": "...", "parameters": {...}}``
+      3. Legacy plugin SCHEMA dicts:
+         ``{"action": "COMMAND_NAME", "param1": "description", ...}``
 
     OpenAI tools format:
         {"type": "function", "function": {"name": ..., "description": ..., "parameters": ...}}
@@ -902,6 +932,17 @@ def convert_plugin_schema_to_openai_tool(schema: dict) -> dict:
     """
     if not schema or not isinstance(schema, dict):
         return {"type": "function", "function": {"name": "unknown", "description": "", "parameters": {"type": "object", "properties": {}, "required": []}}}
+    if schema.get("type") == "function" and isinstance(schema.get("function"), dict):
+        return dict(schema)
+    if "name" in schema and "parameters" in schema and "action" not in schema:
+        return {
+            "type": "function",
+            "function": {
+                "name": str(schema["name"]).replace(" ", "_"),
+                "description": str(schema.get("description", "")),
+                "parameters": schema["parameters"],
+            },
+        }
     action = schema.get("action", "unknown")
     properties = {}
     required = []
@@ -1132,7 +1173,8 @@ class LocalLLMProvider(AIProvider):
             load.
         """
         global _LLAMA_CPP_AVAILABLE
-        with self._load_lock:
+        # Canonical lock order: _inference_lock -> _load_lock (prevents AB-BA deadlock)
+        with self._inference_lock, self._load_lock:
             self._model_path = model_path
             self._last_model_name = os.path.basename(model_path)
             try:
@@ -1279,7 +1321,7 @@ class LocalLLMProvider(AIProvider):
                             f"({load_ms}ms, ctx={n_ctx_val}, gpu=0)"
                         )
                         return True
-                    except Exception as cpu_err:
+                    except Exception as cpu_err:  # noqa: BLE001 — CPU fallback load failure (logged)
                         logger.error(f"CPU fallback also failed for {model_path}: {cpu_err}")
                 logger.error(f"Failed to load model {model_path}: {e}", exc_info=True)
                 if progress is not None:
@@ -1292,7 +1334,8 @@ class LocalLLMProvider(AIProvider):
 
     def unload_model(self):
         """Unload the current model and free GPU memory."""
-        with self._load_lock, self._inference_lock:
+        # Canonical lock order: _inference_lock -> _load_lock (prevents AB-BA deadlock)
+        with self._inference_lock, self._load_lock:
             if self._model_instance is not None:
                 try:
                     if hasattr(self._model_instance, "set_cache"): self._model_instance.set_cache(None)
@@ -1308,7 +1351,7 @@ class LocalLLMProvider(AIProvider):
                     self._cache = None
                 try:
                     del self._model_instance
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 — model-instance attribute cleanup is best-effort
                     logger.debug(f"Model instance deletion failed (non-fatal): {e}")
                 self._model_instance = None
             self._vision_handler = None
@@ -1601,7 +1644,67 @@ class LocalLLMProvider(AIProvider):
                 logger.debug("Failed to tokenize prompt for token estimation: %s", err)
         return int(len(full_text) / 3.2) + len(messages) * 12
 
-    def chat_completion(self, messages: list, model: str = "",
+    # How often a queued request re-checks cancel_event / its deadline while
+    # waiting for the model. Small enough to react promptly, large enough not
+    # to spin.
+    _LOCK_POLL_INTERVAL = 0.05
+
+    @staticmethod
+    def _timeout_budget(timeout):
+        """Coerce a caller-supplied timeout to seconds; None means 'no cap'.
+
+        ``timeout`` is annotated ``float`` but callers pass ints, config values
+        and occasionally ``None``; treating a bad value as 'no cap' keeps the
+        request working instead of raising inside the queue wait.
+        """
+        try:
+            budget = float(timeout) if timeout is not None else 0.0
+        except (TypeError, ValueError):
+            return None
+        return budget if budget > 0 else None
+
+    def _acquire_inference_lock(self, timeout, cancel_event=None):
+        """Acquire ``_inference_lock`` with a bounded, cancellable wait.
+
+        Returns ``None`` when the lock is held, otherwise a short reason for
+        the caller to surface. This used to be an unbounded ``acquire()``: a
+        request queued behind a long generation ignored both ``timeout`` and
+        ``cancel_event``, so a cancelled chat could block for minutes and then
+        run a generation nobody was waiting for.
+
+        ``timeout`` caps the wait (None / non-positive = no time cap).
+        ``cancel_event`` is polled during the wait, and a cancel that lands
+        between the successful acquire and the caller's first use releases the
+        lock again -- callers never inherit a held lock.
+        """
+        budget = self._timeout_budget(timeout)
+        deadline = time.monotonic() + budget if budget is not None else None
+
+        # Fast path: no deadline to watch and nothing that can cancel.
+        if deadline is None and cancel_event is None:
+            self._inference_lock.acquire()
+            return None
+
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return "Operation cancelled"
+            if deadline is None:
+                wait = self._LOCK_POLL_INTERVAL
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return (
+                        "Timed out waiting for the model "
+                        f"(inference lock busy for {budget:g}s)"
+                    )
+                wait = min(self._LOCK_POLL_INTERVAL, remaining)
+            if self._inference_lock.acquire(timeout=wait):
+                if cancel_event is not None and cancel_event.is_set():
+                    self._inference_lock.release()
+                    return "Operation cancelled"
+                return None
+
+    def chat_completion(self, messages: list, model: str = "",  # noqa: C901 — legacy god-function; decomposition tracked in LINT_DEBT_REPORT_KokertechAI_20261125.md §8
                         temperature: float = 0.7, max_tokens: int = -1,
                         timeout: float = 30, request_id: str = "",
                         cancel_event=None, response_format: dict = None,
@@ -1610,6 +1713,15 @@ class LocalLLMProvider(AIProvider):
         """Send a chat completion request to the local model.
 
         Thread-safe: acquires ``_inference_lock`` for the entire inference.
+
+        ``timeout`` bounds how long the call waits for that lock, so a request
+        queued behind another generation fails with an error instead of
+        hanging. It cannot interrupt the decode itself: llama.cpp's synchronous
+        call has no abort hook, and abandoning it in a worker thread would let
+        two generations touch the model at once. ``cancel_event`` is polled
+        while waiting and checked again immediately before the call starts; a
+        cancel that lands after decoding has begun is honoured at the next
+        boundary rather than by discarding a completed answer.
         """
         # Pre-flight checks (outside lock)
         if cancel_event and cancel_event.is_set():
@@ -1636,15 +1748,22 @@ class LocalLLMProvider(AIProvider):
                         "content": "", "tool_calls": []}
 
         # Ensure model is loaded (skip path resolution when already set, e.g. mocked in tests)
+        model_path = None
         if self._model_instance is None:
             model_path = self._resolve_model_path(self.model_file)
             if not model_path:
                 return {"error": f"Model file not found: {self.model_file}", "content": "", "tool_calls": []}
 
-        self._inference_lock.acquire()
+        lock_error = self._acquire_inference_lock(timeout, cancel_event)
+        if lock_error:
+            return {"error": lock_error, "content": "", "tool_calls": []}
         prev_cache = None
         try:
             if self._model_instance is None:
+                if not model_path:
+                    model_path = self._resolve_model_path(self.model_file)
+                    if not model_path:
+                        return {"error": f"Model file not found: {self.model_file}", "content": "", "tool_calls": []}
                 if not self._load_model(model_path):
                     return {"error": f"Failed to load model: {model_path}", "content": "", "tool_calls": []}
 
@@ -1733,7 +1852,7 @@ class LocalLLMProvider(AIProvider):
 
             try:
                 response = self._model_instance.create_chat_completion(**kwargs)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 — inference failure returned to caller (logged)
                 err_str = str(e)
                 if not ("context window" in err_str.lower() or "requested tokens" in err_str.lower()):
                     circuit.record_failure()
@@ -1772,7 +1891,7 @@ class LocalLLMProvider(AIProvider):
                 circuit.record_failure()
                 return {"error": "Empty model response", "content": "", "tool_calls": []}
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — chat_completion boundary returns error dict
             circuit.record_failure()
             logger.error(f"chat_completion error: {e}")
             return {"error": str(e), "content": "", "tool_calls": []}
@@ -1781,7 +1900,7 @@ class LocalLLMProvider(AIProvider):
                 self._model_instance.set_cache(prev_cache)
             self._inference_lock.release()
 
-    def chat_completion_stream(self, messages: list, model: str = "",
+    def chat_completion_stream(self, messages: list, model: str = "",  # noqa: C901 — legacy god-function; decomposition tracked in LINT_DEBT_REPORT_KokertechAI_20261125.md §8
                                 temperature: float = 0.7, max_tokens: int = -1,
                                 timeout: float = 30, request_id: str = "",
                                 cancel_event=None, response_format: dict = None,
@@ -1791,6 +1910,14 @@ class LocalLLMProvider(AIProvider):
 
         Thread-safe: acquires ``_inference_lock`` for the entire stream.
         Yields dicts with 'token' and optionally 'error'.
+
+        ``timeout`` bounds the wait for ``_inference_lock`` and the idle gap
+        allowed between chunks: a longer gap flushes the buffered tokens, then
+        yields an error and closes the stream. It is an idle budget rather than
+        a total deadline so a healthy long generation is not truncated, and the
+        clock starts at the first chunk so prompt prefill is not counted as a
+        stall. ``cancel_event`` is polled during the wait, between every chunk,
+        and re-checked immediately after the lock is taken.
         """
         # Pre-flight checks (outside lock)
         if cancel_event and cancel_event.is_set():
@@ -1823,7 +1950,10 @@ class LocalLLMProvider(AIProvider):
             yield {"error": f"Model file not found: {self.model_file}"}
             return
 
-        self._inference_lock.acquire()
+        lock_error = self._acquire_inference_lock(timeout, cancel_event)
+        if lock_error:
+            yield {"error": lock_error}
+            return
         prev_cache = None
         try:
             if self._model_instance is None or self._model_path != model_path:
@@ -1907,9 +2037,12 @@ class LocalLLMProvider(AIProvider):
                 orig_handler = getattr(self._model_instance, "chat_handler", None)
                 self._model_instance.chat_handler = vision_handler
 
+            stream = None
             try:
                 stream = self._model_instance.create_chat_completion(**kwargs)
                 buf_size = max(1, int(CONFIG.get("stream_buffer_size", 4) or 1))
+                idle_budget = self._timeout_budget(timeout)
+                _last_chunk_at = None
                 token_buffer = []
                 for chunk in stream:
                     if cancel_event and cancel_event.is_set():
@@ -1926,10 +2059,27 @@ class LocalLLMProvider(AIProvider):
                             if len(token_buffer) >= buf_size or any(p in token for p in ("\n", ".", "!", "?", ";", "```")):
                                 yield {"token": "".join(token_buffer)}
                                 token_buffer.clear()
+                    if idle_budget is not None:
+                        _now = time.monotonic()
+                        if _last_chunk_at is not None:
+                            _gap = _now - _last_chunk_at
+                            if _gap > idle_budget:
+                                # Flush the tokens this late chunk produced
+                                # before reporting the stall: the answer so far
+                                # is real output and must not be lost.
+                                if token_buffer:
+                                    yield {"token": "".join(token_buffer)}
+                                    token_buffer.clear()
+                                yield {
+                                    "error": "Stream timed out: no token for "
+                                    f"{idle_budget:g}s"
+                                }
+                                return
+                        _last_chunk_at = _now
                 if token_buffer:
                     yield {"token": "".join(token_buffer)}
                     token_buffer.clear()
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 — stream inference failure yielded to caller (logged)
                 err_str = str(e)
                 if not ("context window" in err_str.lower() or "requested tokens" in err_str.lower()):
                     circuit.record_failure()
@@ -1937,6 +2087,26 @@ class LocalLLMProvider(AIProvider):
                 yield {"error": err_str}
                 return
             finally:
+                # Close the provider stream BEFORE the outer finally releases
+                # _inference_lock. Every abandoned-generation path -- consumer
+                # breaks out, generator is GC'd, cancel_event fires, error
+                # mid-decode -- used to release the lock while the llama.cpp
+                # stream was still live, so the next queued request could
+                # decode against a KV cache the old generation had not freed.
+                # close() is where the provider frees that state, so it has to
+                # happen first.
+                if stream is not None:
+                    _close_stream = getattr(stream, "close", None)
+                    if callable(_close_stream):
+                        try:
+                            _close_stream()
+                        except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as close_err:
+                            # Cleanup must never hide the tokens already
+                            # yielded or the cancel/error reason.
+                            logger.debug(
+                                "Stream close failed after generation ended: %s",
+                                close_err,
+                            )
                 if has_images and self._model_instance is not None:
                     self._model_instance.chat_handler = orig_handler
 

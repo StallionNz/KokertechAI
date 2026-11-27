@@ -130,6 +130,9 @@ class TestCloseEventCallsTabTeardowns(unittest.TestCase):
                 self.teardown_session_journal = MagicMock()
                 self.teardown_session_log = MagicMock()
                 self.teardown_tool_audit = MagicMock()
+                self.teardown_health = MagicMock()
+                self.teardown_mcp = MagicMock()
+                self.teardown_git_tracker_tab = MagicMock()
                 self._stop_wake_listener = MagicMock()
                 self._save_window_geometry = MagicMock()
                 self._hide_typing_indicator = MagicMock()
@@ -146,6 +149,9 @@ class TestCloseEventCallsTabTeardowns(unittest.TestCase):
         dashboard.teardown_session_journal.assert_called_once()
         dashboard.teardown_session_log.assert_called_once()
         dashboard.teardown_tool_audit.assert_called_once()
+        dashboard.teardown_health.assert_called_once()
+        dashboard.teardown_mcp.assert_called_once()
+        dashboard.teardown_git_tracker_tab.assert_called_once()
 
 
 if __name__ == "__main__":

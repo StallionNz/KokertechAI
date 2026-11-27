@@ -20,6 +20,7 @@ _FIXTURE_PATCH_TARGETS = [
     ("tabs.health_tab", "HealthTabMixin", "_update_health"),
     ("tabs.cognitive_agency_tab", "CognitiveAgencyTabMixin", "refresh_agency_data"),
     ("tabs.neural_graph_tab", "NeuralGraphTabMixin", "render_knowledge_graph"),
+    ("tabs.workspace_tab", "WorkspaceTabMixin", "index_workspace_directory"),
 ]
 
 

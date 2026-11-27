@@ -67,7 +67,7 @@ class TestCLICommandDispatch(unittest.TestCase):
     def test_alias_resolution(self):
         """Aliases like /c should resolve to /code."""
         with patch.dict(commands._ALIASES, {"/test_alias": "/help"}):
-            with patch("cli.commands.print_help") as mock_help:
+            with patch("cli.handlers.system_handlers.print_help") as mock_help:
                 res = commands.dispatch("/test_alias", self.context)
                 self.assertTrue(res)
                 mock_help.assert_called_once()
@@ -124,8 +124,8 @@ class TestCoreCLICommands(unittest.TestCase):
 
     def test_cmd_help(self):
         """The /help command prints help and keybindings."""
-        with patch("cli.commands.print_help") as mock_help:
-            with patch("cli.commands.print_keybinding_bar") as mock_kb:
+        with patch("cli.handlers.system_handlers.print_help") as mock_help:
+            with patch("cli.handlers.system_handlers.print_keybinding_bar") as mock_kb:
                 res = commands.dispatch("/help", self.context)
                 self.assertTrue(res)
                 mock_help.assert_called_once()
@@ -134,7 +134,7 @@ class TestCoreCLICommands(unittest.TestCase):
     def test_cmd_clear(self):
         """The /clear command resets active chat history."""
         self.assertEqual(len(self.context["chat_history"]), 2)
-        with patch("cli.commands.print_success"):
+        with patch("cli.handlers.system_handlers.print_success"):
             res = commands.dispatch("/clear", self.context)
             self.assertTrue(res)
             self.assertEqual(len(self.context["chat_history"]), 0)
@@ -204,7 +204,7 @@ class TestCoreCLICommands(unittest.TestCase):
 
     def test_cmd_stats(self):
         """The /stats command prints session analytics."""
-        with patch("cli.commands.print_session_stats") as mock_stats:
+        with patch("cli.handlers.system_handlers.print_session_stats") as mock_stats:
             res = commands.dispatch("/stats", self.context)
             self.assertTrue(res)
             mock_stats.assert_called_once()
@@ -323,6 +323,119 @@ class TestSprint16CLIPowerTools(unittest.TestCase):
                 mock_success.assert_called()
                 printed = " ".join(call.args[0] for call in mock_system.call_args_list)
                 self.assertIn("tokens/sec", printed)
+
+
+class TestWebSecurityAndGitCommand(unittest.TestCase):
+    """REGRESSION GUARDS for /web SSRF/scheme/consent hardening and /git registration."""
+
+    def setUp(self):
+        import io
+        from rich.console import Console
+        import cli.formatting
+        self._orig_fmt_console = cli.formatting.console
+        self._orig_cmd_console = commands.console
+        fresh = Console(file=io.StringIO(), highlight=False)
+        cli.formatting.console = fresh
+        commands.console = fresh
+        self.context = {
+            "chat_history": [],
+            "running": True,
+            "workspace": ".",
+        }
+
+    def tearDown(self):
+        import cli.formatting
+        cli.formatting.console = self._orig_fmt_console
+        commands.console = self._orig_cmd_console
+
+    def test_web_blocked_when_allow_network_tools_disabled(self):
+        """ANTI-FRAGILITY: /web refuses outbound fetch when allow_network_tools is False."""
+        with patch.dict(
+            "config.CONFIG",
+            {"allow_network_tools": False, "freeform_mode": False, "mock_mode": False},
+            clear=False,
+        ), patch("cli.commands.print_error") as mock_err:
+            res = commands.dispatch("/web https://example.com", self.context)
+            self.assertTrue(res)
+            mock_err.assert_called_once()
+            self.assertIn("[BLOCKED]", mock_err.call_args[0][0])
+
+    def test_web_blocks_file_redirect_even_with_allow_local_true(self):
+        """ANTI-FRAGILITY: 302 -> file:// is rejected unconditionally even when allow_local_web_fetch=True."""
+        import urllib.error
+
+        # Case 1: response object returning 302 with Location: file:///etc/passwd
+        fake_resp = MagicMock()
+        fake_resp.status = 302
+        fake_resp.headers = {"Location": "file:///etc/passwd"}
+        fake_resp.__enter__.return_value = fake_resp
+        fake_resp.__exit__.return_value = False
+
+        with patch.dict(
+            "config.CONFIG",
+            {"allow_network_tools": True, "allow_local_web_fetch": True, "freeform_mode": False, "mock_mode": False},
+            clear=False,
+        ), patch("urllib.request.urlopen", return_value=fake_resp), \
+             patch("cli.commands.print_error") as mock_err:
+            res = commands.dispatch("/web https://example.com/start", self.context)
+            self.assertTrue(res)
+            self.assertIn("unsupported URL scheme", mock_err.call_args[0][0])
+
+        # Case 2: HTTPError 302 with Location: file:///C:/Windows/win.ini
+        http_err = urllib.error.HTTPError(
+            url="https://example.com/start",
+            code=302,
+            msg="Found",
+            hdrs={"Location": "file:///C:/Windows/win.ini"},
+            fp=None,
+        )
+        with patch.dict(
+            "config.CONFIG",
+            {"allow_network_tools": True, "allow_local_web_fetch": True, "freeform_mode": False, "mock_mode": False},
+            clear=False,
+        ), patch("urllib.request.urlopen", side_effect=http_err), \
+             patch("cli.commands.print_error") as mock_err:
+            res = commands.dispatch("/web https://example.com/start", self.context)
+            self.assertTrue(res)
+            self.assertIn("unsupported URL scheme", mock_err.call_args[0][0])
+
+    def test_safe_web_opener_excludes_file_and_ftp_handlers(self):
+        """ANTI-FRAGILITY: _build_safe_web_opener permits only http and https schemes."""
+        import urllib.request
+
+        opener = commands._build_safe_web_opener()
+        self.assertEqual(set(opener.handle_open.keys()), {"http", "https"})
+        for h in opener.handlers:
+            self.assertNotIsInstance(h, (urllib.request.FileHandler, urllib.request.FTPHandler))
+
+    def test_git_command_registered_and_displays_status(self):
+        """ANTI-FRAGILITY: /git is registered and prints branch/staged/unstaged/untracked status."""
+        from git_tracker import FileChange, GitStatus
+
+        self.assertIn("/git", commands._HANDLERS)
+        fake_status = GitStatus(
+            branch="main",
+            dirty=True,
+            staged=[FileChange(path="a.py", change_type="modified")],
+            unstaged=[FileChange(path="b.py", change_type="modified")],
+            untracked=["c.txt"],
+            ahead=1,
+            behind=0,
+        )
+        with patch("git_tracker.GitTracker") as mock_gt_cls, \
+             patch("cli.commands.print_success") as mock_ok, \
+             patch("cli.commands.print_system") as mock_sys:
+            inst = mock_gt_cls.return_value
+            inst.is_git_repo.return_value = True
+            inst._get_git_status.return_value = fake_status
+            res = commands.dispatch("/git", self.context)
+            self.assertTrue(res)
+            mock_ok.assert_called_once()
+            self.assertIn("main", mock_ok.call_args[0][0])
+            printed = " ".join(c.args[0] for c in mock_sys.call_args_list)
+            self.assertIn("Staged: 1", printed)
+            self.assertIn("Unstaged: 1", printed)
+            self.assertIn("Untracked: 1", printed)
 
 
 if __name__ == "__main__":

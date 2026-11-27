@@ -1,6 +1,7 @@
 """RLHF Alignment Trainer tab mixin — ratings viz, bias ledger, dataset curation."""
 import json
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
@@ -118,7 +119,9 @@ class RLHFTrainerTabMixin:
         top_bar.addWidget(self._rlhf_stats_label)
 
         self.btn_refresh_rlhf = QPushButton("🔄 Refresh")
-        self.btn_refresh_rlhf.clicked.connect(self.load_rlhf_history)
+        # ``clicked`` emits a bool; without the lambda it would land in the
+        # ``background`` parameter and silently select the blocking path.
+        self.btn_refresh_rlhf.clicked.connect(lambda: self.load_rlhf_history())
         top_bar.addWidget(self.btn_refresh_rlhf)
         layout.addLayout(top_bar)
 
@@ -243,10 +246,32 @@ class RLHFTrainerTabMixin:
             logger.warning(f"Bias ledger fetch failed: {e}")
         return rows, type_counts
 
-    def load_rlhf_history(self):
-        """Reload the interaction list, bias table, and bias chart."""
-        # ── Interaction list ──
-        self.interaction_list.clear()
+    def load_rlhf_history(self, background: bool = True):
+        """Reload the interaction list, bias table, and bias chart.
+
+        ``background=True`` (timer/refresh path) reads the vault off the GUI
+        thread and renders when the read returns, so a locked or slow database
+        cannot freeze the window. ``background=False`` is the synchronous path
+        used by tests and shutdown-sensitive callers.
+        """
+        if not background:
+            self._render_rlhf_history(self._load_rlhf_history_data())
+            return
+
+        from utils.qt_dispatch import run_on_main_thread
+
+        def _load_worker():
+            data = self._load_rlhf_history_data()
+            run_on_main_thread(lambda: self._render_rlhf_history(data))
+
+        threading.Thread(
+            target=_load_worker, daemon=True, name="rlhf-history-load"
+        ).start()
+
+    def _load_rlhf_history_data(self) -> dict:
+        """Read interactions and bias rows. No widget access: safe off-thread."""
+        interactions = []
+        load_error = None
         try:
             conn = sqlite3.connect(self._get_db_path(), timeout=15.0)
             try:
@@ -254,19 +279,40 @@ class RLHFTrainerTabMixin:
                     "SELECT id, content FROM core_memories "
                     "WHERE node_type = 'interaction' ORDER BY id DESC LIMIT 50"
                 )
-                for mem_id, content in cursor.fetchall():
-                    preview = content.replace("\n", " ")[:45] + "..."
-                    self.interaction_list.addItem(f"ID {mem_id}: {preview}")
-                    self.interaction_list.item(
-                        self.interaction_list.count() - 1
-                    ).setData(Qt.ItemDataRole.UserRole, content)
+                interactions = [(mem_id, content) for mem_id, content in cursor.fetchall()]
             finally:
                 conn.close()
         except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
-            self.context.log(f"⚠️ RLHF Load Error: {e}")
+            load_error = str(e)
+
+        bias_rows, type_counts = self._rlhf_get_bias_data()
+        return {
+            "interactions": interactions,
+            "bias_rows": bias_rows,
+            "type_counts": type_counts,
+            "load_error": load_error,
+        }
+
+    def _render_rlhf_history(self, data: dict) -> None:
+        """Render the interaction list, bias table, chart and stats (GUI thread)."""
+        try:
+            _ = self.interaction_list.count()
+        except RuntimeError:
+            return  # widgets destroyed during shutdown
+
+        # ── Interaction list ──
+        self.interaction_list.clear()
+        if data["load_error"] is not None:
+            self.context.log(f"⚠️ RLHF Load Error: {data['load_error']}")
+        for mem_id, content in data["interactions"]:
+            preview = content.replace("\n", " ")[:45] + "..."
+            self.interaction_list.addItem(f"ID {mem_id}: {preview}")
+            self.interaction_list.item(
+                self.interaction_list.count() - 1
+            ).setData(Qt.ItemDataRole.UserRole, content)
 
         # ── Bias ledger table ──
-        bias_rows, type_counts = self._rlhf_get_bias_data()
+        bias_rows, type_counts = data["bias_rows"], data["type_counts"]
         self._rlhf_bias_table.setRowCount(len(bias_rows[:50]))
         for i, r in enumerate(bias_rows[:50]):
             self._rlhf_bias_table.setItem(
@@ -410,8 +456,15 @@ class RLHFTrainerTabMixin:
                                 f"Could not read file:\n{e}")
             return
 
+        if not isinstance(dataset, dict):
+            QMessageBox.warning(
+                self, "Import Failed",
+                "Invalid RLHF dataset format: root JSON value must be an object."
+            )
+            return
+
         entries = dataset.get("entries", [])
-        if not entries:
+        if not isinstance(entries, list) or not entries:
             QMessageBox.information(self, "Import", "No entries found in dataset.")
             return
 
@@ -421,6 +474,8 @@ class RLHFTrainerTabMixin:
             try:
                 with conn:
                     for entry in entries:
+                        if not isinstance(entry, dict):
+                            continue
                         ts = entry.get("timestamp", datetime.now(timezone.utc).strftime("%H:%M:%S"))
                         bt = entry.get("type", "IMPORTED")
                         conf = entry.get("confidence", 50)

@@ -18,8 +18,8 @@ Cron usage::
 from __future__ import annotations
 
 import argparse
-import logging
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -28,8 +28,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal  # noqa: F401  (kept for downstream typing re-exports)
-logger = logging.getLogger(__name__)
 
+logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 # Ensure project root is on sys.path so that `from scripts.safe_subprocess`
@@ -174,8 +174,8 @@ def _write_baseline(path, files):
         if tmp.exists():
             try:
                 tmp.unlink()
-                # silent-catch audit: intentional — best-effort cleanup of a temporary baseline file.
             except OSError:
+                # silent-catch audit: intentional — best-effort cleanup of a temporary baseline file.
                 pass
 
 
@@ -304,25 +304,25 @@ def _self_test():
         bf = {"tests/test_a.py": {"status": "PASS"}, "tests/test_b.py": {"status": "FAIL"}, "tests/test_c.py": {"status": "TIMEOUT"}}
         cf = {"tests/test_a.py": {"status": "FAIL"}, "tests/test_b.py": {"status": "FAIL"}, "tests/test_c.py": {"status": "FAIL"}}
         f = _classify_flips(bf, cf)
-        assert len(f["REGRESSION"]) == 1 and f["REGRESSION"][0][0] == "tests/test_a.py"
-        assert len(f["IMPROVEMENT"]) == 1 and f["IMPROVEMENT"][0][0] == "tests/test_c.py"
-        assert len(f["UNCHANGED"]) == 1
+        assert len(f["REGRESSION"]) == 1 and f["REGRESSION"][0][0] == "tests/test_a.py"  # noqa: S101 — CI gate: assert is the intended failure signal; the script never runs under -O
+        assert len(f["IMPROVEMENT"]) == 1 and f["IMPROVEMENT"][0][0] == "tests/test_c.py"  # noqa: S101 — CI gate: assert is the intended failure signal; the script never runs under -O
+        assert len(f["UNCHANGED"]) == 1  # noqa: S101 — CI gate: assert is the intended failure signal; the script never runs under -O
         print("  (1) mixed regression + improvement: PASS")
 
         # (2) all-improvement only
         f2 = _classify_flips({"a": {"status": "FAIL"}, "b": {"status": "TIMEOUT"}},
                              {"a": {"status": "PASS"}, "b": {"status": "FAIL"}})
-        assert len(f2["REGRESSION"]) == 0 and len(f2["IMPROVEMENT"]) == 2
+        assert len(f2["REGRESSION"]) == 0 and len(f2["IMPROVEMENT"]) == 2  # noqa: S101 — CI gate: assert is the intended failure signal; the script never runs under -O
         print("  (2) all-improvement: PASS")
 
         # (3) ratchet round-trip + corrupt input handling
         _write_baseline(tmp, bf)
         r = _load_baseline(tmp)
-        assert r is not None
+        assert r is not None  # noqa: S101 — CI gate: assert is the intended failure signal; the script never runs under -O
         f3 = _classify_flips(r["files"], bf)
-        assert len(f3["REGRESSION"]) == 0 and len(f3["IMPROVEMENT"]) == 0 and len(f3["UNCHANGED"]) == 3
+        assert len(f3["REGRESSION"]) == 0 and len(f3["IMPROVEMENT"]) == 0 and len(f3["UNCHANGED"]) == 3  # noqa: S101 — CI gate: assert is the intended failure signal; the script never runs under -O
         tmp.write_text("not json", encoding="utf-8")
-        assert _load_baseline(tmp) is None
+        assert _load_baseline(tmp) is None  # noqa: S101 — CI gate: assert is the intended failure signal; the script never runs under -O
         print("  (3) ratchet round-trip + corrupt-input: PASS")
 
         # (4) ratchet-promote-then-regress: the real-world flapping pattern.
@@ -330,22 +330,22 @@ def _self_test():
         # new baseline PASS -> current FAIL (regression detected, exit=1).
         _write_baseline(tmp, {"a.py": {"status": "FAIL"}, "b.py": {"status": "PASS"}})
         b_v1 = _load_baseline(tmp)
-        assert b_v1 is not None
+        assert b_v1 is not None  # noqa: S101 — CI gate: assert is the intended failure signal; the script never runs under -O
         f_promote = _classify_flips(
             b_v1["files"], {"a.py": {"status": "PASS"}, "b.py": {"status": "PASS"}},
         )
-        assert len(f_promote["REGRESSION"]) == 0
-        assert len(f_promote["IMPROVEMENT"]) == 1
+        assert len(f_promote["REGRESSION"]) == 0  # noqa: S101 — CI gate: assert is the intended failure signal; the script never runs under -O
+        assert len(f_promote["IMPROVEMENT"]) == 1  # noqa: S101 — CI gate: assert is the intended failure signal; the script never runs under -O
         _write_baseline(tmp, {"a.py": {"status": "PASS"}, "b.py": {"status": "PASS"}})
         b_v2 = _load_baseline(tmp)
-        assert b_v2 is not None
+        assert b_v2 is not None  # noqa: S101 — CI gate: assert is the intended failure signal; the script never runs under -O
         f_regress = _classify_flips(
             b_v2["files"], {"a.py": {"status": "FAIL"}, "b.py": {"status": "PASS"}},
         )
         # Order-independent + cardinality-constrained atomically: a future
         # refactor of _classify_flips cannot weaken this into a vacuous
         # pass by changing length or filename-set semantics in isolation.
-        assert [f for f, _, _ in f_regress["REGRESSION"]] == ["a.py"]
+        assert [f for f, _, _ in f_regress["REGRESSION"]] == ["a.py"]  # noqa: S101 — CI gate: assert is the intended failure signal; the script never runs under -O
         print("  (4) ratchet-promote-then-regress: PASS")
 
     print("--- self-test: all checks PASSED ---")

@@ -8,7 +8,7 @@ generation, and synthesis, all using mocked AI provider responses.
 import json
 import threading
 import unittest
-from unittest.mock import patch, MagicMock, ANY
+from unittest.mock import patch, MagicMock
 
 from agentic_rag import AgenticRAGEngine, _clear_rag_inrun_cache
 

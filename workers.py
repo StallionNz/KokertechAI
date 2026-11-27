@@ -1,6 +1,9 @@
 from PyQt6.QtCore import QThread, pyqtSignal
 import cognitive_auditor
 import desire_engine
+from logging_config import get_logger
+
+logger = get_logger(name="Workers")
 
 class AIWorker(QThread):
     # Now correctly expects a single dictionary from the new Controller
@@ -53,8 +56,9 @@ class AIWorker(QThread):
                 })
                 return
             self.reply_signal.emit(result_dict)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — worker failsafe prevents a GUI crash
             # Failsafe to prevent a thread crash from taking down the GUI
+            logger.error(f"AIWorker inference failed: {e}", exc_info=True)
             self.reply_signal.emit({
                 "final": f"❌ Core Failure: {str(e)}",
                 "thinking": "Worker thread crashed during inference.",
@@ -78,7 +82,8 @@ class DesireWorker(QThread):
                 for sugg in suggestions: self.suggestion_signal.emit(sugg)
             elif isinstance(suggestions, dict):
                 self.suggestion_signal.emit(suggestions)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — desire engine failsafe
+            logger.warning(f"Desire engine prediction failed: {e}", exc_info=True)
             self.suggestion_signal.emit({"prediction": f"Desire engine unavailable: {e}"})
 
 _WHISPER_CACHE = None
@@ -99,7 +104,7 @@ class VoiceRecorderWorker(QThread):
     def stop_recording(self):
         # Cooperative stop: flip the recording flag and request interruption.
         self.is_recording = False
-        if hasattr(self, "requestInterruption") and callable(getattr(self, "requestInterruption")):
+        if hasattr(self, "requestInterruption") and callable(self.requestInterruption):
             try:
                 self.requestInterruption()
             except (RuntimeError, TypeError):
@@ -215,7 +220,8 @@ class MultiModelWorker(QThread):
                 log_callback=self.log_signal.emit,
             )
             self.multi_reply_signal.emit(results)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — multi-model worker failsafe
+            logger.error(f"Multi-model dispatch failed: {e}", exc_info=True)
             self.multi_reply_signal.emit([{
                 "provider": "",
                 "model": "",
@@ -239,5 +245,6 @@ class AuditorWorker(QThread):
         try:
             # Pass the log_signal.emit function into the auditor so it can talk to the UI
             cognitive_auditor.audit_interaction(self.user_text, self.ai_text, log_callback=self.log_signal.emit)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — auditor failure reported to the UI
+            logger.warning(f"Auditor failed: {e}", exc_info=True)
             self.log_signal.emit(f"⚠️ Auditor failed: {e}")

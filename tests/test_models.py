@@ -2,6 +2,8 @@
 
 import unittest
 
+from pydantic import ValidationError
+
 
 class TestChatMessage(unittest.TestCase):
     """ChatMessage - frozen model with role and content."""
@@ -13,7 +15,7 @@ class TestChatMessage(unittest.TestCase):
     def test_frozen_cannot_mutate(self):
         from models import ChatMessage
         m = ChatMessage(role="assistant", content="hi")
-        with self.assertRaises(Exception):
+        with self.assertRaises(ValidationError):
             m.role = "user"
     def test_serializes_to_dict(self):
         from models import ChatMessage
@@ -31,9 +33,9 @@ class TestCommand(unittest.TestCase):
         self.assertIsNone(c.path)
     def test_all_fields(self):
         from models import Command
-        c = Command(action="WRITE_FILE", path="/tmp/f.txt", content="data")
+        c = Command(action="WRITE_FILE", path="data/f.txt", content="data")
         self.assertEqual(c.action, "WRITE_FILE")
-        self.assertEqual(c.path, "/tmp/f.txt")
+        self.assertEqual(c.path, "data/f.txt")
         self.assertEqual(c.content, "data")
     def test_serializes_with_defaults(self):
         from models import Command
@@ -104,9 +106,9 @@ class TestMemoryEntry(unittest.TestCase):
         self.assertEqual(m10.importance, 10)
     def test_importance_out_of_range(self):
         from models import MemoryEntry
-        with self.assertRaises(Exception):
+        with self.assertRaises(ValidationError):
             MemoryEntry(id=1, content="z", importance=0)
-        with self.assertRaises(Exception):
+        with self.assertRaises(ValidationError):
             MemoryEntry(id=1, content="z", importance=11)
 
 class TestPluginResult(unittest.TestCase):

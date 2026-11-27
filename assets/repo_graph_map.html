@@ -67,6 +67,17 @@
       padding: 12px 16px;
       border-bottom: 1px solid #1E293B;
     }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
     .search-input {
       width: 100%;
       background: #1E293B;
@@ -75,11 +86,17 @@
       padding: 8px 12px;
       border-radius: 6px;
       font-size: 12px;
-      outline: none;
-      transition: border-color 0.2s;
+      transition: border-color 0.2s, box-shadow 0.2s;
     }
     .search-input:focus {
       border-color: #8B5CF6;
+      box-shadow: 0 0 0 2px rgba(139, 92, 246, 0.5);
+    }
+    .subsystem-item:focus-visible,
+    .link-item:focus-visible,
+    canvas:focus-visible {
+      outline: 2px solid #8B5CF6;
+      outline-offset: 2px;
     }
     .subsystems-filter {
       padding: 12px 16px;
@@ -91,7 +108,7 @@
       font-size: 11px;
       text-transform: uppercase;
       font-weight: 600;
-      color: #64748B;
+      color: #94A3B8;
       margin-bottom: 8px;
     }
     .subsystem-item {
@@ -126,7 +143,7 @@
       overflow-y: auto;
     }
     .details-empty {
-      color: #64748B;
+      color: #94A3B8;
       font-size: 12px;
       text-align: center;
       margin-top: 40px;
@@ -267,7 +284,8 @@
       </div>
 
       <div class="search-box">
-        <input type="text" id="search-input" class="search-input" placeholder="Search module, class, or tab...">
+        <label for="search-input" class="sr-only">Search module, class, or tab</label>
+        <input type="text" id="search-input" class="search-input" aria-label="Search module, class, or tab" placeholder="Search module, class, or tab...">
       </div>
 
       <div class="subsystems-filter">
@@ -283,7 +301,7 @@
     </div>
 
     <div id="canvas-container">
-      <canvas id="graph-canvas"></canvas>
+      <canvas id="graph-canvas" tabindex="0" aria-label="Interactive KokertechAI Repository Architecture Graph"></canvas>
 
       <div class="controls-overlay">
         <button id="btn-mode-module" class="btn active">Module Graph</button>
@@ -324,6 +342,19 @@
       let searchQuery = '';
       let selectedNode = null;
       let simRunning = true;
+      let animId = null;
+      let settled = false;
+      let framesAtRest = 0;
+      const prefersReducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+      function escHtml(str) {
+        return String(str == null ? '' : str)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }
 
       let zoom = 0.85;
       let panX = 0;
@@ -390,6 +421,11 @@
       window.addEventListener('resize', resize);
       resize();
 
+      const BRIGHT_BADGE_COLORS = new Set(['#EAB308', '#06B6D4', '#14B8A6', '#F59E0B', '#10B981']);
+      function badgeTextColor(hex) {
+        return BRIGHT_BADGE_COLORS.has(String(hex || '').toUpperCase()) ? '#09090B' : '#FFFFFF';
+      }
+
       // Render Subsystems Sidebar List
       function renderSubsystemsList() {
         subsystemsList.innerHTML = '';
@@ -398,22 +434,33 @@
           const item = document.createElement('div');
           item.className = 'subsystem-item';
           const isAct = activeSubsystems.has(key);
+          item.setAttribute('tabindex', '0');
+          item.setAttribute('role', 'button');
+          item.setAttribute('aria-pressed', isAct ? 'true' : 'false');
           item.style.opacity = isAct ? '1' : '0.4';
 
           item.innerHTML = `
             <div class="subsystem-left">
-              <span class="color-dot" style="background: ${info.color}"></span>
-              <span>${info.name}</span>
+              <span class="color-dot" style="background: ${escHtml(info.color)}"></span>
+              <span>${escHtml(info.name)}</span>
             </div>
             <span class="count-badge">${count}</span>
           `;
-          item.addEventListener('click', () => {
+          const toggleSubsystem = () => {
             if (activeSubsystems.has(key)) {
               if (activeSubsystems.size > 1) activeSubsystems.delete(key);
             } else {
               activeSubsystems.add(key);
             }
             renderSubsystemsList();
+            wakeSimulation();
+          };
+          item.addEventListener('click', toggleSubsystem);
+          item.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              toggleSubsystem();
+            }
           });
           subsystemsList.appendChild(item);
         });
@@ -422,8 +469,9 @@
 
       // Physics Simulation Step
       function updatePhysics() {
-        if (!simRunning) return;
+        if (!simRunning) return 0;
 
+        let totalMovement = 0;
         if (viewMode === 'module') {
           const visibleNodes = nodes.filter(n => activeSubsystems.has(n.subsystem));
           const repConst = 900;
@@ -478,6 +526,7 @@
             n.vy *= 0.84;
             n.x += n.vx;
             n.y += n.vy;
+            totalMovement += Math.abs(n.vx) + Math.abs(n.vy);
           });
         } else {
           // Macro mode simulation
@@ -518,14 +567,29 @@
             n.vy *= 0.85;
             n.x += n.vx;
             n.y += n.vy;
+            totalMovement += Math.abs(n.vx) + Math.abs(n.vy);
           });
         }
+        return totalMovement;
+      }
+
+      function scheduleDraw() {
+        if (animId !== null || document.hidden) return;
+        animId = requestAnimationFrame(draw);
+      }
+
+      function wakeSimulation() {
+        settled = false;
+        framesAtRest = 0;
+        if (prefersReducedMotion || !simRunning) {
+          drawFrameOnly();
+          return;
+        }
+        scheduleDraw();
       }
 
       // Canvas Draw Loop
-      function draw() {
-        updatePhysics();
-
+      function drawFrameOnly() {
         const rect = canvas.parentElement.getBoundingClientRect();
         ctx.clearRect(0, 0, rect.width, rect.height);
 
@@ -628,7 +692,7 @@
             // link count label at midpoint
             const mx = (s.x + t.x) / 2;
             const my = (s.y + t.y) / 2;
-            ctx.fillStyle = '#64748B';
+            ctx.fillStyle = '#94A3B8';
             ctx.font = '10px sans-serif';
             ctx.textAlign = 'center';
             ctx.fillText(`${l.count}`, mx, my - 4);
@@ -655,38 +719,66 @@
         }
 
         ctx.restore();
-        requestAnimationFrame(draw);
+      }
+
+      function draw() {
+        animId = null;
+        const totalMovement = updatePhysics();
+        drawFrameOnly();
+        if (!simRunning || document.hidden || prefersReducedMotion) {
+          return;
+        }
+        if (!isDragging && !isPanning && totalMovement < 0.05) {
+          framesAtRest += 1;
+          if (framesAtRest >= 10) {
+            settled = true;
+            return;
+          }
+        } else {
+          framesAtRest = 0;
+        }
+        scheduleDraw();
       }
 
       // Inspection details card
       function showNodeDetails(n) {
         selectedNode = n;
         const classesHtml = (n.classes && n.classes.length)
-          ? `<div class="section-head">Key Classes</div><div>${n.classes.map(c => `<span class="tag" style="background:#334155;color:#E2E8F0;margin:2px;">${c}</span>`).join('')}</div>`
+          ? `<div class="section-head">Key Classes</div><div>${n.classes.map(c => `<span class="tag" style="background:#334155;color:#E2E8F0;margin:2px;">${escHtml(c)}</span>`).join('')}</div>`
           : '';
 
         const importedByHtml = n.imported_by && n.imported_by.length
-          ? `<div class="section-head">Imported By (${n.imported_by.length})</div><ul class="link-list">${n.imported_by.map(m => `<li class="link-item" onclick="window.selectNodeById('${m}')"><span>${m}</span></li>`).join('')}</ul>`
-          : '<div class="section-head">Imported By</div><div style="color:#64748B;font-size:11px;">Standalone entrypoint or top-level UI</div>';
+          ? `<div class="section-head">Imported By (${n.imported_by.length})</div><ul class="link-list">${n.imported_by.map(m => `<li class="link-item" tabindex="0" role="button" data-node-id="${escHtml(m)}"><span>${escHtml(m)}</span></li>`).join('')}</ul>`
+          : '<div class="section-head">Imported By</div><div style="color:#94A3B8;font-size:11px;">Standalone entrypoint or top-level UI</div>';
 
         const importsHtml = n.imports && n.imports.length
-          ? `<div class="section-head">Imports (${n.imports.length})</div><ul class="link-list">${n.imports.map(m => `<li class="link-item" onclick="window.selectNodeById('${m}')"><span>${m}</span></li>`).join('')}</ul>`
-          : '<div class="section-head">Imports</div><div style="color:#64748B;font-size:11px;">Zero internal dependencies (Leaf module)</div>';
+          ? `<div class="section-head">Imports (${n.imports.length})</div><ul class="link-list">${n.imports.map(m => `<li class="link-item" tabindex="0" role="button" data-node-id="${escHtml(m)}"><span>${escHtml(m)}</span></li>`).join('')}</ul>`
+          : '<div class="section-head">Imports</div><div style="color:#94A3B8;font-size:11px;">Zero internal dependencies (Leaf module)</div>';
 
         detailsPane.innerHTML = `
           <div class="card">
-            <div class="card-title">${n.id}</div>
+            <div class="card-title">${escHtml(n.id)}</div>
             <div class="card-meta">
-              <span class="tag" style="background:${n.color};color:#fff;">${n.subsystem_name}</span>
-              <span class="tag" style="background:#334155;color:#94A3B8;">${n.loc} LOC</span>
+              <span class="tag" style="background:${escHtml(n.color)};color:${badgeTextColor(n.color)};">${escHtml(n.subsystem_name)}</span>
+              <span class="tag" style="background:#334155;color:#E2E8F0;">${escHtml(n.loc)} LOC</span>
             </div>
-            <div class="doc-text">${n.doc}</div>
-            <div style="margin-top:8px;font-size:10px;color:#64748B;word-break:break-all;">Path: ${n.rel_path}</div>
+            <div class="doc-text">${escHtml(n.doc)}</div>
+            <div style="margin-top:8px;font-size:10px;color:#94A3B8;word-break:break-all;">Path: ${escHtml(n.rel_path)}</div>
           </div>
           ${classesHtml}
           ${importedByHtml}
           ${importsHtml}
         `;
+        detailsPane.querySelectorAll('.link-item[data-node-id]').forEach(el => {
+          const activate = () => window.selectNodeById(el.getAttribute('data-node-id'));
+          el.addEventListener('click', activate);
+          el.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              activate();
+            }
+          });
+        });
       }
 
       window.selectNodeById = function(id) {
@@ -695,6 +787,7 @@
           showNodeDetails(target);
           panX = (canvas.parentElement.clientWidth / 2) - target.x * zoom;
           panY = (canvas.parentElement.clientHeight / 2) - target.y * zoom;
+          drawFrameOnly();
         }
       };
 
@@ -725,6 +818,7 @@
             isDragging = true;
             dragNode = hit;
             showNodeDetails(hit);
+            wakeSimulation();
             return;
           }
         } else {
@@ -736,11 +830,13 @@
           if (hit) {
             isDragging = true;
             dragNode = hit;
+            wakeSimulation();
             return;
           }
         }
 
         isPanning = true;
+        drawFrameOnly();
       });
 
       window.addEventListener('mousemove', e => {
@@ -750,11 +846,13 @@
           dragNode.y = gy;
           dragNode.vx = 0;
           dragNode.vy = 0;
+          wakeSimulation();
         } else if (isPanning) {
           panX += mx - lastMouseX;
           panY += my - lastMouseY;
           lastMouseX = mx;
           lastMouseY = my;
+          drawFrameOnly();
         }
       });
 
@@ -772,6 +870,7 @@
         panX = mx - (mx - panX) * (newZoom / zoom);
         panY = my - (my - panY) * (newZoom / zoom);
         zoom = newZoom;
+        drawFrameOnly();
       });
 
       // UI Controls
@@ -785,6 +884,7 @@
             panY = (canvas.parentElement.clientHeight / 2) - matched.y * zoom;
           }
         }
+        drawFrameOnly();
       });
 
       btnReset.addEventListener('click', () => {
@@ -792,12 +892,19 @@
         panX = rect.width / 2;
         panY = rect.height / 2;
         zoom = viewMode === 'macro' ? 1.0 : 0.85;
+        drawFrameOnly();
       });
 
       btnPause.addEventListener('click', () => {
         simRunning = !simRunning;
         btnPause.textContent = simRunning ? 'Freeze Simulation' : 'Resume Simulation';
         btnPause.classList.toggle('active', !simRunning);
+        if (simRunning) {
+          wakeSimulation();
+        } else if (animId !== null) {
+          cancelAnimationFrame(animId);
+          animId = null;
+        }
       });
 
       btnModeModule.addEventListener('click', () => {
@@ -805,6 +912,7 @@
         btnModeModule.classList.add('active');
         btnModeMacro.classList.remove('active');
         btnReset.click();
+        wakeSimulation();
       });
 
       btnModeMacro.addEventListener('click', () => {
@@ -812,13 +920,35 @@
         btnModeMacro.classList.add('active');
         btnModeModule.classList.remove('active');
         btnReset.click();
+        wakeSimulation();
+      });
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+          if (animId !== null) {
+            cancelAnimationFrame(animId);
+            animId = null;
+          }
+        } else if (simRunning && !settled && !prefersReducedMotion) {
+          scheduleDraw();
+        } else {
+          drawFrameOnly();
+        }
       });
 
       // Start initial selection
       const appCore = nodeMap.get('app_core');
       if (appCore) showNodeDetails(appCore);
 
-      requestAnimationFrame(draw);
+      if (prefersReducedMotion) {
+        for (let i = 0; i < 60; i++) {
+          if (updatePhysics() < 0.05) break;
+        }
+        settled = true;
+        drawFrameOnly();
+      } else {
+        scheduleDraw();
+      }
     })();
   </script>
 </body>

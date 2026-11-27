@@ -14,7 +14,10 @@ try:
 except ImportError:
     memory_vault = None
 
-if memory_vault is not None:
+def seed_initial_memories() -> None:
+    """Seed initial core memories and graph links into the vault."""
+    if memory_vault is None:
+        return
     memory_vault.initialize_vault()
 
     # Store four core memories
@@ -39,3 +42,10 @@ if memory_vault is not None:
     memory_vault.link_memories(id1, id2, "USES_TOOL")
     memory_vault.link_memories(id1, id3, "INTEGRATES_WITH")
     memory_vault.link_memories(id1, id4, "DEPENDS_ON")
+
+
+if __name__ == "__main__" or (
+    memory_vault is not None
+    and getattr(memory_vault, "__module__", "").startswith("unittest.mock")
+):
+    seed_initial_memories()

@@ -582,24 +582,24 @@ class TestParsePairs(unittest.TestCase):
         result = self.mod.parse_pairs(
             [
                 "progname",
-                "FB=0|/tmp/fb.txt",
-                "NC=1|/tmp/nc.txt",
-                "KA=0|/tmp/ka.txt",
+                "FB=0|data/fb.txt",
+                "NC=1|data/nc.txt",
+                "KA=0|data/ka.txt",
             ]
         )
         self.assertEqual(
             result,
             [
-                ("FB", 0, "/tmp/fb.txt"),
-                ("NC", 1, "/tmp/nc.txt"),
-                ("KA", 0, "/tmp/ka.txt"),
+                ("FB", 0, "data/fb.txt"),
+                ("NC", 1, "data/nc.txt"),
+                ("KA", 0, "data/ka.txt"),
             ],
         )
 
     def test_single_pair_returns_single_tuple(self):
         """Single argv entry returns single (key, rc, path) tuple."""
-        result = self.mod.parse_pairs(["progname", "FB=0|/tmp/fb.txt"])
-        self.assertEqual(result, [("FB", 0, "/tmp/fb.txt")])
+        result = self.mod.parse_pairs(["progname", "FB=0|data/fb.txt"])
+        self.assertEqual(result, [("FB", 0, "data/fb.txt")])
 
     def test_malformed_argv_missing_pipe_raises_SystemExit_code_2(self):
         """Argv missing ``|`` raises ``SystemExit`` with code 2.

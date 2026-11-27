@@ -20,10 +20,8 @@ singleton's registration cache. ``conftest.py`` auto-wires this for
 pytest; CLI boot is single-process so the guard is moot there.
 """
 
-import os
 import subprocess
-import threading
-from typing import Optional, List, Dict, Tuple, Any
+from typing import Optional, List, Dict, Any
 
 from logging_config import get_logger
 
@@ -152,7 +150,7 @@ def review_file(workspace_path: str, filepath: str) -> CodeReviewResult:
     try:
         ci = factory.resolve(workspace_path)
     except KeyError:
-        raise WorkspaceNotRegisteredError(workspace_path)
+        raise WorkspaceNotRegisteredError(workspace_path) from None
 
     result = CodeReviewResult(filepath=filepath)
 

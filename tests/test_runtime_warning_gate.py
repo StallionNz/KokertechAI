@@ -35,9 +35,7 @@ the positive trip-tests fail loudly and surface a CI break.
 from __future__ import annotations
 
 import os
-import sys
 import unittest
-import warnings
 
 import pytest
 

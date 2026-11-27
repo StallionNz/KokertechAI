@@ -7,6 +7,7 @@ from PyQt6.QtGui import QBrush, QColor
 from PyQt6.QtWidgets import QListWidgetItem
 
 import plugin_registry
+from time_utils import local_stamp_str
 
 
 class AppPluginMixin:
@@ -178,12 +179,12 @@ class AppPluginMixin:
 
     def run_vault_cleaner(self):
         import vault_cleaner
-        from datetime import datetime
         try:
-            ts = datetime.now().strftime('%H:%M:%S')
+            ts = local_stamp_str('%H:%M:%S')
             self.log_to_audit(f"[{ts}] Running Vault Cleaner...")
             vault_cleaner.run()
             self.log_to_audit(f"[{ts}] Vault Cleaner completed.")
             self.render_knowledge_graph()
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — vault-cleaner boundary reports to the audit log
+            # silent-catch audit: intentional — the failure is reported to the audit log here.
             self.log_to_audit(f"Vault Cleaner error: {str(e)}")

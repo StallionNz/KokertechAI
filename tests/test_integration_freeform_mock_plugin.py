@@ -10,7 +10,6 @@ Also verifies plugin schema injection into system prompts for both modes.
 
 import json
 import os
-import sys
 import unittest
 from unittest.mock import patch, MagicMock
 
@@ -30,7 +29,7 @@ def _ctrl():
     # stay in sync after _refresh_history_mirror() calls.
     try:
         c._history_svc.history = []
-    except Exception:
+    except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
         pass
     return c
 

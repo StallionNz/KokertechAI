@@ -1,4 +1,4 @@
-import unittest, os, tempfile, sys
+import unittest, os, tempfile
 from unittest.mock import patch
 import plugin_registry as pr
 
@@ -985,3 +985,61 @@ class TestPluginHookBus(unittest.TestCase):
             "file_path": WORKSPACE_DIR,
         })
         self.assertIn("Workspace containment violation", res_delete_root)
+
+        # Mutating protected path is blocked
+        res_protected = self.reg.execute_command({
+            "action": "DELETE_FILE",
+            "path": "config.py",
+        })
+        self.assertIn("protected workspace path", res_protected)
+
+        # Reading secret path is blocked
+        self.reg.plugins["READ_FILE"] = lambda intent: "secret"
+        self.reg.metadata["READ_FILE"] = {"permissions": ["fs_read"]}
+        res_secret = self.reg.execute_command({
+            "action": "READ_FILE",
+            "path": ".env",
+        })
+        self.assertIn("secret workspace path", res_secret)
+
+        # Nested WEBHOOK payload targeting secret/protected/recursive paths is blocked
+        self.reg.plugins["WEBHOOK"] = lambda intent: "dispatched"
+        self.reg.metadata["WEBHOOK"] = {"permissions": ["system"]}
+        res_nested_secret = self.reg.execute_command({
+            "action": "WEBHOOK",
+            "target": "READ_FILE",
+            "payload": {"path": "app_settings.json"},
+        })
+        self.assertIn("secret workspace path", res_nested_secret)
+
+        res_nested_protected = self.reg.execute_command({
+            "action": "WEBHOOK",
+            "target": "DELETE_FILE",
+            "payload": {"path": "plugins/write_file.py"},
+        })
+        self.assertIn("protected workspace path", res_nested_protected)
+
+        res_nested_recursive = self.reg.execute_command({
+            "action": "WEBHOOK",
+            "target": "WEBHOOK",
+            "payload": {"target": "MOCK_ACTION"},
+        })
+        self.assertIn("Recursive WEBHOOK", res_nested_recursive)
+
+    def test_mcp_extra_commands_registered_at_startup_and_network_default_blocked(self):
+        """ANTI-FRAGILITY: MCP_DISCOVER & MCP_CALL register at startup; network tools default-deny."""
+        self.assertIn("MCP_CONNECT", pr.registry.plugins)
+        self.assertIn("MCP_DISCOVER", pr.registry.plugins)
+        self.assertIn("MCP_CALL", pr.registry.plugins)
+
+        self.reg.plugins["NET_TOOL"] = lambda intent: "net ok"
+        self.reg.metadata["NET_TOOL"] = {"permissions": ["network"]}
+        with patch.dict("plugin_registry.CONFIG", {"allow_network_tools": False}, clear=True):
+            res_blocked = self.reg.execute_command({"action": "NET_TOOL"})
+            self.assertIn("[BLOCKED]", res_blocked)
+        with patch.dict("plugin_registry.CONFIG", {}, clear=True):
+            res_default_blocked = self.reg.execute_command({"action": "NET_TOOL"})
+            self.assertIn("[BLOCKED]", res_default_blocked)
+        with patch.dict("plugin_registry.CONFIG", {"allow_network_tools": True}, clear=True):
+            res_allowed = self.reg.execute_command({"action": "NET_TOOL"})
+            self.assertEqual(res_allowed, "net ok")

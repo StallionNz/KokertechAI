@@ -30,12 +30,17 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 from urllib.parse import urlparse
 
-from config import CONFIG
+from config import CONFIG, __version__
 from logging_config import get_logger
-from plugin_registry import registry
+from plugin_registry import registry, result_indicates_failure
 
 
 logger = get_logger(name="MCPServer")
+
+try:
+    from mcp_client import MCP_PROTOCOL_VERSION
+except ImportError:
+    MCP_PROTOCOL_VERSION = "2024-11-05"
 
 # Module-level state for HTTP server lifecycle
 _http_server = None
@@ -86,7 +91,10 @@ def handle_call_tool(name, arguments):
         intent = {**args, "action": name}
         result = registry.execute_command(intent)
         res_str = str(result)
-        if res_str.startswith("[ERROR]") or res_str.startswith("[EXECUTION FATAL ERROR]"):
+        # In-band refusals (❌ security exceptions, [BLOCKED] policy denials)
+        # must be isError too: an MCP client that sees them as success reports
+        # a blocked delete as a completed one.
+        if result_indicates_failure(res_str):
             return {"isError": True, "content": [{"type": "text", "text": res_str}]}
         return {"content": [{"type": "text", "text": res_str}]}
     except (OSError, ValueError, RuntimeError, TypeError, KeyError) as e:
@@ -97,8 +105,11 @@ def handle_jsonrpc(request_body):
     """Handle a JSON-RPC request, return JSON-RPC response."""
     try:
         req = json.loads(request_body)
-    except (json.JSONDecodeError, ValueError):
+    except (json.JSONDecodeError, ValueError, TypeError):
         return json.dumps({"jsonrpc": "2.0", "error": {"code": -32700, "message": "Parse error"}, "id": None})
+
+    if not isinstance(req, dict):
+        return json.dumps({"jsonrpc": "2.0", "error": {"code": -32600, "message": "Invalid Request"}, "id": None})
 
     method = req.get("method", "")
     req_id = req.get("id")
@@ -108,21 +119,48 @@ def handle_jsonrpc(request_body):
         return None
 
     if method == "initialize":
-        return json.dumps({"jsonrpc": "2.0", "result": {"protocolVersion": "2025-03-26"}, "id": req_id})
+        return json.dumps({
+            "jsonrpc": "2.0",
+            "result": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": {
+                    "name": "kokertech-mcp",
+                    "version": str(__version__),
+                },
+            },
+            "id": req_id,
+        })
 
     if method == "tools/list":
         try:
             result = handle_list_tools()
             return json.dumps({"jsonrpc": "2.0", "result": result, "id": req_id})
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — JSON-RPC tools/list boundary returns error object
+            logger.warning(f"JSON-RPC tools/list failed: {e}")
             return json.dumps({"jsonrpc": "2.0", "error": {"code": -32603, "message": str(e)}, "id": req_id})
 
     if method == "tools/call":
         try:
-            params = req.get("params", {})
-            result = handle_call_tool(params.get("name", ""), params.get("arguments", {}))
+            params = req.get("params")
+            if not isinstance(params, dict):
+                return json.dumps({
+                    "jsonrpc": "2.0",
+                    "error": {"code": -32602, "message": "Invalid params: expected JSON object"},
+                    "id": req_id,
+                })
+            tool_name = params.get("name", "")
+            arguments = params.get("arguments", {})
+            if not isinstance(tool_name, str) or not isinstance(arguments, dict):
+                return json.dumps({
+                    "jsonrpc": "2.0",
+                    "error": {"code": -32602, "message": "Invalid params: 'name' must be string and 'arguments' must be object"},
+                    "id": req_id,
+                })
+            result = handle_call_tool(tool_name, arguments)
             return json.dumps({"jsonrpc": "2.0", "result": result, "id": req_id})
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — JSON-RPC tools/call boundary returns error object
+            logger.warning(f"JSON-RPC tools/call failed: {e}")
             return json.dumps({"jsonrpc": "2.0", "error": {"code": -32603, "message": str(e)}, "id": req_id})
 
     return json.dumps({"jsonrpc": "2.0", "error": {"code": -32601, "message": "Method not found"}, "id": req_id})
@@ -132,29 +170,58 @@ class _MCPHandler(BaseHTTPRequestHandler):
     """HTTP request handler that dispatches JSON-RPC requests with DNS-rebinding & Origin defense."""
 
     def _authenticate(self):
-        """Validate Host, Origin, and optional mcp_api_key before processing requests.
+        """Validate Host, Origin, and mcp_api_key before processing requests.
 
         Returns (allowed: bool, status_code: int, message: str).
         """
+        expected_key = str(CONFIG.get("mcp_api_key", "") or "").strip() if isinstance(CONFIG, dict) else ""
+        require_key = bool(CONFIG.get("mcp_require_api_key", False)) if isinstance(CONFIG, dict) else False
+        bound_addr = getattr(getattr(self, "server", None), "server_address", ("127.0.0.1", 0))
+        bound_host = str(bound_addr[0]).strip().lower() if isinstance(bound_addr, tuple) and bound_addr else "127.0.0.1"
+
         raw_host = (self.headers.get("Host") or "").strip().lower()
-        if raw_host:
-            if raw_host.startswith("["):
-                host_only = raw_host.split("]")[0] + "]"
-            else:
-                host_only = raw_host.split(":")[0]
-            if host_only not in _LOOPBACK_HOSTS:
-                logger.warning(f"MCP HTTP request rejected: untrusted Host header '{raw_host}'")
+        if not raw_host:
+            logger.warning("MCP HTTP request rejected: missing Host header")
+            return False, 403, "Forbidden: missing Host header"
+        if raw_host.startswith("["):
+            if "]" not in raw_host:
+                logger.warning(f"MCP HTTP request rejected: malformed IPv6 Host header '{raw_host}'")
                 return False, 403, "Forbidden: untrusted Host header"
+            host_only = raw_host.split("]")[0] + "]"
+        elif raw_host.count(":") > 1:
+            host_only = f"[{raw_host}]"
+        else:
+            host_only = raw_host.split(":")[0]
+
+        if not host_only.strip("[]"):
+            logger.warning(f"MCP HTTP request rejected: empty host in Host header '{raw_host}'")
+            return False, 403, "Forbidden: untrusted Host header"
+
+        wildcard_hosts = ("0.0.0.0", "::", "[::]")  # noqa: S104
+        lan_key_mode = bool(expected_key) and bound_host not in _LOOPBACK_HOSTS
+        allowed_hosts = set(_LOOPBACK_HOSTS)
+        if lan_key_mode and bound_host not in wildcard_hosts:
+            allowed_hosts.add(bound_host)
+        if host_only not in allowed_hosts and not (lan_key_mode and bound_host in wildcard_hosts):
+            logger.warning(f"MCP HTTP request rejected: untrusted Host header '{raw_host}'")
+            return False, 403, "Forbidden: untrusted Host header"
 
         raw_origin = (self.headers.get("Origin") or "").strip().lower()
-        if raw_origin and raw_origin != "null":
+        if raw_origin:
+            if raw_origin == "null":
+                logger.warning("MCP HTTP request rejected: null Origin header")
+                return False, 403, "Forbidden: cross-origin request rejected"
             parsed = urlparse(raw_origin)
             origin_host = (parsed.hostname or "").lower()
-            if origin_host not in _LOOPBACK_HOSTS:
+            if parsed.scheme not in ("http", "https") or not origin_host:
+                logger.warning(f"MCP HTTP request rejected: invalid Origin header '{raw_origin}'")
+                return False, 403, "Forbidden: cross-origin request rejected"
+            if origin_host not in allowed_hosts and not (lan_key_mode and origin_host == host_only.strip("[]")):
                 logger.warning(f"MCP HTTP request rejected: cross-origin '{raw_origin}'")
                 return False, 403, "Forbidden: cross-origin request rejected"
 
-        expected_key = str(CONFIG.get("mcp_api_key", "") or "").strip() if isinstance(CONFIG, dict) else ""
+        if not expected_key and (require_key or bound_host not in _LOOPBACK_HOSTS):
+            return False, 401, "Unauthorized: mcp_api_key is required for MCP HTTP access"
         if expected_key:
             auth_header = (self.headers.get("Authorization") or "").strip()
             token = ""
@@ -224,6 +291,13 @@ def start_http_server(host="127.0.0.1", port=9100):
     if _http_server is not None and _http_server_running:
         return _http_server, _http_server_thread
 
+    norm_host = str(host or "").strip().lower()
+    expected_key = str(CONFIG.get("mcp_api_key", "") or "").strip() if isinstance(CONFIG, dict) else ""
+    if norm_host not in _LOOPBACK_HOSTS and not expected_key:
+        raise ValueError(
+            "Refusing to bind MCP HTTP server to non-loopback address without 'mcp_api_key' configured."
+        )
+
     server = _ThreadedHTTPServer((host, port), _MCPHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -248,7 +322,7 @@ def stop_http_server(timeout=5):
     try:
         _http_server.shutdown()
         _http_server.server_close()
-    except Exception:
+    except Exception:  # noqa: BLE001, S110 — HTTP server shutdown cleanup
         pass
 
     if _http_server_thread is not None and _http_server_thread.is_alive():

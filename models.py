@@ -9,9 +9,9 @@ Usage:
     from models import ChatMessage, MemoryEntry, PluginResult, Command, AIResponse
 """
 
-from typing import Optional, List, Dict, Tuple, Any
+from typing import Optional, List, Dict, Any, Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from logging_config import get_logger
 
@@ -82,25 +82,19 @@ class ToolCall:
         self.function = function or FunctionCall()
 
 
-class AIResponse:
+class AIResponse(BaseModel):
     """Represents an AI response with thinking, final output, and tool calls."""
-    def __init__(self, thinking: str = "", final: str = "", ts: Optional[str] = None,
-                 command: Optional["Command"] = None, tool_calls: list = None,
-                 error: Optional[str] = None):
-        self.thinking = thinking
-        self.final = final
-        self.ts = ts
-        self.command = command
-        self.tool_calls = tool_calls or []
-        self.error = error
 
-    def model_dump(self) -> dict:
-        """Return a dict representation matching Pydantic model_dump()."""
-        return {
-            "thinking": self.thinking,
-            "final": self.final,
-            "ts": self.ts,
-            "command": self.command,
-            "tool_calls": self.tool_calls,
-            "error": self.error,
-        }
+    model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
+
+    thinking: str = ""
+    final: str = ""
+    ts: Optional[str] = None
+    command: Optional[Union[Dict[str, Any], Command]] = None
+    tool_calls: List[Union[ToolCall, Dict[str, Any]]] = Field(default_factory=list)
+    error: Optional[str] = None
+
+    @field_validator("tool_calls", mode="before")
+    @classmethod
+    def _coerce_none_tool_calls(cls, v: Any) -> Any:
+        return [] if v is None else v

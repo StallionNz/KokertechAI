@@ -9,7 +9,6 @@ app_lifecycle.closeEvent so the count also surfaces during the
 import os
 import shutil
 import sqlite3
-import sys
 import tempfile
 import unittest
 from contextlib import contextmanager
@@ -187,7 +186,7 @@ class TestRunPresentDBBranch(unittest.TestCase):
         conn = sqlite3.connect(self._db_path)
         try:
             for table in ("core_memories", "memory_links", "bias_ledger", "growth_arcs"):
-                cursor = conn.execute(f"SELECT COUNT(*) FROM {table}")
+                cursor = conn.execute(f"SELECT COUNT(*) FROM {table}")  # noqa: S608 — table comes from a fixed literal in the test
                 self.assertEqual(
                     cursor.fetchone()[0], 0,
                     f"{table} should be wiped to 0 rows post-run()",

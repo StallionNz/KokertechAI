@@ -21,6 +21,9 @@ Rules encoded here (all measured, see the known-failures operating notes):
      fastest and lowest-memory (measured 29.6s / 667 MB vs 32.9s / 2186 MB at
      -n 2).
   4. Deterministic order (sorted); each chunk a fresh pytest process.
+  5. Full-run baseline gate: verifies aggregate test count against
+     tests/_baseline_test_count.json and pytest.ini test_drop_threshold so
+     chunked runs cannot silently pass when test files are dropped.
 
 Per chunk: fresh log in _scratch/chunked_runs/chunk_NN.log, wall time,
 pass/fail/skip counts parsed from the pytest summary, and FAILED test names
@@ -37,12 +40,14 @@ Exit code: 0 = no infra problems (test failures are listed, not infra);
 """
 import argparse
 import glob
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TESTS = os.path.join(ROOT, "tests")
@@ -58,25 +63,14 @@ HEAVY = (
     "test_git_tracker_tab.py",
 )
 
-# Resource-heavy files that get their OWN chunk with a capped worker count.
-# 2026-10-04: test_stress_integration.py crashed its 15-file chunk (07) with
-# `MemoryError:` + `[gw1] node down` under the default `-n auto`. Its slowest
-# test (TestCrewIntegrationStress::test_crewai_empty_task, ~37.5 s) plus 14
-# sibling files exhausted memory across workers.
-#
-# Worker-count tuning (2026-10-04, 2 runs each, aggregate python.exe RSS):
-#   -n 0: 29.6s /  667 MB   <-- fastest AND lowest memory
-#   -n 1: 32.5s /  748 MB
-#   -n 2: 32.9s / 2186 MB
-#   -n 3: 28.7s / 1530 MB
-#   -n 4: 29.8s / 1903 MB
-# With `--dist loadscope` one file = one worker, so xdist buys NO parallelism
-# here — it only adds worker overhead and memory. Serial (-n 0) wins on both
-# axes and removes the MemoryError class entirely.
-# Maps filename -> worker count for the isolated chunk (0 = serial).
 ISOLATED = {
     "test_stress_integration.py": 0,
 }
+
+_SUMMARY_LINE_RE = re.compile(
+    r"^(?:=+\s*)?(\d+\s+(?:passed|failed|skipped|errors?|xfailed|xpassed|warnings?|deselected).*?\s+in\s+[\d.]+s(?:\s*\([^)]+\))?)\s*(?:=+)?\s*$",
+    re.MULTILINE,
+)
 
 
 def build_chunks():
@@ -137,22 +131,72 @@ def run_chunk(i, chunk):
 
 
 def parse_log(path):
-    """Extract counts + FAILED names from a chunk log (best effort)."""
+    """Extract counts + FAILED names from the trailing pytest summary footer."""
     with open(path, encoding="utf-8", errors="replace") as f:
         text = f.read()
 
+    summary_matches = _SUMMARY_LINE_RE.findall(text)
+    summary = summary_matches[-1] if summary_matches else ""
+
     def count(pattern):
-        m = re.search(pattern, text)
-        return int(m.group(1)) if m else 0
+        if not summary:
+            return 0
+        hits = re.findall(pattern, summary)
+        return int(hits[-1]) if hits else 0
 
     return {
-        "passed": count(r"(\d+) passed"),
-        "failed": count(r"(\d+) failed"),
-        "skipped": count(r"(\d+) skipped"),
-        "errors": count(r"(\d+) error"),
+        "passed": count(r"(\d+)\s+passed"),
+        "failed": count(r"(\d+)\s+failed"),
+        "skipped": count(r"(\d+)\s+skipped"),
+        "errors": count(r"(\d+)\s+errors?"),
+        "xfailed": count(r"(\d+)\s+xfailed"),
+        "xpassed": count(r"(\d+)\s+xpassed"),
         "failed_names": re.findall(r"^FAILED (tests/\S+)", text, re.M),
         "internalerror": "INTERNALERROR" in text,
     }
+
+
+def _read_drop_threshold(root_dir: str = ROOT) -> int:
+    ini_path = Path(root_dir) / "pytest.ini"
+    if ini_path.is_file():
+        m = re.search(r"^\s*test_drop_threshold\s*=\s*(\d+)", ini_path.read_text(encoding="utf-8", errors="replace"), re.M)
+        if m:
+            return int(m.group(1))
+    return 5
+
+
+def assert_full_suite_test_count(total_collected: int, root_dir: str = ROOT) -> tuple[bool, str]:
+    """Verify aggregate test count across all chunks against tests/_baseline_test_count.json."""
+    baseline_path = Path(root_dir) / "tests" / "_baseline_test_count.json"
+    if not baseline_path.is_file():
+        return True, f"[test-count gate] Baseline missing at {baseline_path}; skipping check."
+
+    if os.environ.get("KOKERTECH_UPDATE_TEST_BASELINE") == "1":
+        baseline_path.write_text(
+            json.dumps({"count": total_collected, "updated": "auto"}, indent=2),
+            encoding="utf-8",
+        )
+        return True, f"[test-count gate] Baseline UPDATED to {total_collected} ({baseline_path})"
+
+    try:
+        baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+        expected = int(baseline.get("count", 0))
+    except (json.JSONDecodeError, ValueError, KeyError, OSError) as err:
+        return False, f"[test-count gate] Baseline unreadable at {baseline_path}: {err}"
+
+    threshold = _read_drop_threshold(root_dir)
+    drop = expected - total_collected
+    if drop > threshold:
+        return False, (
+            f"Test-count CI gate FAILED: expected ~{expected} tests, got {total_collected} "
+            f"(drop of {drop} exceeds threshold of {threshold}; baseline={baseline_path})."
+        )
+    if drop > 0:
+        return True, (
+            f"[test-count gate] Test count {total_collected} vs baseline {expected} "
+            f"({drop} fewer — within threshold of {threshold})."
+        )
+    return True, f"[test-count gate] Test count {total_collected} >= baseline {expected} (OK)."
 
 
 def main():
@@ -164,7 +208,7 @@ def main():
     os.makedirs(LOG_DIR, exist_ok=True)
     chunks = build_chunks()
 
-    totals = {"passed": 0, "failed": 0, "skipped": 0, "errors": 0}
+    totals = {"passed": 0, "failed": 0, "skipped": 0, "errors": 0, "xfailed": 0, "xpassed": 0}
     all_failed_names = []
     infra_chunks = []
 
@@ -177,7 +221,7 @@ def main():
         rc, elapsed, log_path = run_chunk(i, chunk)
         res = parse_log(log_path)
         for k in totals:
-            totals[k] += res[k]
+            totals[k] += res.get(k, 0)
         all_failed_names.extend(res["failed_names"])
 
         if rc is None:
@@ -185,6 +229,12 @@ def main():
             verdict = "INFRA:TIMEOUT"
         elif res["internalerror"] or rc not in (0, 1):
             infra_chunks.append((i, f"exit {rc}" + (" + INTERNALERROR" if res["internalerror"] else "")))
+            verdict = "INFRA:CRASH"
+        elif rc == 0 and (res["failed"] > 0 or res["errors"] > 0):
+            infra_chunks.append((i, f"exit 0 despite {res['failed']} failed / {res['errors']} errors"))
+            verdict = "INFRA:MISMATCH"
+        elif rc == 1 and res["failed"] == 0 and res["errors"] == 0:
+            infra_chunks.append((i, "exit 1 with 0 parsed failures/errors"))
             verdict = "INFRA:CRASH"
         else:
             verdict = "clean" if rc == 0 else "tests-failed"
@@ -194,6 +244,15 @@ def main():
         print(f"  chunk {i:02d}: {verdict} | {counts} | {elapsed:.1f}s | {log_path}", flush=True)
         for name in res["failed_names"]:
             print(f"    FAILED {name}", flush=True)
+
+    baseline_ok = True
+    if args.start == 0 and not infra_chunks:
+        total_collected = (
+            totals["passed"] + totals["failed"] + totals["skipped"]
+            + totals["errors"] + totals["xfailed"] + totals["xpassed"]
+        )
+        baseline_ok, gate_msg = assert_full_suite_test_count(total_collected, ROOT)
+        print(gate_msg, flush=True)
 
     print("\n===== SUMMARY =====")
     print(f"chunks run: {len(chunks) - args.start} | infra-problem chunks: {len(infra_chunks)}")
@@ -205,7 +264,7 @@ def main():
         print(f"failed tests ({len(all_failed_names)}):")
         for name in all_failed_names:
             print(f"  {name}")
-    return 1 if (infra_chunks or totals['failed'] > 0 or totals['errors'] > 0) else 0
+    return 1 if (infra_chunks or not baseline_ok or totals["failed"] > 0 or totals["errors"] > 0) else 0
 
 
 if __name__ == "__main__":

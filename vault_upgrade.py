@@ -11,10 +11,9 @@ Both share the same audit-before-mutate pattern via utils.log_scanner.
 """
 
 import os
-import shutil
 import sqlite3
 
-from config import CONFIG
+from config import CONFIG, DB_PATH
 from logging_config import get_logger
 from utils.log_scanner import scan_execution_log
 
@@ -25,7 +24,8 @@ LOG_FILE = os.path.join(
     "execution_log.txt",
 )
 
-db_path = CONFIG.get("db_path", "kokertech_vault.db")
+db_path = CONFIG.get("db_path") or DB_PATH
+_INITIAL_DB_PATH = db_path
 
 
 def upgrade_schema():
@@ -37,40 +37,56 @@ def upgrade_schema():
     """
     # ── Audit ────────────────────────────────────────────────────
     warning_count = scan_execution_log(LOG_FILE, logger)
+    import config as _cfg
+    target_db = db_path if db_path != _INITIAL_DB_PATH else (CONFIG.get("db_path") or _cfg.DB_PATH)
 
     # ── Snapshot before mutating ─────────────────────────────────
-    # ALTER TABLE is not reversible; keep one point-in-time copy so a failed
-    # or unwanted upgrade can be restored without hand-recovering the vault.
-    if os.path.isfile(db_path):
-        backup_path = db_path + ".pre_upgrade.bak"
+    # ALTER TABLE is not reversible; keep one point-in-time online SQLite
+    # backup (including WAL frames) and abort if snapshotting fails.
+    if os.path.isfile(target_db):
+        backup_path = target_db + ".pre_upgrade.bak"
         try:
-            shutil.copy2(db_path, backup_path)
+            src_conn = sqlite3.connect(target_db, timeout=15.0)
+            try:
+                dst_conn = sqlite3.connect(backup_path, timeout=15.0)
+                try:
+                    src_conn.backup(dst_conn)
+                finally:
+                    dst_conn.close()
+            finally:
+                src_conn.close()
             logger.info(f"Pre-upgrade snapshot written: {backup_path}")
-        except OSError as exc:
-            logger.warning(f"Pre-upgrade snapshot failed (continuing): {exc}")
+        except (sqlite3.Error, OSError) as exc:
+            logger.error(f"Pre-upgrade snapshot failed (aborting upgrade): {exc}")
+            raise
 
     # ── Mutate ───────────────────────────────────────────────────
-    conn = sqlite3.connect(db_path, timeout=15.0)
+    conn = sqlite3.connect(target_db, timeout=15.0)
     try:
         cursor = conn.cursor()
+        try:
+            existing_cols = {
+                row[1]
+                for row in cursor.execute("PRAGMA table_info(core_memories)").fetchall()
+            }
+            for col, col_type in [
+                ("last_accessed", "TEXT"),
+                ("metadata", "TEXT"),
+                ("tags", "TEXT"),
+            ]:
+                if col not in existing_cols:
+                    cursor.execute(
+                        f"ALTER TABLE core_memories ADD COLUMN {col} {col_type}"
+                    )
 
-        # Add new columns if they don't already exist
-        for col, col_type in [
-            ("last_accessed", "TEXT"),
-            ("metadata", "TEXT"),
-            ("tags", "TEXT"),
-        ]:
-            try:
-                cursor.execute(
-                    f"ALTER TABLE core_memories ADD COLUMN {col} {col_type}"
-                )
-            except sqlite3.OperationalError:
-                pass  # column already exists
-
-        # Record the schema revision so future migrations can detect this
-        # state instead of re-running ALTER TABLE blindly.
-        cursor.execute("PRAGMA user_version = 3")
-        conn.commit()
+            cur_ver_row = cursor.execute("PRAGMA user_version").fetchone()
+            cur_ver = int(cur_ver_row[0]) if cur_ver_row else 0
+            if cur_ver < 3:
+                cursor.execute("PRAGMA user_version = 3")
+            conn.commit()
+        except sqlite3.Error:
+            conn.rollback()
+            raise
         logger.ok(
             f"Schema expansion complete: added last_accessed, metadata, tags "
             f"to core_memories (warnings={warning_count})"

@@ -8,14 +8,12 @@ Sprint 8.1: TTS engine upgraded from Windows SAPI to Piper TTS with SAPI fallbac
 """
 
 import os
-import time
-import json
 import queue
 import threading
-from datetime import datetime, timedelta
 
 from logging_config import get_logger
 from ai_base import get_provider
+from time_utils import local_stamp_str
 
 
 logger = get_logger(name="MemoryVault")
@@ -237,10 +235,10 @@ class VoiceOutput:
         # Init phase: try Piper, fall back to SAPI
         try:
             self._init_piper()
-        except Exception:
+        except Exception:  # noqa: BLE001 — Piper TTS init fallback to SAPI
             try:
                 self._init_sapi()
-            except Exception:
+            except Exception:  # noqa: BLE001 — SAPI TTS init failure (logged)
                 logger.warning("TTS initialisation failed completely")
                 self._init_done.set()
                 return
@@ -259,7 +257,7 @@ class VoiceOutput:
                     self._speak_piper(item)
                 elif self._engine_type == "sapi":
                     self._speak_sapi(item)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — TTS speak loop guard (logged)
                 logger.warning(f"TTS speak error: {exc}")
 
 
@@ -279,18 +277,22 @@ class ScreenCapture:
         """Capture a monitor and return ``(filepath, window_title)``."""
         import mss
         import mss.tools
-        from datetime import datetime
 
         sct = mss.MSS()
-        monitors = sct.monitors
-        idx = monitor_index if monitor_index < len(monitors) else 1
-        monitor = monitors[idx]
-        sct_img = sct.grab(monitor)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        fname = f"screen_{ts}.png"
-        filepath = os.path.join(self.save_dir, fname)
-        mss.tools.to_png(sct_img.rgb, sct_img.size, output=filepath)
-        return filepath, ""
+        try:
+            monitors = sct.monitors
+            idx = monitor_index if 0 < monitor_index < len(monitors) else 1
+            monitor = monitors[idx]
+            sct_img = sct.grab(monitor)
+            ts = local_stamp_str("%Y%m%d_%H%M%S")
+            fname = f"screen_{ts}.png"
+            filepath = os.path.join(self.save_dir, fname)
+            mss.tools.to_png(sct_img.rgb, sct_img.size, output=filepath)
+            return filepath, ""
+        finally:
+            close_fn = getattr(sct, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     def cleanup(self, max_files=10):
         """Remove oldest screenshots when count exceeds *max_files*."""
@@ -302,7 +304,7 @@ class ScreenCapture:
             while len(files) > max_files:
                 oldest = files.pop(0)
                 os.remove(os.path.join(self.save_dir, oldest))
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — screenshot retention cleanup (logged)
             logger.warning("ScreenCapture cleanup error: %s", e)
 
 
@@ -319,7 +321,7 @@ class VisionAnalyzer:
         self.provider_name = provider_name or config.CONFIG.get("active_provider", "")
         self.model_name = model_name or config.CONFIG.get("vision_model", "")
 
-    def analyze(self, image_path, context=None):
+    def analyze(self, image_path, context=None, prompt=None, max_tokens=512):
         """Describe *image_path* using the vision model.
 
         Returns the description string, or an error message on failure.
@@ -336,18 +338,30 @@ class VisionAnalyzer:
             return "Error: Missing dependency 'PIL' (Pillow). Install with: pip install Pillow"
 
         try:
-            img = Image.open(image_path)
-            img = img.convert("RGB")
-            img.thumbnail((512, 512))
-            import io
-            buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=85)
-            b64 = base64.b64encode(buf.getvalue()).decode()
-        except Exception as exc:
+            opened = Image.open(image_path)
+            enter_fn = getattr(opened, "__enter__", None)
+            exit_fn = getattr(opened, "__exit__", None)
+            raw_img = enter_fn() if callable(enter_fn) else opened
+            try:
+                img = raw_img.convert("RGB") if getattr(raw_img, "mode", None) != "RGB" else raw_img
+                img.thumbnail((512, 512))
+                import io
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=85)
+                b64 = base64.b64encode(buf.getvalue()).decode()
+            finally:
+                if callable(exit_fn):
+                    exit_fn(None, None, None)
+                else:
+                    close_fn = getattr(opened, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+        except Exception as exc:  # noqa: BLE001 — image encode failure returned to caller
+            logger.warning("Copilot image encode failed", exc_info=True)
             return f"Error: {exc}"
 
-        prompt = context or "Describe this image."
-        provider = get_provider()
+        prompt = prompt or context or "Describe this image."
+        provider = get_provider(self.provider_name) if self.provider_name else get_provider()
         messages = [{
             "role": "user",
             "content": [
@@ -356,7 +370,7 @@ class VisionAnalyzer:
             ],
         }]
         result = provider.chat_completion(
-            messages=messages, model=self.model_name, max_tokens=500,
+            messages=messages, model=self.model_name, max_tokens=max_tokens,
         )
         if isinstance(result, dict):
             if result.get("error"):

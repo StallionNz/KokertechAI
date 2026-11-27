@@ -1,7 +1,7 @@
 """Tests for AppUIMixin methods not covered by test_app_mixins.py."""
 
 import unittest
-from unittest.mock import MagicMock, patch, call, ANY
+from unittest.mock import MagicMock, patch
 
 from PyQt6.QtWidgets import QPushButton, QLabel, QCheckBox, QTabWidget
 
@@ -1267,4 +1267,167 @@ class TestWelcomeCard(unittest.TestCase):
         self.ui._show_welcome_card_if_empty()
         self.ui.chat_display.setHtml.assert_not_called()
 
+
+class TestProgressLogBlockCeiling(unittest.TestCase):
+    """Verify _progress_log_display enforces a 500-block ceiling."""
+
+    def setUp(self):
+        self.ui = _make_ui()
+
+    @patch("app_ui.QFrame")
+    @patch("app_ui.QLabel")
+    @patch("app_ui.QProgressBar")
+    @patch("app_ui.QTextBrowser")
+    @patch("app_ui.QVBoxLayout")
+    @patch("app_ui.QHBoxLayout")
+    def test_create_progress_panel_sets_maximum_block_count_500(self, *mocks):
+        self.ui._create_progress_panel()
+        doc = self.ui._progress_log_display.document()
+        doc.setMaximumBlockCount.assert_called_once_with(500)
+
+    def test_real_progress_log_caps_at_500_blocks(self):
+        from PyQt6.QtWidgets import QApplication
+        _app = QApplication.instance() or QApplication([])
+        self.ui._create_progress_panel()
+        try:
+            self.assertEqual(
+                self.ui._progress_log_display.document().maximumBlockCount(),
+                500,
+            )
+            for i in range(525):
+                self.ui._append_progress_log(f"step {i}")
+            self.assertLessEqual(
+                self.ui._progress_log_display.document().blockCount(),
+                500,
+            )
+        finally:
+            self.ui._progress_panel.deleteLater()
+
+
+class TestCardThemeContrast(unittest.TestCase):
+    """Verify chat cards adapt body foreground color to active theme luminance."""
+
+    def setUp(self):
+        self.ui = _make_ui()
+        self.ui.last_user_text = "previous prompt"
+
+    def test_card_text_color_dark_theme_returns_light_text(self):
+        with patch.dict("app_ui.CONFIG", {"active_theme": "Classic (Charcoal)"}, clear=False):
+            self.assertEqual(self.ui._card_text_color(), "#E0E0E0")
+            for html in (
+                self.ui._format_user_card("hello"),
+                self.ui._format_assistant_card("world"),
+                self.ui._format_error_card("fail"),
+            ):
+                self.assertIn("color: #E0E0E0", html)
+
+    def test_card_text_color_light_theme_adapts_to_dark_text(self):
+        themes_with_dark_fg = {
+            "Solarized Light": {"bg": "#FDF6E3", "bg_alt": "#EEE8D5", "text": "#1E293B"},
+        }
+        with patch("app_ui.get_all_themes", return_value=themes_with_dark_fg):
+            with patch.dict("app_ui.CONFIG", {"active_theme": "Solarized Light"}, clear=False):
+                self.assertEqual(self.ui._card_text_color(), "#1E293B")
+                for html in (
+                    self.ui._format_user_card("hello"),
+                    self.ui._format_assistant_card("world"),
+                    self.ui._format_error_card("fail"),
+                ):
+                    self.assertIn("color: #1E293B", html)
+                    self.assertNotIn("color: #E0E0E0", html)
+
+        themes_with_pale_fg = {
+            "Solarized Light": {"bg": "#FDF6E3", "bg_alt": "#EEE8D5", "text": "#F8FAFC"},
+        }
+        with patch("app_ui.get_all_themes", return_value=themes_with_pale_fg):
+            with patch.dict("app_ui.CONFIG", {"active_theme": "Solarized Light"}, clear=False):
+                self.assertEqual(self.ui._card_text_color(), "#111827")
+                for html in (
+                    self.ui._format_user_card("hello"),
+                    self.ui._format_assistant_card("world"),
+                    self.ui._format_error_card("fail"),
+                ):
+                    self.assertIn("color: #111827", html)
+                    self.assertNotIn("color: #E0E0E0", html)
+
+    def test_card_text_color_mid_luminance_and_malformed_text_fallback(self):
+        mid_lum_malformed = {
+            "Mid Gray": {"bg": "#949494", "bg_alt": "#949494", "text": "not-a-color"},
+            "Light Empty": {"bg": "#FFFFFF", "bg_alt": "#FFFFFF", "text": ""},
+        }
+        with patch("app_ui.get_all_themes", return_value=mid_lum_malformed):
+            with patch.dict("app_ui.CONFIG", {"active_theme": "Mid Gray"}, clear=False):
+                self.assertEqual(self.ui._card_text_color(), "#111827")
+            with patch.dict("app_ui.CONFIG", {"active_theme": "Light Empty"}, clear=False):
+                self.assertEqual(self.ui._card_text_color(), "#111827")
+
+    def test_welcome_card_and_suggestion_card_adapt_to_light_theme(self):
+        from PyQt6.QtWidgets import QApplication
+        _app = QApplication.instance() or QApplication([])
+        themes = {"Solarized Light": {"bg": "#FDF6E3", "bg_alt": "#EEE8D5", "text": "#1E293B", "accent1": "#CBD5E1"}}
+        with patch("app_ui.get_all_themes", return_value=themes):
+            with patch.dict("app_ui.CONFIG", {"active_theme": "Solarized Light", "model_file": ""}, clear=False):
+                welcome_html = self.ui._format_welcome_card()
+                self.assertIn("#1E293B", welcome_html)
+                self.assertNotIn("#D1D5DB", welcome_html)
+                self.ui.suggestions_content_layout = MagicMock()
+                self.ui.suggestions_content_layout.count.return_value = 1
+                self.ui.add_suggestion_card({"prediction": "Test light card"})
+                added_card = self.ui.suggestions_content_layout.insertWidget.call_args[0][1]
+                self.assertIn("#EEE8D5", added_card.styleSheet())
+                self.assertNotIn("#252525", added_card.styleSheet())
+                added_card.deleteLater()
+
+
+class TestSecurityAndStreamingAppUI(unittest.TestCase):
+    """Regression tests for URL scheme filtering, alias tab switching, and chunked streaming."""
+
+    def setUp(self):
+        self.ui = _make_ui()
+
+    @patch("PyQt6.QtGui.QDesktopServices")
+    def test_on_anchor_clicked_blocks_file_and_javascript_schemes(self, mock_ds):
+        for bad_url in ("file:///C:/Windows/System32/calc.exe", "javascript:alert(1)", "smb://evil/share"):
+            url = MagicMock()
+            url.toString.return_value = bad_url
+            self.ui._on_anchor_clicked(url)
+        mock_ds.openUrl.assert_not_called()
+
+    def test_switch_to_tab_by_name_normalizes_emoji_and_aliases(self):
+        self.ui.tabs.count.return_value = 4
+        self.ui.tabs.tabText.side_effect = ["Core", "Neural Graph", "Settings", "Tool Audit"]
+        self.ui._switch_to_tab_by_name("🕸️ Neural Graph")
+        self.ui.tabs.setCurrentIndex.assert_called_with(1)
+        self.ui.tabs.tabText.side_effect = ["Core", "Neural Graph", "Settings", "Tool Audit"]
+        self.ui._switch_to_tab_by_name("💬 Chat")
+        self.ui.tabs.setCurrentIndex.assert_called_with(0)
+        self.ui.tabs.tabText.side_effect = ["Core", "Neural Graph", "Settings", "Tool Audit"]
+        self.ui._switch_to_tab_by_name("🛠️ Tool Audit")
+        self.ui.tabs.setCurrentIndex.assert_called_with(3)
+
+    def test_chunked_streaming_coalesces_tokens_and_respects_block_cap(self):
+        from PyQt6.QtWidgets import QApplication, QTextBrowser
+        _app = QApplication.instance() or QApplication([])
+        tb = QTextBrowser()
+        tb.document().setMaximumBlockCount(2000)
+        self.ui.chat_display = tb
+        insert_calls = []
+        orig_flush = self.ui._flush_stream_text
+
+        def _spy_flush():
+            if getattr(self.ui, "_pending_stream_chunks", None):
+                insert_calls.append(len(self.ui._pending_stream_chunks))
+            orig_flush()
+
+        self.ui._flush_stream_text = _spy_flush
+        try:
+            self.ui._begin_streaming_response()
+            for i in range(200):
+                self.ui._append_stream_text(f"tok{i} ")
+            self.ui._flush_stream_text()
+            self.assertEqual(insert_calls, [200])
+            self.assertIn("tok199", tb.toPlainText())
+            self.assertEqual(tb.document().maximumBlockCount(), 2000)
+        finally:
+            tb.deleteLater()
 

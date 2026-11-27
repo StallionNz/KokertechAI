@@ -1,5 +1,9 @@
 import memory_vault
 
+from logging_config import get_logger
+
+logger = get_logger(name="LogGrowth")
+
 PLUGIN_METADATA = {
     "name": "Log Growth",
     "description": "Records an energy shift or growth event in the agent's growth arc timeline",
@@ -26,5 +30,6 @@ def execute(intent_json):
     try:
         memory_vault.log_growth(agent_id, desc, shift)
         return f"✅ Growth Arc Updated: Recorded energy shift of {shift}%."
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — growth log boundary returned to caller
+        logger.warning(f"Growth log failed for agent {agent_id!r}: {e}", exc_info=True)
         return f"❌ Growth Logging Error: {e}"

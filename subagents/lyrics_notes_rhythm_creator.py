@@ -224,13 +224,15 @@ class LyricsNotesRhythmCreator(SubAgent):
                 timeout=60,
             )
             
+            if not isinstance(result, dict):
+                return f"Error: provider returned {type(result).__name__}, expected dict"
             if result.get("error"):
                 return f"Error: {result['error']}"
             return result.get("content", "No response")
             
         except ConnectionError as exc:
             return f"Failed: {exc}"
-        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError) as exc:
             return f"Failed: {exc}"
 
 

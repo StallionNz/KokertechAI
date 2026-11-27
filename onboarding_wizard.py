@@ -14,7 +14,6 @@ import os
 import sys
 import threading
 
-import config
 from config import (
     CONFIG,
     IDENTITY_CONFIG,
@@ -75,8 +74,10 @@ def is_first_run():
             return True
         with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return not data.get("onboarding_complete", False)
-    except (OSError, json.JSONDecodeError, ValueError):
+        if not isinstance(data, dict):
+            return True
+        return not bool(data.get("onboarding_complete", False))
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
         return True
 
 
@@ -123,8 +124,10 @@ def run_onboarding(parent=None):
             refresh = getattr(parent, "refresh_model_status_ui", None)
             if message.startswith("✅") and refresh is not None:
                 refresh()
-        except RuntimeError:
-            pass  # dashboard widgets destroyed mid-onboarding
+        except RuntimeError as e:
+            # Dashboard widgets can be destroyed while the modal wizard is
+            # still emitting; nothing to refresh, but keep it traceable.
+            logger.debug(f"Onboarding telemetry update skipped (widgets gone): {e}", exc_info=True)
 
     wizard.on_model_event = _on_wizard_model_event
     result = wizard.exec()
@@ -134,8 +137,8 @@ def run_onboarding(parent=None):
         refresh = getattr(parent, "refresh_model_status_ui", None)
         if result == 1 and refresh is not None:
             refresh()
-    except RuntimeError:
-        pass
+    except RuntimeError as e:
+        logger.debug(f"Post-onboarding model-status refresh skipped (widgets gone): {e}", exc_info=True)
     return result == 1  # QDialog.Accepted
 
 
@@ -205,21 +208,74 @@ class ProviderCheckPage(QWizardPage):
         if self._discovery_thread is not None and self._discovery_thread.is_alive():
             self._discovery_thread = None
 
+    @staticmethod
+    def _is_llama_cpp_available() -> bool:
+        """Return True if llama_cpp runtime is importable."""
+        if "llama_cpp" in sys.modules:
+            return sys.modules["llama_cpp"] is not None
+        try:
+            import importlib.util
+            return importlib.util.find_spec("llama_cpp") is not None
+        except (ImportError, ValueError, OSError):
+            return False
+
     def _discover_providers(self):
-        """Run provider discovery (placeholder — test mock provides results)."""
+        """Probe local GGUF model availability and llama_cpp runtime."""
+        models_dir = CONFIG.get("models_dir", os.path.join(WORKSPACE_DIR, "models"))
+        llama_ok = self._is_llama_cpp_available()
+        model_names = []
+        scan_error = None
+
+        try:
+            from ai_base import LocalLLMProvider, is_projector_model
+            scanned = LocalLLMProvider.scan_models(models_dir) or []
+            for m in scanned:
+                name = m.get("name", "") if isinstance(m, dict) else str(m)
+                if name and not is_projector_model(name):
+                    model_names.append(name)
+        except (ImportError, OSError, RuntimeError, ValueError, TypeError, AttributeError) as err:
+            scan_error = str(err)
+            logger.debug(f"ProviderCheckPage model scan failed: {err}")
+
+        if not llama_ok:
+            status = "offline"
+            error = "llama-cpp-python runtime is not installed. Install llama-cpp-python to run local GGUF models."
+        elif scan_error:
+            status = "offline"
+            error = f"Unable to scan models directory ({models_dir}): {scan_error}"
+        elif not model_names:
+            status = "offline"
+            error = f"No .gguf models found in {models_dir}. Place a GGUF model in the models folder or select one on the next page."
+        else:
+            status = "online"
+            error = None
+
         providers = [
             {
                 "name": "local_llm",
-                "status": "online",
-                "model_count": 3,
-                "models": ["m1", "m2", "m3"],
-                "error": None,
+                "status": status,
+                "model_count": len(model_names),
+                "models": model_names,
+                "error": error,
             },
         ]
+        if threading.current_thread() != threading.main_thread():
+            try:
+                from utils.qt_dispatch import run_on_main_thread
+                run_on_main_thread(lambda p=providers: self._update_results(p))
+                return
+            except (ImportError, RuntimeError, TypeError, AttributeError) as err:
+                logger.debug(f"ProviderCheckPage dispatch fallback: {err}")
         self._update_results(providers)
 
     def _update_results(self, providers):
         """Update the UI with discovery results."""
+        if hasattr(self, "progress") and self.progress is not None:
+            self.progress.setRange(0, 1)
+            self.progress.setValue(1)
+            self.progress.setVisible(False)
+        if hasattr(self, "status_lbl") and self.status_lbl is not None:
+            self.status_lbl.setText("Provider discovery complete.")
         online = [p for p in providers if p.get("status") == "online"]
         offline = [p for p in providers if p.get("status") != "online"]
         if online:
@@ -234,9 +290,12 @@ class ProviderCheckPage(QWizardPage):
                 self.provider_combo.addItem(p["name"], p["name"])
             self.provider_combo.setCurrentIndex(0)
         else:
-            self.results_lbl.setText(
-                "Ensure your local LLM server is running, or type your API key on the next page."
-            )
+            details = [p.get("error") for p in offline if p.get("error")]
+            base_msg = "Ensure your local LLM server is running, or type your API key on the next page."
+            if details:
+                self.results_lbl.setText(f"{base_msg}\n{details[0]}")
+            else:
+                self.results_lbl.setText(base_msg)
             self.provider_combo.setCurrentIndex(0)
 
 
@@ -377,6 +436,7 @@ class ModelSelectPage(QWizardPage):
             models = [m for m in models if not is_projector_model(m.get("name", ""))]
         except Exception as e:  # noqa: BLE001 — scan must never break onboarding
             err_msg = str(e)
+            logger.debug(f"Onboarding model scan failed: {e}", exc_info=True)
             run_on_main_thread(
                 lambda: self._populate_models(None, f"Model scan failed: {err_msg}"))
             return
@@ -407,8 +467,9 @@ class ModelSelectPage(QWizardPage):
             self.scan_status.setText(
                 f"Found {len(models)} models — select one below."
             )
-        except RuntimeError:
-            pass  # page destroyed while scan was in flight
+        except RuntimeError as e:
+            # Page destroyed while the background scan was in flight.
+            logger.debug(f"Model list update skipped (page destroyed): {e}", exc_info=True)
 
     def _resolve_model_target(self) -> str:
         """Resolve the selected model path (combo data, else typed text).
@@ -451,6 +512,7 @@ class ModelSelectPage(QWizardPage):
             result = provider.swap_model(target, progress=_progress)
         except Exception as e:  # noqa: BLE001 — onboarding must not crash
             result = {"ok": False, "error": str(e)}
+            logger.warning(f"Onboarding model load failed: {e}", exc_info=True)
         if result.get("ok"):
             ms = result.get("load_time_ms", 0)
             self._load_status.setText(
@@ -481,8 +543,10 @@ class ModelSelectPage(QWizardPage):
             return
         try:
             cb(message)
-        except Exception:  # noqa: BLE001, S110
-            pass
+        except Exception as e:  # noqa: BLE001
+            # Telemetry must never break onboarding, but a dead callback
+            # should still leave a breadcrumb.
+            logger.debug(f"Onboarding telemetry callback failed: {e}", exc_info=True)
 
 
 class APIKeyPage(QWizardPage):
@@ -537,18 +601,32 @@ class TTSTestPage(QWizardPage):
             self.tts_status.setText("TTS Available — click Test Voice to try it.")
             # Try constructing VoiceOutput — test patches may raise
             # ImportError on construction (side_effect pattern).
-            VoiceOutput()
+            vo = VoiceOutput()
+            stop_fn = getattr(vo, "stop", None)
+            if callable(stop_fn):
+                stop_fn()
             self.test_btn.setEnabled(True)
         except ImportError:
             self.tts_status.setText("TTS Not available on this system.")
             self.test_btn.setEnabled(False)
+
+    def cleanupPage(self):
+        """Stop any active VoiceOutput worker thread when leaving page."""
+        prev_vo = getattr(self, "_vo", None)
+        if prev_vo is not None and callable(getattr(prev_vo, "stop", None)):
+            prev_vo.stop()
+        self._vo = None
 
     def _test_tts(self):
         """Test TTS by speaking the test text."""
         try:
             from copilot_features import VoiceOutput
 
+            prev_vo = getattr(self, "_vo", None)
+            if prev_vo is not None and callable(getattr(prev_vo, "stop", None)):
+                prev_vo.stop()
             vo = VoiceOutput()
+            self._vo = vo
             vo.speak(self.test_text.text())
         except ImportError:
             QMessageBox.warning(self, "TTS Error", "TTS is not available on this system.")
@@ -605,6 +683,10 @@ class OnboardingWizard(QWizard):
         tone = self.apikey_page.tone_combo.currentText()
         if tone:
             IDENTITY_CONFIG["tone"] = tone
+        if hasattr(self.apikey_page, "api_key_input") and self.apikey_page.api_key_input is not None:
+            api_key_val = self.apikey_page.api_key_input.text()
+            if isinstance(api_key_val, str) and api_key_val.strip():
+                CONFIG["api_key"] = api_key_val.strip()
         CONFIG["tts_enabled"] = self.tts_page.tts_enabled.isChecked()
         # Model selection (config change 2026-09): the wizard is the
         # first-run path to get a model loaded. A picked model is always
@@ -614,8 +696,9 @@ class OnboardingWizard(QWizard):
         # non-str values into CONFIG.
         try:
             model_target = self.model_page._resolve_model_target()
-        except Exception:  # noqa: BLE001 — a broken model page must not block Finish
+        except Exception as e:  # noqa: BLE001 — a broken model page must not block Finish
             model_target = ""
+            logger.debug(f"Could not read the selected model on Finish: {e}", exc_info=True)
         if isinstance(model_target, str) and model_target:
             CONFIG["model_file"] = model_target
             CONFIG["model_name"] = model_target
@@ -633,19 +716,32 @@ class OnboardingWizard(QWizard):
                     _app = QApplication.instance()
                     if _app is not None:
                         _app.processEvents()  # paint the ⏳ before the sync load
-                except Exception:  # noqa: BLE001, S110
-                    pass
+                except Exception as e:  # noqa: BLE001
+                    logger.debug(f"Event-loop pump before model load failed: {e}", exc_info=True)
                 self.model_page.load_selected_model()
         self._save_settings()
         mark_onboarding_complete()
         super().accept()
 
     def _save_settings(self):
-        """Persist CONFIG and IDENTITY_CONFIG to disk."""
+        """Persist CONFIG and IDENTITY_CONFIG to disk.
+
+        Fail-soft: the wizard still completes, but a failed write means the user
+        re-answers these pages next launch, so it is logged as a warning.
+        """
         try:
-            save_settings()
-            save_identity()
+            failed = [
+                name for name, ok in (
+                    ("settings", save_settings()), ("identity", save_identity()),
+                ) if not ok
+            ]
         except (OSError, PermissionError) as e:
             # Breadcrumb (silent-catch audit): a silently skipped settings
             # write means the user re-answers the wizard next launch.
             logger.warning(f"Onboarding settings save failed (fail-soft): {e}")
+            return
+        if failed:
+            logger.warning(
+                "Onboarding %s save failed (fail-soft): config write failed",
+                " and ".join(failed),
+            )

@@ -12,6 +12,7 @@ Provides:
 
 import json
 import re
+import uuid
 from collections import OrderedDict
 from enum import Enum
 from typing import Dict, List, Optional
@@ -77,16 +78,39 @@ class CanvasBlockRenderer:
         if not text:
             return ""
 
+        # Hold pre-rendered card HTML outside plain-text escaping so Step 3
+        # does not double-escape <think>, <<TOOL_CALL>>, or <output> cards.
+        nonce = uuid.uuid4().hex
+        rendered_cards: Dict[str, tuple[str, str]] = {}
+
+        def _stash_card(html_card: str, raw_match: str) -> str:
+            token = f"\x00KOKER_CARD_{nonce}_{len(rendered_cards)}\x00"
+            rendered_cards[token] = (html_card, raw_match)
+            return token
+
+        def _restore_cards_in_html(plain_chunk: str) -> str:
+            escaped = escape_message_html(plain_chunk)
+            for token, (html_card, _raw) in rendered_cards.items():
+                if token in escaped:
+                    escaped = escaped.replace(token, html_card)
+            return escaped
+
+        def _restore_raw_in_code(code_str: str) -> str:
+            for token, (_html_card, raw_match) in rendered_cards.items():
+                if token in code_str:
+                    code_str = code_str.replace(token, raw_match)
+            return code_str
+
         # Step 1: Extract and render <think> / <thinking> tags
         def _replace_think(match: re.Match) -> str:
             raw_think = match.group(1).strip()
             ck = ("think", raw_think)
             cached = _cache_get(ck)
             if cached is not None:
-                return cached
+                return _stash_card(cached, match.group(0))
             char_count = len(raw_think)
             escaped_think = escape_message_html(raw_think)
-            return _cache_set(ck, (
+            card_html = _cache_set(ck, (
                 f"<div style='margin: 8px 0; border: 1px solid rgba(139, 92, 246, 0.35); "
                 f"border-radius: 4px; background-color: rgba(139, 92, 246, 0.07);'>"
                 f"<div style='padding: 5px 10px; font-size: 8.5pt; font-weight: bold; "
@@ -97,6 +121,7 @@ class CanvasBlockRenderer:
                 f"line-height: 1.45;'>{escaped_think}</div>"
                 f"</div>"
             ))
+            return _stash_card(card_html, match.group(0))
 
         processed = re.sub(
             r"<(?:think|thinking)>(.*?)</(?:think|thinking)>",
@@ -111,18 +136,25 @@ class CanvasBlockRenderer:
             ck = ("tool", payload_str)
             cached = _cache_get(ck)
             if cached is not None:
-                return cached
+                return _stash_card(cached, match.group(0))
             try:
                 payload = json.loads(payload_str)
-                tool_name = str(payload.get("name", "tool"))
-                args = payload.get("arguments", {})
-                args_formatted = json.dumps(args, indent=2)
-            except (json.JSONDecodeError, ValueError, TypeError, KeyError):
+                if not isinstance(payload, dict):
+                    raise ValueError("tool payload is not a JSON object")
+                # Native protocol: {"action": "CMD", ...flat args}; also accept
+                # OpenAI-style {"name": ..., "arguments": {...}}.
+                tool_name = str(payload.get("name") or payload.get("action") or "tool")
+                if "arguments" in payload:
+                    args = payload.get("arguments")
+                else:
+                    args = {k: v for k, v in payload.items() if k not in ("action", "name")}
+                args_formatted = json.dumps(args, indent=2, default=str)
+            except (json.JSONDecodeError, ValueError, TypeError, KeyError, AttributeError):
                 tool_name = "tool_call"
                 args_formatted = payload_str
 
             escaped_args = escape_message_html(args_formatted)
-            return _cache_set(ck, (
+            card_html = _cache_set(ck, (
                 f"<div style='margin: 8px 0; border: 1px solid rgba(245, 158, 11, 0.35); "
                 f"border-radius: 4px; background-color: rgba(245, 158, 11, 0.06);'>"
                 f"<div style='padding: 5px 10px; font-size: 8.5pt; font-weight: bold; "
@@ -133,6 +165,7 @@ class CanvasBlockRenderer:
                 f"font-family: Consolas, monospace;'>{escaped_args}</pre>"
                 f"</div>"
             ))
+            return _stash_card(card_html, match.group(0))
 
         processed = re.sub(
             r"<<TOOL_CALL:(.*?)>>",
@@ -158,13 +191,14 @@ class CanvasBlockRenderer:
             block_idx = len(code_registry) + 1
             block_id = f"{block_prefix}_out_{block_idx}"
             code_registry[block_id] = raw_content
-            return CanvasBlockRenderer.format_output_card(
+            card_html = CanvasBlockRenderer.format_output_card(
                 block_id=block_id,
                 title=title,
                 content=raw_content,
                 duration_ms=duration_ms,
                 collapsed=False,
             )
+            return _stash_card(card_html, match.group(0))
 
         processed = re.sub(
             r"<<OUTPUT(?::(.*?))?>>(.*?)(?:<<|<)/OUTPUT>>",
@@ -172,15 +206,23 @@ class CanvasBlockRenderer:
             processed,
             flags=re.DOTALL
         )
+
+        def _replace_output_tag(match: re.Match) -> str:
+            raw_content = match.group(2).strip()
+            block_id = f"{block_prefix}_out_{len(code_registry) + 1}"
+            code_registry[block_id] = raw_content
+            card_html = CanvasBlockRenderer.format_output_card(
+                block_id=block_id,
+                title="Execution Output",
+                content=raw_content,
+                duration_ms=int(match.group(1)) if match.group(1) else None,
+                collapsed=False,
+            )
+            return _stash_card(card_html, match.group(0))
+
         processed = re.sub(
             r"<output(?:\s+duration=['\"]?([0-9]+)m?s?['\"]?)?>(.*?)</output>",
-            lambda m: CanvasBlockRenderer.format_output_card(
-                block_id=f"{block_prefix}_out_{len(code_registry) + 1}",
-                title="Execution Output",
-                content=m.group(2).strip(),
-                duration_ms=int(m.group(1)) if m.group(1) else None,
-                collapsed=False,
-            ),
+            _replace_output_tag,
             processed,
             flags=re.DOTALL | re.IGNORECASE
         )
@@ -195,10 +237,10 @@ class CanvasBlockRenderer:
             # Text preceding the code block
             if start > last_idx:
                 prefix_text = processed[last_idx:start]
-                parts.append(escape_message_html(prefix_text))
+                parts.append(_restore_cards_in_html(prefix_text))
 
             lang = (match.group(1) or "code").strip().lower()
-            code_content = match.group(2).rstrip()
+            code_content = _restore_raw_in_code(match.group(2).rstrip())
             block_idx = len(code_registry) + 1
             block_id = f"{block_prefix}_{block_idx}"
             code_registry[block_id] = code_content
@@ -219,9 +261,9 @@ class CanvasBlockRenderer:
             if unclosed_match:
                 u_start = unclosed_match.start()
                 if u_start > 0:
-                    parts.append(escape_message_html(suffix_text[:u_start]))
+                    parts.append(_restore_cards_in_html(suffix_text[:u_start]))
                 u_lang = (unclosed_match.group(1) or "code").strip().lower()
-                u_code = unclosed_match.group(2)
+                u_code = _restore_raw_in_code(unclosed_match.group(2))
                 block_idx = len(code_registry) + 1
                 block_id = f"{block_prefix}_{block_idx}"
                 code_registry[block_id] = u_code
@@ -232,7 +274,7 @@ class CanvasBlockRenderer:
                     in_progress=True,
                 ))
             else:
-                parts.append(escape_message_html(suffix_text))
+                parts.append(_restore_cards_in_html(suffix_text))
 
         return "".join(parts)
 

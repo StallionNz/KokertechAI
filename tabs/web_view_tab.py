@@ -29,50 +29,76 @@ if TYPE_CHECKING:
 logger = get_logger(name="WebViewTab")
 
 
-def _add_qt6_bin_to_path():
-    """Add the PyQt6 Qt6 bin directory to Windows DLL search path.
+_DLL_DIR_HANDLES: list = []
 
-    Pip installs PyQt6-WebEngine to the user site-packages directory,
-    but the Qt6WebEngine*.dll dependencies in the Qt6/bin subdirectory
-    may not be on the system PATH. This function tries likely locations
-    and adds the first valid one via os.add_dll_directory() so the .pyd
-    extension modules can find their Qt6 C++ dependencies at import time.
-    """
+
+def _is_compatible_webengine_available() -> bool:
+    """Return True if PyQt6.QtWebEngineWidgets is mocked or ABI-aligned with active PyQt6."""
+    if "PyQt6.QtWebEngineWidgets" in sys.modules:
+        return True
+    try:
+        import importlib.util
+        import PyQt6
+
+        spec = importlib.util.find_spec("PyQt6.QtWebEngineWidgets")
+        if spec is None or not spec.origin:
+            return False
+        pyqt6_root = os.path.normcase(os.path.realpath(os.path.dirname(PyQt6.__file__)))
+        origin_dir = os.path.normcase(os.path.realpath(os.path.dirname(spec.origin)))
+        # Inside a virtualenv, reject cross-site user-packages .pyd wheels whose
+        # Qt6 ABI differs from the venv's loaded Qt6Core.dll (prevents Windows
+        # 0xc0000139 STATUS_ENTRYPOINT_NOT_FOUND and native access violations).
+        if sys.prefix != getattr(sys, "base_prefix", sys.prefix) and origin_dir != pyqt6_root:
+            logger.debug(
+                "Skipping cross-environment QtWebEngineWidgets (%s != %s)",
+                origin_dir,
+                pyqt6_root,
+            )
+            return False
+        if os.name == "nt":
+            dll_path = os.path.join(os.path.dirname(spec.origin), "Qt6", "bin", "Qt6WebEngineCore.dll")
+            alt_dll = os.path.join(os.path.dirname(PyQt6.__file__), "Qt6", "bin", "Qt6WebEngineCore.dll")
+            if not (os.path.isfile(dll_path) or os.path.isfile(alt_dll)):
+                return False
+        return True
+    except (ImportError, OSError, AttributeError, ValueError):
+        return True
+
+
+def _add_qt6_bin_to_path():
+    """Add the PyQt6 Qt6 bin directory to Windows DLL search path."""
     if os.name != "nt":
         return
     try:
-        # Try multiple candidate directories for the Qt6/bin folder
         candidates = []
 
-        # 1. Derive from PyQt6 package location (system-site)
+        # 1. Derive from active PyQt6 package location
         import PyQt6
         pyqt6_dir = os.path.dirname(PyQt6.__file__)
         candidates.append(os.path.join(pyqt6_dir, "Qt6", "bin"))
 
-        # 2. User site-packages (pip --user install location)
-        user_sp = os.path.expanduser(
-            "~/AppData/Roaming/Python/Python" +
-            "".join(__import__("sys").version.split(".")[:2]) +
-            "/site-packages"
-        )
-        candidates.append(os.path.join(user_sp, "PyQt6", "Qt6", "bin"))
-
-        # 3. Try site.getusersitepackages() as a portable fallback
-        try:
-            import site
-            usersp = site.getusersitepackages()
-            if usersp:
-                candidates.append(os.path.join(usersp, "PyQt6", "Qt6", "bin"))
-        except (ImportError, AttributeError):
-            pass
+        # Only probe user site-packages when NOT isolated inside a virtualenv,
+        # so an older user-site Qt6 build never collides with venv Qt6Core.dll.
+        if sys.prefix == getattr(sys, "base_prefix", sys.prefix):
+            user_sp = os.path.expanduser(
+                "~/AppData/Roaming/Python/Python" +
+                "".join(sys.version.split(".")[:2]) +
+                "/site-packages"
+            )
+            candidates.append(os.path.join(user_sp, "PyQt6", "Qt6", "bin"))
+            try:
+                import site
+                usersp = site.getusersitepackages()
+                if usersp:
+                    candidates.append(os.path.join(usersp, "PyQt6", "Qt6", "bin"))
+            except (ImportError, AttributeError):
+                pass
 
         for candidate in candidates:
             if os.path.isdir(candidate):
-                os.add_dll_directory(candidate)
+                handle = os.add_dll_directory(candidate)
+                _DLL_DIR_HANDLES.append(handle)
                 logger.info(f"Added Qt6 bin dir to DLL path: {candidate}")
-        # Don't return early on first match — the WebEngine DLLs may be in a
-        # different site-packages than the base PyQt6 package (e.g., system vs
-        # user install). Add all valid Qt6 bin directories to the search path.
     except (ImportError, OSError, AttributeError):
         pass  # Non-fatal — QWebEngineView import may still work via PATH
 
@@ -111,10 +137,11 @@ class WebViewTabMixin:
         # site-packages but may not add this dir to PATH.
         self._web_engine_available = False
         try:
-            if os.name == "nt":
-                _add_qt6_bin_to_path()
-            from PyQt6.QtWebEngineWidgets import QWebEngineView
-            self._web_engine_available = True
+            if _is_compatible_webengine_available():
+                if os.name == "nt":
+                    _add_qt6_bin_to_path()
+                from PyQt6.QtWebEngineWidgets import QWebEngineView
+                self._web_engine_available = True
         except (ImportError, OSError):
             pass
 
@@ -418,7 +445,8 @@ class WebViewTabMixin:
     def _on_web_server_toggle(self, enabled):
         """Handle enable/disable checkbox change."""
         CONFIG["web_server_enabled"] = enabled
-        save_settings()
+        if not save_settings() and hasattr(self, "context"):
+            self.context.log("⚠️ Web server setting could not be saved to disk")
         if enabled:
             self._start_web_server()
         else:
@@ -428,7 +456,8 @@ class WebViewTabMixin:
         """Handle port spinbox change (triggered on editing finished)."""
         port = self.web_tab_port_spin.value()
         CONFIG["web_server_port"] = port
-        save_settings()
+        if not save_settings() and hasattr(self, "context"):
+            self.context.log("⚠️ Web server port could not be saved to disk")
         self.web_url_input.setText(f"http://localhost:{port}")
         # Restart server if running
         if self._web_server_proc is not None and self._web_server_proc.poll() is None:

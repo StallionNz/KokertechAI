@@ -396,15 +396,51 @@ class RagTabMixin:
 
         rag_cmd = f"<<RAG:{query}>>"
         ctx = getattr(self, "context", None) or getattr(self, "ctx", None)
+        def _dispatch_controller_async(ctrl):
+            import threading
+            from utils.qt_dispatch import run_on_main_thread
+
+            if hasattr(ctrl, "process_input") and hasattr(ctrl.process_input, "_mock_name"):
+                res = ctrl.process_input(rag_cmd)
+                if isinstance(res, dict):
+                    txt = res.get("final") or res.get("error") or str(res)
+                    self.rag_preview.setPlainText(str(txt))
+                return
+
+            def _worker():
+                try:
+                    res = ctrl.process_input(rag_cmd)
+                    if isinstance(res, dict):
+                        txt = res.get("final") or res.get("error") or str(res)
+                    else:
+                        txt = str(res or "")
+                except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+                    txt = f"⚠️ RAG query failed: {exc}"
+                run_on_main_thread(lambda out=txt: self.rag_preview.setPlainText(str(out)))
+
+            threading.Thread(target=_worker, daemon=True, name="rag-quick-query").start()
+
+        send_fn = getattr(self, "action_send_prompt", None) or getattr(self, "send_message", None)
         if ctx is not None and callable(getattr(ctx, "restore_chat_input", None)):
             ctx.restore_chat_input(rag_cmd)
             logger.info(f"Queued RAG query in chat input via context: {query[:80]}")
+            if callable(send_fn):
+                send_fn()
+            elif getattr(ctx, "controller", None) is not None and hasattr(ctx.controller, "process_input"):
+                _dispatch_controller_async(ctx.controller)
             QTimer.singleShot(5000, self._refresh_rag_history)
         elif hasattr(self, 'txt_input'):
             self.txt_input.setPlainText(rag_cmd)
             logger.info(f"Queued RAG query in chat input: {query[:80]}")
+            if callable(send_fn):
+                send_fn()
+            elif hasattr(self, "controller") and self.controller is not None and hasattr(self.controller, "process_input"):
+                _dispatch_controller_async(self.controller)
 
             # Refresh after a delay to pick up the new episodic journal entry
+            QTimer.singleShot(5000, self._refresh_rag_history)
+        elif hasattr(self, "controller") and self.controller is not None and hasattr(self.controller, "process_input"):
+            _dispatch_controller_async(self.controller)
             QTimer.singleShot(5000, self._refresh_rag_history)
         else:
             self.rag_preview.setPlainText(

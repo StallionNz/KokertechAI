@@ -84,7 +84,11 @@ Environment=KOKERTECH_ALERT_SLACK_WEBHOOK=https://hooks.slack.com/services/...
 Environment=KOKERTECH_ALERT_EMAIL_TO=ops@example.com
 Environment=KOKERTECH_ALERT_SMTP_HOST=smtp.example.com
 Environment=KOKERTECH_ALERT_SMTP_PORT=587
-EnvironmentFile=/etc/kokertech/secrets.env   # KOKE
+EnvironmentFile=/etc/kokertech/secrets.env
+
+[Install]
+WantedBy=multi-user.target
+```
 
 
 ## Nightly DR Smoke (Sprint 14 expansion)
@@ -102,8 +106,8 @@ Backups/session_chats_*/manifest.txt, not the tab UI sweep.
 | Task name | `KokertechAI Nightly DR Smoke` |
 | Frequency | Daily, 03:00 local time |
 | Account | `SYSTEM` (privilege HIGHEST) |
-| Wrapper | `C:\KokertechAI\scripts\cron_nightly_dr_smoke.bat` |
-| Log | `C:\KokertechAI\_diag\cron_nightly_dr.log` |
+| Wrapper | `<KOKERTECH_ROOT>\scripts\cron_nightly_dr_smoke.bat` |
+| Log | `<KOKERTECH_ROOT>\_diag\cron_nightly_dr.log` |
 | Gate line | `NIGHTLY DR SMOKE: PASS|FAIL` (grepable for downstream CI) |
 
 ### Files
@@ -111,21 +115,21 @@ Backups/session_chats_*/manifest.txt, not the tab UI sweep.
 | Path | Purpose |
 |------|---------|
 | `scripts/cron_nightly_dr_smoke.py` | The actual chain (already exists; see the docstring for CLI). |
-| `scripts/cron_nightly_dr_smoke.bat` | Windows wrapper. CRLF line endings, forces UTF-8, redirects output to `_diag\cron_nightly_dr.log`, propagates exit code, optionally POSTs a Slack alert on failure. |
+| `scripts/cron_nightly_dr_smoke.bat` | Windows wrapper. CRLF line endings, resolves project root dynamically, prefers `.venv\Scripts\python.exe`, redirects output to `_diag\cron_nightly_dr.log`, propagates exit code, optionally POSTs a Slack alert on failure. |
 | `scripts/install_nightly_dr_smoke_task.ps1` | Admin PowerShell installer. `#Requires -RunAsAdministrator`. Accepts `-Uninstall` to remove the task. |
-| `_diag/cron_nightly_dr.log` | Append-only log; rotated manually (or via the same `session_log_max_files` config key as `execution_log.txt`). |
+| `_diag/cron_nightly_dr.log` | Append-only log written via `>>`; does not read `session_log_max_files` and requires manual or OS-level rotation. |
 
 ### Install (admin PowerShell)
 
 ```powershell
 # One-time install:
-powershell -ExecutionPolicy Bypass -File C:\KokertechAI\scripts\install_nightly_dr_smoke_task.ps1
+powershell -ExecutionPolicy Bypass -File <KOKERTECH_ROOT>\scripts\install_nightly_dr_smoke_task.ps1
 
 # Verify:
 schtasks /Query /TN "KokertechAI Nightly DR Smoke" /V /FO LIST
 
 # Uninstall:
-powershell -ExecutionPolicy Bypass -File C:\KokertechAI\scripts\install_nightly_dr_smoke_task.ps1 -Uninstall
+powershell -ExecutionPolicy Bypass -File <KOKERTECH_ROOT>\scripts\install_nightly_dr_smoke_task.ps1 -Uninstall
 ```
 
 The installer is idempotent (`/F` forces overwrite). Re-running it after
@@ -139,6 +143,7 @@ editing the .bat is safe.
 | 1 | Any stage detected drift (`NIGHTLY DR SMOKE: FAIL`) | Task Scheduler records failure; Slack alert fires if env var set |
 | 2 | Pre-flight error (manifest missing, scratch-dir conflict, etc.) | Same as 1 |
 | 3 | .bat could not cd to `PROJECT_ROOT` (operator error) | Same as 1; rare |
+| 4 | `python.exe` not found in `.venv` or on `PATH` | Same as 1; check `.venv` / `PATH` |
 
 ### Slack alert wiring
 

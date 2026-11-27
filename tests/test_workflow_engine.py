@@ -49,7 +49,7 @@ steps:
 class TestExecuteStep(unittest.TestCase):
     def test_plugin_action(self):
         from workflow_engine import execute_step, WorkflowStep
-        s = WorkflowStep(name="s1", action="LIST_FILES", params={"path": "/tmp"})
+        s = WorkflowStep(name="s1", action="LIST_FILES", params={"path": "data"})
         with patch("plugin_registry.registry.execute_command", return_value="files"):
             r = execute_step(s)
         self.assertEqual(r.status, "success")
@@ -180,7 +180,7 @@ class TestExecuteStepCodeReview(unittest.TestCase):
         step = WorkflowStep(
             name="bad_step",
             action="code_review",
-            params={"workspace_path": "/tmp/anything"},
+            params={"workspace_path": "data/anything"},
         )
         result = execute_step(step)
 
@@ -486,6 +486,29 @@ steps:
         self.assertEqual(captured_intent.get("action"), "LIST_FILES")
         self.assertEqual(captured_intent.get("path"), "/workspace")
         self.assertEqual(captured_intent.get("filter"), "*.py")
+
+    def test_execute_step_marks_refusal_and_blocked_as_failed(self):
+        """ANTI-FRAGILITY: ❌ refusals and [BLOCKED] denials fail the step.
+
+        The registry stopped counting these as successes; the workflow must not
+        still report an overall "success" for a pipeline whose only step was a
+        refused security gate.
+        """
+        from workflow_engine import execute_step, WorkflowStep
+        for refusal in (
+            "❌ Security Exception: Writing to secret, database, or backup path 'notes.db' is forbidden.",
+            "[BLOCKED] Network tool execution requires explicit user authorization in Settings.",
+        ):
+            with self.subTest(refusal=refusal[:20]):
+                s = WorkflowStep(
+                    name="guard", action="WRITE_FILE", params={"path": "notes.db"}
+                )
+                with patch(
+                    "plugin_registry.registry.execute_command", return_value=refusal
+                ):
+                    r = execute_step(s)
+                self.assertEqual(r.status, "failed")
+                self.assertEqual(r.error, refusal)
 
     def test_execute_step_subagent_error_marks_failed(self):
         """ANTI-FRAGILITY: Workflow engine must mark status=failed when SubAgent.execute returns Error/Failed."""

@@ -21,13 +21,38 @@ from PyQt6.QtWidgets import (
 
 from PyQt6.QtGui import QColor, QKeySequence, QShortcut
 
-from config import CONFIG
 from logging_config import get_logger
+from tabs.context import ContextAwareTabMixin
 
 logger = get_logger(name="ChatHistoryTab")
 
 
-class ChatHistoryTabMixin:
+def _content_to_text(content) -> str:
+    """Flatten a chat message ``content`` into plain text.
+
+    Vision/sensory turns store ``content`` as a list of parts
+    (``[{"type": "text", "text": ...}, {"type": "image_url", ...}]``);
+    slicing/``.lower()`` on that list crashed the tree and search.
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, dict):
+                if part.get("type") == "text" or "text" in part:
+                    parts.append(str(part.get("text", "")))
+                elif part.get("type") == "image_url":
+                    parts.append("[image]")
+            elif isinstance(part, str):
+                parts.append(part)
+        return " ".join(p for p in parts if p)
+    if content is None:
+        return ""
+    return str(content)
+
+
+class ChatHistoryTabMixin(ContextAwareTabMixin):
     """Mixin that adds a Chat History tab with a collapsible session tree.
 
     Displays:
@@ -37,24 +62,6 @@ class ChatHistoryTabMixin:
 
     Integrates with the dashboard's controller.history and memory_vault.
     """
-
-    @property
-    def context(self):
-        """Return the shared DashboardContext, falling back to legacy attributes if ctx is unset."""
-        if hasattr(self, "ctx") and self.ctx is not None:
-            return self.ctx
-        from tabs.context import DashboardContext
-        return DashboardContext(
-            controller=getattr(self, "controller", None),
-            file_logger=getattr(self, "file_logger", None),
-            log_to_audit=getattr(self, "log_to_audit", None),
-            audit_signal=getattr(self, "audit_signal", None),
-            config=getattr(self, "config", CONFIG),
-        )
-
-    @context.setter
-    def context(self, value):
-        self.ctx = value
 
     def create_chat_history_tab(self):
         """Build and return the Chat History tab widget."""
@@ -185,10 +192,12 @@ class ChatHistoryTabMixin:
             # Group into turns (user message + assistant response)
             turn_count = 0
             for _i, msg in enumerate(history):
+                if not isinstance(msg, dict):
+                    continue
                 role = msg.get("role", "?")
-                content = msg.get("content", "")
+                content = _content_to_text(msg.get("content", ""))
                 preview = content[:120] + ("..." if len(content) > 120 else "")
-                ts = msg.get("ts", "")
+                ts = str(msg.get("ts", "") or "")
 
                 color = "#10B981" if role == "assistant" else "#3B82F6" if role == "user" else "#9CA3AF"
                 role_label = "🤖 AI" if role == "assistant" else "👤 User" if role == "user" else f"⚙️ {role}"
@@ -239,21 +248,31 @@ class ChatHistoryTabMixin:
             def _worker():
                 episodes = []
                 vault_text = ""
+                episodic_error = None
+                vault_error = None
                 try:
                     import memory_vault
                     episodes = memory_vault.get_recent_episodic(limit=50)
                 except (RuntimeError, OSError, ValueError, TypeError, KeyError, sqlite3.Error) as err:
                     logger.warning(f"Failed to load episodic journal: {err}")
+                    episodic_error = str(err)
 
                 try:
                     import memory_vault
                     vault_text = memory_vault.retrieve_all_memories()
                 except (RuntimeError, OSError, ValueError, TypeError, KeyError, sqlite3.Error) as err:
                     logger.warning(f"Failed to load vault memories: {err}")
+                    vault_error = str(err)
 
                 from utils.qt_dispatch import run_on_main_thread
                 run_on_main_thread(lambda: self._populate_journal_and_vault(
-                    past_sessions_item, vault_item, episodes, vault_text, total_messages
+                    past_sessions_item,
+                    vault_item,
+                    episodes,
+                    vault_text,
+                    total_messages,
+                    episodic_error=episodic_error,
+                    vault_error=vault_error,
                 ))
 
             import threading
@@ -263,23 +282,42 @@ class ChatHistoryTabMixin:
         # Synchronous fallback path (tests and mock harnesses)
         episodes = []
         vault_text = ""
+        episodic_error = None
+        vault_error = None
         try:
             import memory_vault
             episodes = memory_vault.get_recent_episodic(limit=50)
         except (RuntimeError, OSError, ValueError, TypeError, KeyError, sqlite3.Error) as e:
             logger.warning(f"Failed to load episodic journal: {e}")
+            episodic_error = str(e)
 
         try:
             import memory_vault
             vault_text = memory_vault.retrieve_all_memories()
         except (RuntimeError, OSError, ValueError, TypeError, KeyError, sqlite3.Error) as e:
             logger.warning(f"Failed to load vault memories: {e}")
+            vault_error = str(e)
 
         self._populate_journal_and_vault(
-            past_sessions_item, vault_item, episodes, vault_text, total_messages
+            past_sessions_item,
+            vault_item,
+            episodes,
+            vault_text,
+            total_messages,
+            episodic_error=episodic_error,
+            vault_error=vault_error,
         )
 
-    def _populate_journal_and_vault(self, past_sessions_item, vault_item, episodes, vault_text, total_messages):
+    def _populate_journal_and_vault(
+        self,
+        past_sessions_item,
+        vault_item,
+        episodes,
+        vault_text,
+        total_messages,
+        episodic_error=None,
+        vault_error=None,
+    ):
         """Populate episodic journal and vault items on the main thread."""
         if getattr(self, "_shutting_down", False):
             return
@@ -298,7 +336,13 @@ class ChatHistoryTabMixin:
             return  # item was deleted by tree clear
 
         try:
-            if not episodes:
+            if episodic_error:
+                err_child = QTreeWidgetItem(
+                    past_sessions_item,
+                    [f"⚠️ Failed to load history: {episodic_error}", "", ""],
+                )
+                err_child.setForeground(0, QColor("#EF4444"))
+            elif not episodes:
                 child = QTreeWidgetItem(past_sessions_item, ["(no past sessions recorded yet)", "", ""])
                 child.setForeground(0, Qt.GlobalColor.gray)
             else:
@@ -336,7 +380,13 @@ class ChatHistoryTabMixin:
 
             self.chat_history_tree.expandItem(past_sessions_item)
 
-            if vault_text and vault_text != "Vault empty." and vault_text != "Vault unavailable.":
+            if vault_error:
+                err_child = QTreeWidgetItem(
+                    vault_item,
+                    [f"⚠️ Failed to load history: {vault_error}", "", ""],
+                )
+                err_child.setForeground(0, QColor("#EF4444"))
+            elif vault_text and vault_text != "Vault empty." and vault_text != "Vault unavailable.":
                 entries = vault_text.split(" | ")
                 for entry_text in entries[:20]:
                     preview = entry_text[:150] + ("..." if len(entry_text) > 150 else "")
@@ -388,11 +438,17 @@ class ChatHistoryTabMixin:
                                 f"Could not read file:\n{e}")
             return
 
-        # Validate structure
-        sessions = data.get("sessions", [])
-        if not sessions and "sessions" not in data:
-            # Maybe it's a bare list or just a sessions array
-            sessions = data if isinstance(data, list) else [data]
+        # Validate structure (bare JSON arrays are valid exports too)
+        if isinstance(data, list):
+            sessions = data
+        elif isinstance(data, dict):
+            sessions = data.get("sessions", [])
+            if not sessions and "sessions" not in data:
+                sessions = [data]
+            if not isinstance(sessions, list):
+                sessions = []
+        else:
+            sessions = []
 
         # Extract messages and restore first user message to chat input
         messages_found = 0
@@ -706,8 +762,8 @@ class ChatHistoryTabMixin:
         msg_type = data.get("type", "")
 
         if msg_type == "message":
-            role = data.get("role", "?")
-            content = data.get("content", "")
+            role = str(data.get("role", "?"))
+            content = _content_to_text(data.get("content", ""))
             ts = data.get("ts", "")
             self.chat_preview.setPlainText(
                 f"[{role.upper()}] @ {ts}\n{'-' * 40}\n{content}"
@@ -748,7 +804,7 @@ class ChatHistoryTabMixin:
             return
 
         # Extract original content from UserRole data
-        content = data.get("content") or data.get("summary") or ""
+        content = _content_to_text(data.get("content") or data.get("summary") or "")
         if content:
             ctx = getattr(self, "context", None)
             if ctx is not None and ctx.restore_chat_input is not None:
@@ -799,7 +855,7 @@ class ChatHistoryTabMixin:
             return
 
         if action_copy_content is not None and chosen == action_copy_content:
-            content = (data or {}).get("content") or (data or {}).get("summary") or ""
+            content = _content_to_text((data or {}).get("content") or (data or {}).get("summary") or "")
             if content:
                 QApplication.clipboard().setText(content)
             return

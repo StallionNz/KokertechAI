@@ -1,12 +1,11 @@
 """Baseline P0 tests."""
-import os, sys, threading, unittest
+import os, unittest
 
 # Ensure the service registry is loaded with its 4 default services
 # before any test creates a KokertechController (which calls get_services().get(...)).
-import services.registry  # Triggers module-level registration of history/context/prompt/provider services
+import services.registry  # noqa: F401 — Triggers module-level registration of history/context/prompt/provider services
 
 from kokertechController import KokertechController
-import kokertech_logger
 
 class TestApiKey(unittest.TestCase):
     def test_from_env(self):

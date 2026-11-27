@@ -87,12 +87,12 @@ class TestHotkeyDashboardMethods:
             if hasattr(self.window, attr):
                 try:
                     delattr(self.window, attr)
-                except Exception:
+                except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
                     pass
         # Reset mic button
         try:
             self.window.btn_mic.setStyleSheet("")
-        except Exception:
+        except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
             pass
         yield
 
@@ -125,7 +125,7 @@ class TestHotkeyDashboardMethods:
         try:
             self.window.apply_hotkey()
         except Exception:
-            assert False, "apply_hotkey() should not propagate exceptions"
+            self.fail("apply_hotkey() should not propagate exceptions")
 
     # ----------------------------------------------------------
     # _do_hotkey_trigger
@@ -154,11 +154,11 @@ class TestHotkeyDashboardMethods:
     # ----------------------------------------------------------
     # _hotkey_trigger_analysis dispatch
     # ----------------------------------------------------------
-    @patch("app_hotkeys.QTimer")
-    def test_hotkey_trigger_dispatches_via_timer(self, mock_qtimer):
-        """_hotkey_trigger_analysis should schedule _do_hotkey_trigger via QTimer.singleShot."""
+    @patch("app_hotkeys.run_on_main_thread")
+    def test_hotkey_trigger_dispatches_via_timer(self, mock_dispatch):
+        """_hotkey_trigger_analysis should dispatch _do_hotkey_trigger via run_on_main_thread."""
         self.window._hotkey_trigger_analysis()
-        mock_qtimer.singleShot.assert_called_once_with(0, self.window._do_hotkey_trigger)
+        mock_dispatch.assert_called_once_with(self.window._do_hotkey_trigger)
 
     # ----------------------------------------------------------
     # _do_hotkey_read
@@ -197,14 +197,14 @@ class TestHotkeyDashboardMethods:
     # _hotkey_read_selected_text dispatch
     # ----------------------------------------------------------
     @patch("app_hotkeys._get_keyboard_module")
-    @patch("app_hotkeys.QTimer")
-    def test_hotkey_read_dispatches_via_timer(self, mock_qtimer, mock_get_kb):
-        """_hotkey_read_selected_text should send ctrl+c then schedule _do_hotkey_read."""
+    @patch("app_hotkeys.run_on_main_thread")
+    def test_hotkey_read_dispatches_via_timer(self, mock_dispatch, mock_get_kb):
+        """_hotkey_read_selected_text should send ctrl+c then dispatch _do_hotkey_read."""
         mock_kb = MagicMock()
         mock_get_kb.return_value = mock_kb
         self.window._hotkey_read_selected_text()
         mock_kb.send.assert_called_once_with("ctrl+c")
-        mock_qtimer.singleShot.assert_called_once()
+        mock_dispatch.assert_called_once_with(self.window._do_hotkey_read)
 
     # ----------------------------------------------------------
     # _do_hotkey_voice
@@ -221,11 +221,11 @@ class TestHotkeyDashboardMethods:
     # ----------------------------------------------------------
     # _hotkey_voice_input dispatch
     # ----------------------------------------------------------
-    @patch("app_hotkeys.QTimer")
-    def test_hotkey_voice_dispatches_via_timer(self, mock_qtimer):
-        """_hotkey_voice_input should schedule _do_hotkey_voice via QTimer.singleShot."""
+    @patch("app_hotkeys.run_on_main_thread")
+    def test_hotkey_voice_dispatches_via_timer(self, mock_dispatch):
+        """_hotkey_voice_input should dispatch _do_hotkey_voice via run_on_main_thread."""
         self.window._hotkey_voice_input()
-        mock_qtimer.singleShot.assert_called_once_with(0, self.window._do_hotkey_voice)
+        mock_dispatch.assert_called_once_with(self.window._do_hotkey_voice)
 
     # ----------------------------------------------------------
     # closeEvent unhooks keyboard
@@ -241,7 +241,7 @@ class TestHotkeyDashboardMethods:
         self.window._suppress_quit = True
         try:
             with patch("keyboard.unhook_all") as mock_unhook, \
-                 patch("app_lifecycle._call_with_timeout") as mock_cwt, \
+                 patch("app_lifecycle._call_with_timeout"), \
                  patch.object(self.window, "_flush_chat_history_save", create=True), \
                  patch.object(self.window, "_hide_save_badge", create=True):
                 # Patch worker/thread attrs to prevent terminate+wait hangs
@@ -265,11 +265,11 @@ class TestHotkeyDashboardMethods:
     # ----------------------------------------------------------
     # HUD hotkey: _hotkey_toggle_hud and _do_toggle_hud
     # ----------------------------------------------------------
-    @patch("app_hotkeys.QTimer")
-    def test_hotkey_hud_dispatches_via_timer(self, mock_qtimer):
-        """_hotkey_toggle_hud should schedule _do_toggle_hud via QTimer.singleShot."""
+    @patch("app_hotkeys.run_on_main_thread")
+    def test_hotkey_hud_dispatches_via_timer(self, mock_dispatch):
+        """_hotkey_toggle_hud should dispatch _do_toggle_hud via run_on_main_thread."""
         self.window._hotkey_toggle_hud()
-        mock_qtimer.singleShot.assert_called_once_with(0, self.window._do_toggle_hud)
+        mock_dispatch.assert_called_once_with(self.window._do_toggle_hud)
 
     @patch("app_hotkeys.run_on_main_thread")
     def test_hotkey_click_through_recovery_dispatches_to_gui_thread(self, mock_dispatch):
@@ -406,14 +406,14 @@ class TestHotkeyDashboardMethods:
     # Wake word: _on_wake_word_detected
     # ----------------------------------------------------------
     def test_on_wake_word_detected_schedules_voice(self):
-        """_on_wake_word_detected should schedule _do_hotkey_voice via QTimer.singleShot(0)."""
-        with patch("app_hotkeys.QTimer.singleShot") as mock_shot:
+        """_on_wake_word_detected should dispatch _do_hotkey_voice via run_on_main_thread."""
+        with patch("app_hotkeys.run_on_main_thread") as mock_dispatch:
             self.window._on_wake_word_detected()
-            mock_shot.assert_called_once_with(0, self.window._do_hotkey_voice)
+            mock_dispatch.assert_called_once_with(self.window._do_hotkey_voice)
 
     def test_on_wake_word_detected_handles_exception(self):
-        """_on_wake_word_detected should catch and log QTimer exceptions."""
-        with patch("app_hotkeys.QTimer.singleShot", side_effect=TypeError("Invalid slot")):
+        """_on_wake_word_detected should catch and log dispatch exceptions."""
+        with patch("app_hotkeys.run_on_main_thread", side_effect=TypeError("Invalid slot")):
             self.window._on_wake_word_detected()
             self.window.file_logger.warning.assert_called()
             assert "Wake word" in str(self.window.file_logger.warning.call_args)
@@ -445,9 +445,9 @@ class TestHotkeyDashboardMethods:
     # ----------------------------------------------------------
     # Exception paths for hotkey dispatchers
     # ----------------------------------------------------------
-    @patch("app_hotkeys.QTimer.singleShot", side_effect=RuntimeError("Timer failed"))
-    def test_hotkey_trigger_analysis_exception(self, mock_qtimer):
-        """_hotkey_trigger_analysis should catch QTimer exceptions gracefully."""
+    @patch("app_hotkeys.run_on_main_thread", side_effect=RuntimeError("Timer failed"))
+    def test_hotkey_trigger_analysis_exception(self, mock_dispatch):
+        """_hotkey_trigger_analysis should catch dispatch exceptions gracefully."""
         self.window._hotkey_trigger_analysis()
         self.window.file_logger.warning.assert_called()
         assert "Hotkey trigger error" in str(self.window.file_logger.warning.call_args)
@@ -462,9 +462,9 @@ class TestHotkeyDashboardMethods:
         self.window.file_logger.warning.assert_called()
         assert "Hotkey read error" in str(self.window.file_logger.warning.call_args)
 
-    @patch("app_hotkeys.QTimer.singleShot", side_effect=RuntimeError("Timer failed"))
-    def test_hotkey_voice_input_exception(self, mock_qtimer):
-        """_hotkey_voice_input should catch QTimer exceptions gracefully."""
+    @patch("app_hotkeys.run_on_main_thread", side_effect=RuntimeError("Timer failed"))
+    def test_hotkey_voice_input_exception(self, mock_dispatch):
+        """_hotkey_voice_input should catch dispatch exceptions gracefully."""
         self.window._hotkey_voice_input()
         self.window.file_logger.warning.assert_called()
         assert "Hotkey voice error" in str(self.window.file_logger.warning.call_args)
@@ -539,7 +539,7 @@ class TestHotkeyDashboardMethods:
         mock_kc.elapsed = 5.0
 
         mock_capture = mock_sc_cls.return_value
-        mock_capture.capture.return_value = ("/tmp/screenshot.png", "My Window")
+        mock_capture.capture.return_value = ("shots/screenshot.png", "My Window")
 
         mock_vision = mock_va_cls.return_value
         mock_vision.analyze.return_value = "Vision analysis result text."
@@ -570,7 +570,7 @@ class TestHotkeyDashboardMethods:
         # Verify VisionAnalyzer invocation
         mock_va_cls.assert_called_once()
         mock_vision.analyze.assert_called_once_with(
-            "/tmp/screenshot.png", context="Window: My Window"
+            "shots/screenshot.png", context="Window: My Window"
         )
 
         # Verify final result
@@ -578,7 +578,7 @@ class TestHotkeyDashboardMethods:
         mock_kc.update_chat.assert_any_call(
             "<b>📸 Screen Capture Complete</b> <i>(5.0s total)</i><br>"
             "<b>Window:</b> My Window<br>"
-            "<b>Saved:</b> /tmp/screenshot.png<br><br>"
+            "<b>Saved:</b> shots/screenshot.png<br><br>"
             "Vision analysis result text."
         )
 
@@ -617,7 +617,7 @@ class TestHotkeyDashboardMethods:
     # ----------------------------------------------------------
     # OCR — KeepaliveContext + thread startup
     # ----------------------------------------------------------
-    @patch("app_hotkeys.QFileDialog.getOpenFileName", return_value=("/tmp/test.png", ""))
+    @patch("app_hotkeys.QFileDialog.getOpenFileName", return_value=("images/test.png", ""))
     @patch("keepalive_helper.KeepaliveContext")
     @patch("app_hotkeys.threading.Thread")
     def test_action_ocr_file_starts_thread(self, mock_thread, mock_kc_cls, mock_dialog):
@@ -645,7 +645,7 @@ class TestHotkeyDashboardMethods:
     # ----------------------------------------------------------
     # OCR — _do closure: success path
     # ----------------------------------------------------------
-    @patch("app_hotkeys.QFileDialog.getOpenFileName", return_value=("/tmp/test.png", ""))
+    @patch("app_hotkeys.QFileDialog.getOpenFileName", return_value=("images/test.png", ""))
     @patch("keepalive_helper.KeepaliveContext")
     @patch("app_hotkeys.threading.Thread")
     def test_action_ocr_file_do_success_with_text(self, mock_thread, mock_kc_cls, mock_dialog):
@@ -666,14 +666,14 @@ class TestHotkeyDashboardMethods:
             do_func()
 
             # Verify OCR calls
-            mock_img_open.assert_called_once_with("/tmp/test.png")
+            mock_img_open.assert_called_once_with("images/test.png")
             mock_kc.log.assert_any_call("OCR extracting text from 'test.png'")
             mock_kc.set_btn_text.assert_any_call("🔍 OCR Extracting...")
 
             # Verify result
             mock_kc.update_chat.assert_any_call(
                 "<b>🔍 OCR Complete</b> <i>(2.0s)</i><br>"
-                "<b>File:</b> /tmp/test.png<br>"
+                "<b>File:</b> images/test.png<br>"
                 "<b>Extracted text (26 chars):</b><br>"
                 "<pre style='white-space:pre-wrap;'>Extracted text from image.</pre>"
             )
@@ -682,7 +682,7 @@ class TestHotkeyDashboardMethods:
     # ----------------------------------------------------------
     # OCR — _do closure: empty text
     # ----------------------------------------------------------
-    @patch("app_hotkeys.QFileDialog.getOpenFileName", return_value=("/tmp/test.png", ""))
+    @patch("app_hotkeys.QFileDialog.getOpenFileName", return_value=("images/test.png", ""))
     @patch("keepalive_helper.KeepaliveContext")
     @patch("app_hotkeys.threading.Thread")
     def test_action_ocr_file_do_no_text_found(self, mock_thread, mock_kc_cls, mock_dialog):
@@ -704,7 +704,7 @@ class TestHotkeyDashboardMethods:
 
             mock_kc.update_chat.assert_any_call(
                 "<b>🔍 OCR Complete</b> <i>(1.5s)</i><br>"
-                "<b>File:</b> /tmp/test.png<br>"
+                "<b>File:</b> images/test.png<br>"
                 "<b>Result:</b> No text found in test.png"
             )
             mock_kc.done.assert_called_once()
@@ -712,7 +712,7 @@ class TestHotkeyDashboardMethods:
     # ----------------------------------------------------------
         # OCR — _do closure: import error
         # ----------------------------------------------------------
-        @patch("app_hotkeys.QFileDialog.getOpenFileName", return_value=("/tmp/test.png", ""))
+        @patch("app_hotkeys.QFileDialog.getOpenFileName", return_value=("images/test.png", ""))
         @patch("keepalive_helper.KeepaliveContext")
         @patch("app_hotkeys.threading.Thread")
         def test_action_ocr_file_do_import_error(self, mock_thread, mock_kc_cls, mock_dialog):
@@ -735,7 +735,7 @@ class TestHotkeyDashboardMethods:
     # ----------------------------------------------------------
     # OCR — _do closure: generic error
     # ----------------------------------------------------------
-    @patch("app_hotkeys.QFileDialog.getOpenFileName", return_value=("/tmp/test.png", ""))
+    @patch("app_hotkeys.QFileDialog.getOpenFileName", return_value=("images/test.png", ""))
     @patch("keepalive_helper.KeepaliveContext")
     @patch("app_hotkeys.threading.Thread")
     def test_action_ocr_file_do_generic_error(self, mock_thread, mock_kc_cls, mock_dialog):
@@ -754,23 +754,3 @@ class TestHotkeyDashboardMethods:
                 "<b style='color:#EF4444;'>❌ OCR failed after 0.8s: Corrupt image</b><br>"
             )
             mock_kc.done.assert_called_once()
-
-    # ----------------------------------------------------------
-    # Toggle wake word
-    # ----------------------------------------------------------
-    def test_toggle_wake_word_enables(self):
-        """_toggle_wake_word(True) should set config, save, and start listener."""
-        with patch.object(self.window, "_start_wake_listener") as mock_start:
-            self.window._toggle_wake_word(True)
-            assert CONFIG["wake_word_enabled"]
-            mock_start.assert_called_once()
-
-    def test_toggle_wake_word_disables(self):
-        """_toggle_wake_word(False) should set config, stop listener, and clear label."""
-        from PyQt6.QtWidgets import QLabel
-        self.window.wake_status_lbl = QLabel()
-        with patch.object(self.window, "_stop_wake_listener") as mock_stop:
-            self.window._toggle_wake_word(False)
-            assert not CONFIG["wake_word_enabled"]
-            mock_stop.assert_called_once()
-            assert self.window.wake_status_lbl.text() == ""

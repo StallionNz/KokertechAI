@@ -20,11 +20,13 @@ share one in-process AI backend and one local memory store:
 - **Local LLM** — `llama-cpp-python` running GGUF models fully in-process. No
   separate inference server and no external API. A mock mode is available for
   offline testing and CI.
-- **Desktop dashboard** — PyQt6 application (`main.py` → `app_core.py`) with 24
-  tab modules covering chat, memory browsing, plugins, health, neural graph,
-  cognitive agency, computer use, and more.
-- **Web UI** — Flask app on port `:5050` (`kokerpro_web.py`) for remote access,
-  plus a FastAPI variant (`kokerpro_fastapi.py`).
+- **Desktop dashboard** — PyQt6 application (`main.py` → `app_core.py`) with 32
+  tab and widget modules across 34 files in `tabs/` covering chat, memory
+  browsing, plugins, health, neural graph, cognitive agency, computer use, and
+  more.
+- **Web UI** — Canonical Architecture V2 FastAPI app on port `:5050`
+  (`kokerpro_fastapi.py`), alongside the legacy Flask app (`kokerpro_web.py` /
+  `kokertechai web --legacy`).
 - **Terminal CLI** — `kokertech_terminal.py` plus the `cli/` package: Rich
   output, slash commands, and persisted sessions.
 - **Memory system** — SQLite vault with embeddings and tiered
@@ -39,27 +41,27 @@ share one in-process AI backend and one local memory store:
 ## Requirements
 
 - Windows (the desktop layer assumes it; the CLI and services are portable)
-- Python 3.10+ (`tox.ini` declares `py310`; CI pins 3.11, and the suite is
+- Python 3.11+ (`tox.ini` declares `py311, py314`; CI pins 3.11, and the suite is
   developed on 3.14 — see the `pytest.ini` header)
 - Optional: Docker, for the code sandbox
 - Optional: a local GGUF model file
 
-Dependencies are pinned in `requirements.txt`.
+Dependencies are pinned in `requirements.txt` and hash-locked in `requirements.lock`.
 
 ## Quick start
 
 ```bash
 python -m venv .venv
 .venv/Scripts/activate      # bash on Windows (Git Bash): source .venv/Scripts/activate
-pip install -r requirements.txt
+pip install --require-hashes --no-deps -r requirements.lock
 ```
 
 Then launch whichever surface you need:
 
 ```bash
-python main.py                # PyQt6 desktop dashboard
-python app_core.py            # same dashboard, direct entry point
-python kokerpro_web.py        # Flask web UI on :5050
+python main.py                # PyQt6 desktop dashboard (primary GUI entrypoint)
+python kokerpro_fastapi.py    # Architecture V2 FastAPI web UI on :5050
+python kokerpro_web.py        # Legacy Flask web UI on :5050
 python kokertech_terminal.py  # headless terminal CLI
 ```
 

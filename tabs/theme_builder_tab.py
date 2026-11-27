@@ -107,7 +107,10 @@ def load_custom_themes() -> dict:
         import os
         if os.path.exists(path):
             with open(path, encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+            logger.warning("Custom themes file root is not a JSON object; ignoring.")
     except (OSError, json.JSONDecodeError, ValueError) as e:
         logger.warning(f"Failed to load custom themes: {e}")
     return {}
@@ -535,16 +538,18 @@ class ThemeBuilderTabMixin:
         name = self.tb_theme_name.text().strip() or "Untitled Preview"
         # Apply via the dashboard's apply_theme mechanism
         if hasattr(self, "apply_theme"):
-            # Temporarily register as a theme so apply_theme can find it
+            if hasattr(self, "THEMES") and isinstance(self.THEMES, dict):
+                self.THEMES[name] = colors
             all_themes = get_all_themes()
             all_themes[name] = colors
-            # Save to custom themes for apply_theme to find via THEMES
-            # Since THEMES is a class-level dict, we need a different approach.
-            # Instead, directly call apply_theme with the colors.
+            if callable(getattr(self, "apply_theme", None)):
+                try:
+                    self.apply_theme(name)
+                except Exception:  # noqa: BLE001 — theme apply fallback to widget stylesheet
+                    if hasattr(self, "setStyleSheet"):
+                        apply_theme_to_widget(self, colors)
             if hasattr(self, "setStyleSheet"):
-                # Use the shared apply_theme_to_widget function
                 apply_theme_to_widget(self, colors)
-                # Also update the theme swatch in settings if available
                 if hasattr(self, "_update_theme_swatch"):
                     self._update_theme_swatch()
                 self.context.log(
@@ -616,10 +621,20 @@ class ThemeBuilderTabMixin:
 
         # Also sync into CONFIG for persistence in app_settings.json
         CONFIG["custom_themes"] = custom_themes
-        save_settings()
+        if not save_settings():
+            self.context.log(
+                "⚠️ Custom theme saved to custom_themes.json but the settings "
+                "file could not be written"
+            )
 
-        # Refresh preset list
+        # Refresh preset list and Settings theme combo if present
         self._tb_refresh_preset_list()
+        if hasattr(self, "THEMES") and isinstance(self.THEMES, dict):
+            self.THEMES[name] = colors
+        combo = getattr(self, "setting_theme_combo", None)
+        if combo is not None and hasattr(combo, "findText") and hasattr(combo, "addItem"):
+            if combo.findText(name) < 0:
+                combo.addItem(name)
 
         # Log
         action = "Saved" if is_new else "Overwritten"
@@ -667,7 +682,11 @@ class ThemeBuilderTabMixin:
         del custom_themes[name]
         save_custom_themes_to_disk(custom_themes)
         CONFIG["custom_themes"] = custom_themes
-        save_settings()
+        if not save_settings():
+            self.context.log(
+                "⚠️ Custom theme deleted from custom_themes.json but the settings "
+                "file could not be written"
+            )
 
         self._tb_refresh_preset_list()
         self._tb_new_theme()
@@ -745,7 +764,11 @@ class ThemeBuilderTabMixin:
             custom_themes[name] = colors
             save_custom_themes_to_disk(custom_themes)
             CONFIG["custom_themes"] = custom_themes
-            save_settings()
+            if not save_settings():
+                self.context.log(
+                    "⚠️ Imported theme saved to custom_themes.json but the "
+                    "settings file could not be written"
+                )
 
             # Load into editor
             if hasattr(self, "tb_theme_name"):

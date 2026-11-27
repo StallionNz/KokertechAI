@@ -1,12 +1,12 @@
 """Integration tests for Sprint 15 CLI Tool V2."""
-import pytest, os, tempfile, json, sys, io
-from unittest.mock import patch, MagicMock
+import pytest, os, tempfile, sys, io
+from unittest.mock import patch
 
 # Fix Windows CP1252 encoding issue when Rich prints UTF-8 chars
 try:
-    if hasattr(sys.stdout, "buffer"):
-        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
-except Exception:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:  # noqa: S110 — cleanup is best-effort; the assertions are the check
     pass
 
 
@@ -295,6 +295,24 @@ class TestConfig:
             from config import CONFIG
             assert cmd_config("k new", {"chat_history":[],"workspace":"."}) is True
             assert CONFIG["k"] == "new"
+    def test_config_write_failure_reverts_and_reports(self):
+        """A failed write must not be reported as a successful set.
+
+        config.save_settings() returns False instead of raising, so an
+        exception-only handler would confirm the change while nothing reached
+        disk. The value is reverted so this process and the file agree.
+        """
+        from cli.commands import cmd_config
+        from cli import commands as cli_commands
+        with patch("config.CONFIG", {"k": "old"}), \
+                patch("config.save_settings", return_value=False), \
+                patch.object(cli_commands, "print_error") as mock_err, \
+                patch.object(cli_commands, "print_success") as mock_ok:
+            from config import CONFIG
+            assert cmd_config("k new", {"chat_history":[],"workspace":"."}) is True
+            assert CONFIG["k"] == "old"
+        mock_err.assert_called_once()
+        mock_ok.assert_not_called()
     def test_config_unknown(self):
         with patch("config.CONFIG", {}):
             from cli.commands import cmd_config
@@ -565,7 +583,7 @@ class TestFormatting:
         print_web_preview("https://x.com", "content")
     def test_print_tree(self):
         from cli.formatting import print_tree
-        print_tree("f1.py\nf2.py", "/tmp")
+        print_tree("f1.py\nf2.py", "project")
     def test_print_changelog(self):
         from cli.formatting import print_changelog
         print_changelog(["## v1", "### fix", "- bug"])
@@ -600,7 +618,7 @@ class TestFormatting:
         print_session_stats({"chat_history":[{"role":"user","content":"h"}],"session_name":"s","compressed_summary":"","pinned_messages":[]})
     def test_print_export_done(self):
         from cli.formatting import print_export_done
-        print_export_done("/tmp/x.md", "md", 5)
+        print_export_done("exports/x.md", "md", 5)
     def test_rag_progress(self):
         from cli.formatting import create_rag_progress
         assert create_rag_progress() is not None

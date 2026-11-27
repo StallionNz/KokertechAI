@@ -24,8 +24,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 KNOWLEDGE_MD = REPO_ROOT / "KNOWLEDGE.md"
 CONTINUITY_PATH = REPO_ROOT / "docs" / "sessions" / "continuace_freebuff.md"
-logger = logging.getLogger(__name__)
 
+logger = logging.getLogger(__name__)
 
 # Import continuity file consistency check.
 # Use importlib to avoid namespace-package resolution issues when this script is
@@ -391,8 +391,8 @@ def main(argv=None):
     # and other Unicode chars that appear in wide-cell snippets.
     try:
         sys.stdout.reconfigure(encoding="utf-8")
-        # silent-catch audit: intentional — console reconfigure is best-effort and runs before logging setup.
     except (AttributeError, ValueError):
+        # silent-catch audit: intentional — console reconfigure is best-effort and runs before logging setup.
         pass
     if "--json" in argv:
         ec, payload = _summary()

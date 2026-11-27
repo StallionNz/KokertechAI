@@ -63,7 +63,7 @@ D = chr(10)
 
 def _run_cli(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
     """Run the fix script as a subprocess so tests exercise the real CLI."""
-    return subprocess.run(
+    return subprocess.run(  # noqa: S603 — fixed argv list for the repo script under test; no shell
         [PYTHON, str(SCRIPT), *args],
         capture_output=True,
         text=True,

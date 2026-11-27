@@ -207,7 +207,7 @@ class ProviderService:
         """
         settings_path = os.path.join(self.workspace, "app_settings.json")
         data = self.read_cached_json(settings_path)
-        if not data:
+        if not isinstance(data, dict) or not data:
             return ""
         new_model = data.get("model_name", "")
         self.invalidate_target_model_cache(new_model)
@@ -322,9 +322,7 @@ class ProviderService:
                     provider = provider_lookup_fn(name=fallback_name)
 
                 # Sprint 15 Stream B: retry with exponential backoff per provider.
-                _p = provider
-
-                def _attempt():
+                def _attempt(_p=provider):
                     return cached_chat_completion_fn(
                         _p,
                         messages=messages,
@@ -336,17 +334,17 @@ class ProviderService:
                         cancel_event=cancel_event,
                     )
 
-                def _on_retry(attempt, delay_ms, exc):
-                    log(f"\u23f3 Retry {attempt} for {fallback_name} in {delay_ms:.0f}ms: {exc}")
+                def _on_retry(attempt, delay_ms, exc, _fb=fallback_name):
+                    log(f"\u23f3 Retry {attempt} for {_fb} in {delay_ms:.0f}ms: {exc}")
 
                 result = retry_with_backoff(_attempt, on_retry=_on_retry, cancel_event=cancel_event)
-                cb.record_success()
                 if result.get("error"):
                     last_error = result["error"]
                     cb.record_failure()
-                    if idx == 0:
+                    if len(chain) == 1:
                         return {"error": result["error"]}, None
                     continue
+                cb.record_success()
                 if idx > 0:
                     self._active_provider_name = fallback_name
                     self.provider = provider
@@ -360,7 +358,7 @@ class ProviderService:
             except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError) as e:
                 last_error = str(e)
                 cb.record_failure()
-                if idx == 0:
+                if len(chain) == 1:
                     return {"error": f"Provider failed: {last_error}"}, None
                 continue
 

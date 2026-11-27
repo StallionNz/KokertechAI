@@ -28,11 +28,10 @@ repos:
     hooks:
       - id: anti-fragility-validator
         name: ANTI-FRAGILITY doc-comment validator
-        # Entry runs the validator against the whole tests/ tree. Uses
-        # pass_filenames: false so the validator positional tests/
-        # argument flows through unchanged (the validator expects a
-        # directory or file list, not pre-commit per-file arg list).
-        entry: python .agents/skills/anti-fragility-pattern/scripts/validate_anti_fragility.py tests/
+        # Entry runs the validator against the whole tests/ tree when the
+        # optional gitignored .agents/ skill tree is present locally; clean
+        # clones without .agents/ skip gracefully instead of aborting commits.
+        entry: python -c "import os, subprocess, sys; p = '.agents/skills/anti-fragility-pattern/scripts/validate_anti_fragility.py'; sys.exit(subprocess.call([sys.executable, p, 'tests/']) if os.path.exists(p) else 0)"
         language: system
         pass_filenames: false
         stages: [pre-commit]

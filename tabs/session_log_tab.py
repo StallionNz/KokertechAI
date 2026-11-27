@@ -294,6 +294,7 @@ class SessionLogTabMixin:
                 self.slog_status_label.setText("No session files found")
                 return
 
+            self._slog_sessions = sessions
             self._slog_stats = _aggregate(sessions)
             self._slog_update_ui()
             self.slog_status_label.setText(
@@ -303,7 +304,7 @@ class SessionLogTabMixin:
             # Auto-regenerate badges if toggled on OR previously generated
             if self.slog_auto_badge_cb.isChecked() or self._slog_badges_generated:
                 self._slog_generate_badges(silent=True)
-        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as e:
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError) as e:
             self.slog_status_label.setText(f"⚠️ Refresh failed: {e}")
             logger.error(f"Session stats refresh failed: {e}")
 
@@ -436,14 +437,26 @@ class SessionLogTabMixin:
                 selected_session = item.text()
 
         self.slog_table.setSortingEnabled(False)
-        self.slog_table.setRowCount(len(stats.get("session_list", [])))
+        # session_stats.aggregate() stores session_list as plain name strings;
+        # prefer the raw session dicts captured by _slog_refresh when present.
+        rows = stats.get("session_list", []) or []
+        if rows and not any(isinstance(r, dict) for r in rows):
+            raw_sessions = getattr(self, "_slog_sessions", None)
+            if isinstance(raw_sessions, list):
+                named = [r for r in raw_sessions if isinstance(r, dict) and r.get("session")]
+                if len(named) == len(rows):
+                    rows = named
+        self.slog_table.setRowCount(len(rows))
 
-        for i, s in enumerate(stats["session_list"]):
-            sn = str(s.get("session", "?"))
-            ds = str(s.get("date", ""))
-            dur = str(s.get("duration", ""))
-            cc, mm, _, _ = _count_files(s) if _count_files else (0, 0, [], [])
-            focus = (s.get("focus") or "")[:60]
+        for i, s in enumerate(rows):
+            if isinstance(s, dict):
+                sn = str(s.get("session", "?"))
+                ds = str(s.get("date", ""))
+                dur = str(s.get("duration", ""))
+                cc, mm, _, _ = _count_files(s) if _count_files else (0, 0, [], [])
+                focus = str(s.get("focus") or "")[:60]
+            else:
+                sn, ds, dur, cc, mm, focus = str(s), "", "", 0, 0, ""
 
             self.slog_table.setItem(i, 0, QTableWidgetItem(sn))
             self.slog_table.setItem(i, 1, QTableWidgetItem(ds))

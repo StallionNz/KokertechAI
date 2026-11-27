@@ -341,7 +341,7 @@ basher: python -c "print('simple')"
 | Assuming a library is installed | Check `requirements.txt`, `package.json`, imports first |
 | Including "Other" / "Custom" in ask_user options | The UI provides Custom input automatically — don't add it |
 | Hardcoded window `resize(1300, 850)` | Screen-aware geometry per AGENTS.md §3.3 (maximize if ≤768px logical height, proportional centering otherwise) |
-| Direct PyQt6 widget call from background thread | Thread-affinity per AGENTS.md §3.1: `QTimer.singleShot(0, ...)` if not `threading.main_thread()` |
+| Direct PyQt6 widget call from background thread (or `QTimer.singleShot(0, ...)` from plain `threading.Thread`) | Thread-affinity per AGENTS.md §3.1: `utils.qt_dispatch.run_on_main_thread(...)`, `QMetaObject.invokeMethod(..., QueuedConnection)`, or `pyqtSignal` |
 | SQLite query with wrong timeout or unclosed connection | AGENTS.md §3.2: `timeout=15.0` with strict `try ... finally: conn.close()` |
 | Blind `except Exception:` (violates Ruff BLE001) | Specific typed tuple `except (OSError, ValueError, RuntimeError):` with visible audit logging |
 | False-positive "success/online" indicator on exception | Always report error state `🔴 Offline (<err>)` on catch |
@@ -387,26 +387,26 @@ These are automatically enforced on every change:
 When working on this project, these invariants are critical:
 
 ### Test Suite
-- 138 test files in `tests/` (~3,600+ tests) — counts move every sprint; run the suite rather than quoting stale numbers
-- Pre-flight gates: 8 assert-gates + pytest in `_runs/_run_pre_flight.sh` (the live orchestrator; authoritative list in AGENTS.md §4)
-- Monolithic parallel (`-n auto`) is UNSAFE above ~35 files per xdist worker (known-failures operating notes): use `scripts/run_parallel_chunked.py` (≤15-file chunks + heavy trailing chunk) or run serial
+- 203 test files in `tests/` — counts move every sprint; run the suite rather than quoting stale numbers
+- Pre-flight gates: 12 gates via `python scripts/run_all_gates.py` (authoritative list in AGENTS.md §4)
+- Monolithic parallel (`-n auto`) is UNSAFE above ~35 files per xdist worker (known-failures operating notes): use `python scripts/run_parallel_chunked.py` (≤15-file chunks + heavy trailing chunk) or run serial (`-n 0`)
 
 ### Architecture Quick Reference
 | Module | LOC | Purpose |
 |--------|-----|---------|
-| `kokertechController.py` | 1137 | AI dispatch engine |
-| `memory_vault.py` | 2924 | SQLite vault + embeddings + FTS5 |
-| `app_ui.py` | 1206 | Dashboard UI + mixins |
-| `ai_base.py` | ~750 | AI provider abstraction |
-| `config.py` | ~620 | Centralized config |
+| `kokertechController.py` | ~3043 | AI dispatch engine |
+| `memory_vault.py` | ~3924 | SQLite vault + embeddings + FTS5 |
+| `app_ui.py` | ~2550 | Dashboard UI + mixins |
+| `ai_base.py` | ~2103 | AI provider abstraction |
+| `config.py` | ~925 | Centralized config |
 
 ### Common Pitfalls (check these first when debugging)
 - **Perpetual "Still processing..." log** — cleanup wired to `reply_signal` instead of `worker.finished` (wire to `worker.finished` instead)
-- **QQTimer C++ error** — `kc.done()` called off main thread (needs `QTimer.singleShot(0, ...)` wrapping)
+- **QTimer C++ error / silent drop** — `kc.done()` called off main thread (marshal via `utils.qt_dispatch.run_on_main_thread(...)`, `QMetaObject.invokeMethod(..., QueuedConnection)`, or `pyqtSignal`; never `QTimer.singleShot` from `threading.Thread`)
 - **Cross-file Qt hangs** — `closeEvent` calls `QApp.quit()` setting `closingDown` flag (use `_suppress_quit` pattern)
 - **Subprocess UnicodeDecodeError** — non-UTF-8 bytes from spawned scripts (use `errors='replace'`)
 - **400 Bad Request** — context window exceeded (auto-truncation caps at 2500/1500 chars)
-- **File descriptor exhaustion** — use `--capture=no` in pytest.ini, avoid piping pytest to tail
+- **File descriptor exhaustion** — `pytest.ini` disables problematic plugins (`-p no:pytest-qt -p no:cov -p no:cacheprovider`) and full runs use `scripts/run_parallel_chunked.py`; avoid piping pytest to `tail -N`
 
 ### When to Use Thinker (Deep Reasoning)
 Use `thinker-gpt` for (max 1 per request):

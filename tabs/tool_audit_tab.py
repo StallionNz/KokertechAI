@@ -165,7 +165,7 @@ class ToolAuditTabMixin:
         except ImportError:
             return None
 
-    def _ta_refresh_table(self):
+    def _ta_refresh_table(self):  # noqa: C901 — legacy god-function; decomposition tracked in LINT_DEBT_REPORT_KokertechAI_20261125.md §8
         """Reload the audit table from the registry, applying command filter."""
         pr = self._ta_get_registry()
         if not pr:
@@ -204,6 +204,7 @@ class ToolAuditTabMixin:
 
         cmd_filter = None if current_filter in ("", "-- All --") else current_filter
         entries = pr.get_execution_log(limit=200, cmd_filter=cmd_filter)
+        jsonl_sig = None
         if entries:
             self._ta_cleared = False
         elif not getattr(self, "_ta_cleared", False):
@@ -212,22 +213,45 @@ class ToolAuditTabMixin:
                 from config import WORKSPACE_DIR
                 from services.tool_execution_service import tail_read_jsonl
                 jsonl_path = os.path.join(WORKSPACE_DIR, "data", "tool_execution_audit.jsonl")
-                raw_entries = tail_read_jsonl(jsonl_path, limit=200)
-                if raw_entries:
-                    entries = [
-                        {
-                            "ts": e.get("ts", ""),
-                            "command": e.get("command", e.get("event", "UNKNOWN")),
-                            "params": json.dumps(e.get("details", e), default=str),
-                            "result": e.get("status", "logged"),
-                            "success": e.get("event") not in ("blocked", "error", "timeout", "memory_kill"),
-                            "duration_ms": e.get("duration_ms", 0.0),
-                        }
-                        for e in raw_entries
-                        if not cmd_filter or e.get("command") == cmd_filter
-                    ]
+                if os.path.isfile(jsonl_path):
+                    st = os.stat(jsonl_path)
+                    jsonl_sig = (st.st_mtime_ns, st.st_size, cmd_filter)
+                if jsonl_sig is not None and jsonl_sig == getattr(self, "_ta_jsonl_sig", None):
+                    entries = getattr(self, "_ta_jsonl_cache", [])
+                else:
+                    raw_entries = tail_read_jsonl(jsonl_path, limit=200)
+                    if raw_entries:
+                        entries = [
+                            {
+                                "ts": e.get("ts", ""),
+                                "command": e.get("command", e.get("event", "UNKNOWN")),
+                                "params": json.dumps(e.get("details", e), default=str),
+                                "result": e.get("status", "logged"),
+                                "success": e.get("event") not in ("blocked", "error", "timeout", "memory_kill"),
+                                "duration_ms": e.get("duration_ms", 0.0),
+                            }
+                            for e in raw_entries
+                            if not cmd_filter or e.get("command") == cmd_filter
+                        ]
+                    if jsonl_sig is not None:
+                        self._ta_jsonl_sig = jsonl_sig
+                        self._ta_jsonl_cache = entries
             except (ImportError, OSError, ValueError, TypeError) as err:
                 logger.debug(f"Audit log fallback tail read failed: {err}")
+
+        render_sig = (
+            len(entries),
+            entries[0].get("ts") if entries else None,
+            entries[-1].get("ts") if entries else None,
+            cmd_filter,
+        )
+        if (
+            render_sig == getattr(self, "_ta_last_render_sig", None)
+            and hasattr(self._ta_table, "rowCount")
+            and self._ta_table.rowCount() == len(entries)
+        ):
+            return
+        self._ta_last_render_sig = render_sig
 
         # Preserve selection across table refreshes
         selected_entry_ts = None

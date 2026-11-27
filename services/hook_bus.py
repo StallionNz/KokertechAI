@@ -70,25 +70,77 @@ class HookBus:
         self._after_hooks.clear()
 
 
+def _check_workspace_containment(action: str, intent_json: dict, depth: int = 0) -> Optional[str]:
+    """Recursive helper enforcing workspace containment, protected-path, and secret-path guards."""
+    import os
+    from config import (
+        WORKSPACE_DIR,
+        is_protected_workspace_path,
+        is_secret_workspace_path,
+        is_within_workspace,
+    )
+
+    if depth > 5:
+        return "[ERROR] Workspace containment violation: Excessive nested webhook depth."
+    if not isinstance(intent_json, dict):
+        return None
+
+    action_lower = str(action or "").strip().lower()
+    if action_lower == "webhook":
+        nested_target = str(intent_json.get("target") or "").strip()
+        if nested_target.upper() == "WEBHOOK":
+            return "[ERROR] Workspace containment violation: Recursive WEBHOOK invocation is forbidden."
+        nested_payload = intent_json.get("payload")
+        if isinstance(nested_payload, dict):
+            nested_err = _check_workspace_containment(nested_target or action, nested_payload, depth + 1)
+            if nested_err is not None:
+                return nested_err
+
+    path_keys = (
+        "file_path", "filepath", "path", "filename", "file",
+        "target", "target_dir", "folder", "source", "destination", "src", "dst",
+    )
+    mutating_actions = {
+        "delete_file", "delete_folder", "remove_file",
+        "write_file", "rename_file", "edit_file", "create_folder",
+        "generate_docx",
+    }
+    secret_read_actions = {
+        "read_file", "index_document", "read_excel", "read_pdf",
+        "extract_image_text", "extract_audio", "execute_script",
+    }
+    norm_root = os.path.normcase(os.path.realpath(WORKSPACE_DIR))
+    for key in path_keys:
+        if action_lower == "webhook" and key == "target":
+            continue
+        val = intent_json.get(key)
+        if isinstance(val, str) and val.strip():
+            abs_val = os.path.abspath(os.path.join(WORKSPACE_DIR, val)) if not os.path.isabs(val) else os.path.abspath(val)
+            real_val = os.path.realpath(abs_val)
+            if not is_within_workspace(real_val, WORKSPACE_DIR):
+                return f"[ERROR] Workspace containment violation: Path '{val}' is outside workspace."
+            if action_lower in mutating_actions:
+                if os.path.normcase(real_val) == norm_root:
+                    return "[ERROR] Workspace containment violation: Cannot target workspace root for deletion or mutation."
+                if is_protected_workspace_path(real_val, WORKSPACE_DIR):
+                    return f"[ERROR] Workspace containment violation: Path '{val}' is a protected workspace path."
+                if is_secret_workspace_path(real_val, WORKSPACE_DIR):
+                    return (
+                        f"[ERROR] Workspace containment violation: Path '{val}' is a "
+                        "secret workspace path (database, key material, or backup)."
+                    )
+            if action_lower in secret_read_actions and is_secret_workspace_path(real_val, WORKSPACE_DIR):
+                return f"[ERROR] Workspace containment violation: Path '{val}' is a secret workspace path."
+    return None
+
+
 def workspace_containment_hook(action: str, intent_json: dict) -> Optional[str]:
     """Pre-execution security hook enforcing workspace containment [REW-10].
 
     Inspects path-bearing parameters in tool calls ('path', 'filepath', 'file_path',
-    'target_dir', 'source', 'destination', 'src', 'dst').
-    Rejects operations attempting to escape WORKSPACE_DIR or target the root itself
-    for destructive actions.
+    'target_dir', 'source', 'destination', 'src', 'dst') and recursively inspects
+    nested WEBHOOK payloads. Rejects operations attempting to escape WORKSPACE_DIR,
+    target the root itself, mutate protected workspace paths, or read secret paths.
     """
-    import os
-    from config import WORKSPACE_DIR, is_within_workspace
-
-    path_keys = ("file_path", "filepath", "path", "target_dir", "source", "destination", "src", "dst")
-    for key in path_keys:
-        val = intent_json.get(key)
-        if isinstance(val, str) and val.strip():
-            abs_val = os.path.abspath(os.path.join(WORKSPACE_DIR, val)) if not os.path.isabs(val) else os.path.abspath(val)
-            if not is_within_workspace(abs_val, WORKSPACE_DIR):
-                return f"[ERROR] Workspace containment violation: Path '{val}' is outside workspace."
-            if action.lower() in ("delete_file", "delete_folder", "remove_file") and os.path.normcase(abs_val) == os.path.normcase(os.path.abspath(WORKSPACE_DIR)):
-                return "[ERROR] Workspace containment violation: Cannot target workspace root for deletion."
-    return None
+    return _check_workspace_containment(action, intent_json, depth=0)
 

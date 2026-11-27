@@ -117,7 +117,7 @@ def _run(cmd, timeout=PYTEST_INVOKE_TIMEOUT, cwd=None):
     )
     if sys.platform == "win32":
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-    return subprocess.run(cmd, errors="replace", **kwargs)
+    return subprocess.run(cmd, errors="replace", **kwargs)  # noqa: S603 — fixed argv list for the repo script under test; no shell
 
 
 def _combined_output(r):
@@ -186,6 +186,7 @@ def test_conftest_does_not_skip_without_flag():
 
 # Tests: run_test_suite.py sys.argv detection (link #2 of chain)
 
+@pytest.mark.skipif(not os.path.exists(RUN_TEST_SUITE_PY), reason="_scratch/ not tracked in clean checkouts")
 def test_run_test_suite_summary_acknowledges_flag_when_set():
     """When _scratch/run_test_suite.py receives --ignore-known-failures in
     sys.argv, it must (1) append the flag to every batch's pytest cmd,
@@ -204,6 +205,7 @@ def test_run_test_suite_summary_acknowledges_flag_when_set():
     )
 
 
+@pytest.mark.skipif(not os.path.exists(RUN_TEST_SUITE_PY), reason="_scratch/ not tracked in clean checkouts")
 def test_run_test_suite_summary_omits_line_when_flag_unset():
     """Without the flag, the `  --ignore-known-failures:` SUMMARY line must
     NOT appear -- confirms default OFF (strict runs unchanged)."""
@@ -220,6 +222,7 @@ def test_run_test_suite_summary_omits_line_when_flag_unset():
 
 # Tests: run_tests_batched.py argparse (link #3 of chain)
 
+@pytest.mark.skipif(not os.path.exists(RUN_TESTS_BATCHED_PY), reason="_scratch/ not tracked in clean checkouts")
 def test_run_tests_batched_argparse_shows_flag_in_help():
     """_scratch/run_tests_batched.py --help must advertise
     --ignore-known-failures. If someone refactors argparser (renames, moves
@@ -235,6 +238,7 @@ def test_run_tests_batched_argparse_shows_flag_in_help():
     )
 
 
+@pytest.mark.skipif(not os.path.exists(RUN_TESTS_BATCHED_PY), reason="_scratch/ not tracked in clean checkouts")
 def test_run_tests_batched_argparse_parses_flag_and_emits_banner():
     """When invoked with --list-files --ignore-known-failures, the batched
     runner must (a) parse the flag (argparse store_true), (b) emit
@@ -252,6 +256,7 @@ def test_run_tests_batched_argparse_parses_flag_and_emits_banner():
 # Tests: .bat %* forwarder (link #1 of chain)
 
 @pytest.mark.skipif(sys.platform != "win32", reason=".bat file is Windows-only")
+@pytest.mark.skipif(not os.path.exists(RUN_TESTS_BAT), reason="_scratch/ not tracked in clean checkouts")
 def test_bat_forwards_args_via_star():
     """_scratch/run_tests.bat must forward %* to `python run_test_suite.py`
     so argv-level flags reach the Python layer. We inspect the .bat content

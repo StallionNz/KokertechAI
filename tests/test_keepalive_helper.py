@@ -13,9 +13,8 @@ Covers:
   - Thread safety: QTimer.singleShot used for all cross-thread calls
 """
 
-import sys
 import unittest
-from unittest.mock import patch, Mock, call, ANY
+from unittest.mock import patch, Mock, ANY
 
 class TestKeepaliveContextInit(unittest.TestCase):
 

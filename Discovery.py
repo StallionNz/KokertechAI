@@ -156,6 +156,11 @@ def probe(url=None):
 
     try:
         response = requests.get(target, timeout=timeout)
+        status_code = getattr(response, "status_code", None)
+        if isinstance(status_code, int) and status_code >= 400:
+            err_msg = f"HTTP {status_code}"
+            sys.stderr.write(f"Discovery endpoint returned {err_msg}: {target}\n")
+            return {"ok": False, "error": err_msg}
         try:
             data = response.json()
             try:
@@ -176,4 +181,7 @@ def probe(url=None):
         return {"ok": False, "error": str(e)}
     except requests.exceptions.Timeout as e:
         print(f"Discovery endpoint timed out: {e}", file=sys.stderr)
+        return {"ok": False, "error": str(e)}
+    except requests.exceptions.RequestException as e:
+        sys.stderr.write(f"Discovery request error: {e}\n")
         return {"ok": False, "error": str(e)}

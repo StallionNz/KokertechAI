@@ -242,7 +242,22 @@ class SpeculativeDraftEngine:
                 max_tokens=verifier_max_tokens,
                 timeout=timeout,
             )
+            v_err = v_res.get("error") if isinstance(v_res, dict) else None
             v_content = v_res.get("content", "") if isinstance(v_res, dict) else str(v_res)
+            if v_err or not str(v_content).strip():
+                logger.warning(f"Speculative verifier returned error or empty output (falling back to draft): {v_err or 'empty content'}")
+                fallback_out = {
+                    "final": draft_content,
+                    "draft": draft_content,
+                    "verified": False,
+                    "draft_model": target_draft,
+                    "verifier_model": target_verifier,
+                    "draft_provider": resolved_draft_provider,
+                    "verifier_provider": resolved_verifier_provider,
+                }
+                if v_err:
+                    fallback_out["error"] = str(v_err)
+                return fallback_out
             return {
                 "final": v_content,
                 "draft": draft_content,

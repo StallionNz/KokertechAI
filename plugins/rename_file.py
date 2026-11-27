@@ -1,6 +1,11 @@
 import os
 
-from config import WORKSPACE_DIR, is_within_workspace
+from config import (
+    WORKSPACE_DIR,
+    is_protected_workspace_path,
+    is_secret_workspace_path,
+    is_within_workspace,
+)
 
 PLUGIN_METADATA = {
     "name": "Rename File",
@@ -20,10 +25,26 @@ SCHEMA = {
     "overwrite": "<optional boolean, default false>"
 }
 
+def _as_bool(val, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return default
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("true", "1", "yes", "y", "on"):
+            return True
+        if s in ("false", "0", "no", "n", "off", ""):
+            return False
+    return default
+
+
 def execute(intent_json):
     src = intent_json.get("source")
     dst = intent_json.get("destination")
-    overwrite = bool(intent_json.get("overwrite", False))
+    overwrite = _as_bool(intent_json.get("overwrite"), default=False)
     
     if not src or not dst:
         return "❌ Missing 'source' or 'destination' parameters."
@@ -35,7 +56,18 @@ def execute(intent_json):
 
     full_src = os.path.abspath(os.path.join(WORKSPACE_DIR, clean_src))
     full_dst = os.path.abspath(os.path.join(WORKSPACE_DIR, clean_dst))
-    
+
+    _reserved_devices = {
+        "CON", "PRN", "AUX", "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+    for candidate_raw, candidate_full in ((clean_src, full_src), (clean_dst, full_dst)):
+        raw_stem = os.path.splitext(os.path.basename(candidate_raw.rstrip("\\/")))[0].upper()
+        full_stem = os.path.splitext(os.path.basename(os.path.realpath(candidate_full)))[0].upper()
+        if raw_stem in _reserved_devices or full_stem in _reserved_devices:
+            return "❌ Security Exception: Source or destination is a reserved Windows device name."
+
     norm_root = os.path.normcase(os.path.realpath(WORKSPACE_DIR))
     if os.path.normcase(os.path.realpath(full_src)) == norm_root or os.path.normcase(os.path.realpath(full_dst)) == norm_root:
         return "❌ Security Exception: Moving or replacing the workspace root is forbidden."
@@ -43,6 +75,13 @@ def execute(intent_json):
     # Security Gate: Both paths must be inside the workspace
     if not is_within_workspace(full_src, WORKSPACE_DIR) or not is_within_workspace(full_dst, WORKSPACE_DIR):
         return "❌ Security Exception: Paths must be within the workspace boundary."
+
+    if is_protected_workspace_path(full_src, WORKSPACE_DIR) or is_protected_workspace_path(full_dst, WORKSPACE_DIR):
+        return "❌ Security Exception: Renaming or overwriting protected configuration or executable paths is forbidden."
+
+    # Moving a database/backup out of place is as destructive as overwriting it.
+    if is_secret_workspace_path(full_src, WORKSPACE_DIR) or is_secret_workspace_path(full_dst, WORKSPACE_DIR):
+        return "❌ Security Exception: Moving, renaming, or overwriting secret, database, or backup paths is forbidden."
         
     if not os.path.exists(full_src):
         return f"❌ Source not found: {full_src}"

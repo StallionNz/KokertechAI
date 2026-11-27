@@ -36,6 +36,16 @@ CORE_PLUGIN_DEPENDENCIES = {
 }
 
 
+def _format_health_score(score) -> str:
+    """Render a plugin health score for display; '?' when the probe has no number."""
+    if score is None:
+        return "?"
+    try:
+        return f"{float(score):.0f}"
+    except (TypeError, ValueError):
+        return "?"
+
+
 class PluginStoreTabMixin:
     """Mixin that adds a Plugin Store / Browser tab for plugin management."""
 
@@ -329,8 +339,9 @@ class PluginStoreTabMixin:
             # Health score column
             health = p.get("health", {})
             h_label = health.get("status_label", "⚪ Unknown")
-            if health.get("score") is not None:
-                h_label += f" ({health['score']:.0f})"
+            score_text = _format_health_score(health.get("score"))
+            if score_text != "?":
+                h_label += f" ({score_text})"
             health_item = QTableWidgetItem(h_label)
             h_status = health.get("status", "unknown")
             if h_status == "healthy":
@@ -401,7 +412,8 @@ class PluginStoreTabMixin:
         health = data.get("health", {})
         if health and health.get("total_execs", 0) > 0:
             lines.append("")
-            lines.append(f"Health: {health.get('status_label', '?')} (score: {health.get('score', '?'):.0f}/100)")
+            score_text = _format_health_score(health.get("score"))
+            lines.append(f"Health: {health.get('status_label', '?')} (score: {score_text}/100)")
             lines.append(f"  Success rate: {health.get('success_rate', '?')}%")
             lines.append(f"  Avg latency: {health.get('avg_latency_ms', '?')} ms")
             lines.append(f"  Recent errors (last 100): {health.get('recent_errors', '?')}")

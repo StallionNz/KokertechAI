@@ -52,13 +52,24 @@ class TestSoftDeleteFilePlugin(unittest.TestCase):
             self.assertIn("recycled to OS trash", res)
             mock_mod.send2trash.assert_called_once_with(os.path.abspath(fpath))
 
+    def test_permanent_delete_requires_confirmation(self):
+        """Passing permanent=True without confirmed=True refuses irreversible deletion."""
+        fpath = os.path.join(self.tmp, "guarded.txt")
+        with open(fpath, "w", encoding="utf-8") as f:
+            f.write("keep")
+
+        res = pdf.execute({"path": "guarded.txt", "permanent": True})
+        self.assertIn("Dangerous Action", res)
+        self.assertIn("requires explicit user confirmation", res)
+        self.assertTrue(os.path.exists(fpath))
+
     def test_permanent_delete_removes_file_directly(self):
-        """Passing permanent=True or soft_delete=False permanently unlinks target."""
+        """Passing permanent=True with confirmed=True permanently unlinks target."""
         fpath = os.path.join(self.tmp, "perm.txt")
         with open(fpath, "w", encoding="utf-8") as f:
             f.write("permanent")
 
-        res = pdf.execute({"path": "perm.txt", "permanent": True})
+        res = pdf.execute({"path": "perm.txt", "permanent": True, "confirmed": True})
         self.assertIn("Permanently deleted file", res)
         self.assertFalse(os.path.exists(fpath))
 
@@ -66,15 +77,25 @@ class TestSoftDeleteFilePlugin(unittest.TestCase):
         self.assertFalse(os.path.exists(trash_dir))
 
     def test_permanent_delete_directory(self):
-        """Passing permanent=True on directory deletes directory tree directly."""
+        """Passing permanent=True with confirmed=True on directory deletes directory tree directly."""
         dpath = os.path.join(self.tmp, "subfolder")
         os.makedirs(dpath, exist_ok=True)
         with open(os.path.join(dpath, "item.txt"), "w", encoding="utf-8") as f:
             f.write("inner")
 
-        res = pdf.execute({"path": "subfolder", "permanent": True})
+        res = pdf.execute({"path": "subfolder", "permanent": True, "confirmed": True})
         self.assertIn("Permanently deleted directory and contents", res)
         self.assertFalse(os.path.exists(dpath))
+
+    def test_delete_protected_path_blocked(self):
+        """Deleting protected workspace configuration or runtime files is refused."""
+        env_path = os.path.join(self.tmp, ".env")
+        with open(env_path, "w", encoding="utf-8") as f:
+            f.write("SECRET=1")
+
+        res = pdf.execute({"path": ".env", "permanent": True, "confirmed": True})
+        self.assertIn("Security Exception", res)
+        self.assertTrue(os.path.exists(env_path))
 
 
 if __name__ == "__main__":

@@ -4,7 +4,6 @@ import os
 import sys
 import sqlite3
 import time
-import pytest
 
 logger = logging.getLogger(__name__)
 
@@ -104,7 +103,7 @@ class TestReciprocalRankFusion:
     def test_rrf_single_ranking(self):
         k = 60
         rrf = {}
-        for _id, src, content, rank in [("A", "core", "cA", 1), ("B", "core", "cB", 2)]:
+        for _id, src, _content, rank in [("A", "core", "cA", 1), ("B", "core", "cB", 2)]:
             rrf[(_id, src)] = {"score": 1.0 / (k + rank)}
         assert abs(rrf[("A", "core")]["score"] - 1.0 / 61) < 1e-10
         assert rrf[("A", "core")]["score"] > rrf[("B", "core")]["score"]
@@ -114,9 +113,9 @@ class TestReciprocalRankFusion:
         semantic = [("A", "core", "c1", 1), ("B", "core", "c2", 3)]
         fts = [("A", "core", "c1", 2), ("B", "core", "c2", 1)]
         rrf = {}
-        for _id, src, content, rank in semantic:
+        for _id, src, _content, rank in semantic:
             rrf[(_id, src)] = {"score": alpha / (k + rank)}
-        for _id, src, content, rank in fts:
+        for _id, src, _content, rank in fts:
             key = (_id, src)
             if key not in rrf:
                 rrf[key] = {"score": 0.0}
@@ -126,7 +125,7 @@ class TestReciprocalRankFusion:
     def test_rrf_boosts_doc_in_both(self):
         k, alpha = 60, 0.5
         rrf = {}
-        for _id, src, content, rank in [("A", "core", "c1", 1), ("B", "core", "c2", 1)]:
+        for _id, src, _content, rank in [("A", "core", "c1", 1), ("B", "core", "c2", 1)]:
             rrf[(_id, src)] = {"score": alpha / (k + rank)}
         rrf[("A", "core")]["score"] += (1 - alpha) / (k + 1)
         assert rrf[("A", "core")]["score"] > rrf[("B", "core")]["score"]
