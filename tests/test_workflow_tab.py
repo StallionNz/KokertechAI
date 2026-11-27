@@ -3,6 +3,27 @@ import unittest
 from unittest.mock import patch, MagicMock
 
 
+def _flush_queued_events(timeout_ms: int = 200) -> None:
+    """Drain queued callbacks without pumping the session-wide event queue.
+
+    ``QApplication.processEvents()`` also delivers DeferredDelete events
+    posted by earlier test files for widgets that no longer exist; in a long
+    single-process run that aborts the interpreter inside Qt (observed as an
+    exit-127 process death during this module). A nested ``QEventLoop`` only
+    delivers events posted at its own loop level, so those stale deletes stay
+    queued for conftest's between-file cleanup instead.
+    """
+    from PyQt6.QtCore import QEventLoop, QTimer
+    from PyQt6.QtWidgets import QApplication
+
+    if QApplication.instance() is None:
+        return
+    loop = QEventLoop()
+    QTimer.singleShot(0, loop.quit)
+    QTimer.singleShot(timeout_ms, loop.quit)  # safety net: never hang the suite
+    loop.exec()
+
+
 class TestWorkflowTabMixin(unittest.TestCase):
     """Tests for WorkflowTabMixin -- YAML workflow editor + execution."""
 
@@ -70,18 +91,14 @@ class TestWorkflowTabMixin(unittest.TestCase):
         mock_exec.assert_called_once()
 
     def test_workflow_run_invokes_progress_and_done_callbacks(self):
-        """ANTI-FRAGILITY: progress/done callbacks fire via event loop;
-        ``test_workflow_timer_fires_via_application_event_loop`` —
-        QTimer.singleShot(0, cb) must fire through processEvents()
-        for the lambda bodies to execute in this test.
+        """ANTI-FRAGILITY: progress/done callbacks reach the widgets.
+
+        ``run_on_main_thread`` executes inline on the main thread, so the
+        assertions hold without pumping the session-wide queue; the bounded
+        ``_flush_queued_events`` also covers the queued-signal path.
         """
         from tabs.workflow_tab import WorkflowTabMixin
         from workflow_engine import WorkflowDefinition, WorkflowResult, StepResult
-        from PyQt6.QtWidgets import QApplication
-
-        if QApplication.instance() is None:
-            QApplication([])
-        app = QApplication.instance()
 
         obj = WorkflowTabMixin()
         obj._tab = obj.create_workflow_tab()
@@ -105,24 +122,22 @@ class TestWorkflowTabMixin(unittest.TestCase):
              patch("workflow_engine.execute_workflow_async", side_effect=mock_execute):
             obj._workflow_run()
 
-        # Invoke the progress callback — fires real QTimer.singleShot(0, lambda).
-        # processEvents() flushes the zero-timer so the lambda body executes.
+        # Invoke the progress callback. run_on_main_thread() executes inline on
+        # the main thread; the bounded flush covers the queued-signal path too.
         captured["progress"](1, 2, "step1")
-        for _ in range(10):
-            app.processEvents()
+        _flush_queued_events()
 
         self.assertEqual(obj.workflow_progress.value(), 50,
             msg="REGRESSION: progress callback should update progress bar to 50%")
 
-        # Invoke the done callback — same real-timer + processEvents approach.
+        # Invoke the done callback — same inline + bounded flush approach.
         result = WorkflowResult(
             workflow_name="TestWF",
             overall="success",
             steps=[StepResult(step_name="step1", status="success", output="OK")],
         )
         captured["done"](result)
-        for _ in range(10):
-            app.processEvents()
+        _flush_queued_events()
 
         self.assertEqual(obj.workflow_progress.value(), 100,
             msg="REGRESSION: done callback should set progress to 100 via _workflow_done")
@@ -154,15 +169,13 @@ class TestWorkflowTabMixin(unittest.TestCase):
         from PyQt6.QtCore import QTimer
         if QApplication.instance() is None:
             QApplication([])
-        app = QApplication.instance()
 
         result = []
         def my_cb():
             result.append(42)
 
         QTimer.singleShot(0, my_cb)
-        for _ in range(10):
-            app.processEvents()
+        _flush_queued_events()
 
         self.assertEqual(result, [42],
             msg="REGRESSION: QTimer.singleShot(0, cb) should fire \
