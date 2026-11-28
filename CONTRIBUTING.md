@@ -60,6 +60,14 @@ python scripts/run_parallel_chunked.py
 
 ---
 
+## Releasing
+
+Cutting a release is a tag push, not a manual workflow run. The full runbook
+— version bump checklist, the Python 3.11 reproduction, tag ordering and the
+draft-release step — lives in [`docs/RELEASING.md`](docs/RELEASING.md).
+
+---
+
 ## Submitting Pull Requests
 
 1. Create a feature branch: `git checkout -b feature/my-feature`

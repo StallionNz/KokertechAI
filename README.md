@@ -77,6 +77,9 @@ python -m pytest tests/test_ai_base.py   # a single file
 A monolithic `pytest` run over the whole suite is not supported — the chunked
 runner exists because the full suite crashes xdist workers in one process.
 
+Releases are cut by pushing a `v*` tag; see [`docs/RELEASING.md`](docs/RELEASING.md)
+for the version-bump checklist and the publish step.
+
 ## Pre-flight gates
 
 `scripts/run_all_gates.py` is the repo's quality gate runner. It enforces doc

@@ -123,6 +123,9 @@ testKai.txt
 # baselined ORPHAN needs a verdict row), so it must ship with the repo even
 # though the rest of docs/ stays local-only.
 !/docs/ANTI_FRAGILITY_TRIAGE.md
+# The release runbook must ship too: it is the documented path for cutting a
+# release, and README.md / CONTRIBUTING.md link to it.
+!/docs/RELEASING.md
 /save_session.md
 /HEARTBEAT.md
 /recovery_manifest.md
