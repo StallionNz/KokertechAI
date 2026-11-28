@@ -216,6 +216,25 @@ def assert_full_suite_test_count(total_collected: int, root_dir: str = ROOT) -> 
     return True, f"[test-count gate] Test count {total_collected} >= baseline {expected} (OK)."
 
 
+def _print_log_excerpt(path, max_lines=25):
+    """Echo the tail of a failing chunk log so CI output carries the traceback.
+
+    The chunk logs live only on the runner; without this the CI log shows
+    counts and FAILED names but never the assertion or stack that caused
+    them, making remote failures undiagnosable.
+    """
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError as err:
+        print(f"    (chunk log unreadable: {err})", flush=True)
+        return
+    tail = [line for line in lines if line.strip()][-max_lines:]
+    print(f"    --- last {len(tail)} lines of {os.path.basename(path)} ---", flush=True)
+    for line in tail:
+        print(f"    {line}", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--start", type=int, default=0, help="chunk index to start from")
@@ -261,6 +280,8 @@ def main():
         print(f"  chunk {i:02d}: {verdict} | {counts} | {elapsed:.1f}s | {log_path}", flush=True)
         for name in res["failed_names"]:
             print(f"    FAILED {name}", flush=True)
+        if verdict != "clean":
+            _print_log_excerpt(log_path)
 
     baseline_ok = True
     if args.start == 0 and not infra_chunks:

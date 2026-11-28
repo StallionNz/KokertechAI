@@ -35,9 +35,18 @@ the positive trip-tests fail loudly and surface a CI break.
 from __future__ import annotations
 
 import os
+import sys
 import unittest
 
 import pytest
+
+# The bool-as-fd RuntimeWarning (and the exception it becomes under
+# -W error::RuntimeWarning) only exists from CPython 3.14; 3.11-3.13 coerce
+# the bool silently, so there is no warning to assert on there.
+_requires_bool_fd_warning = pytest.mark.skipif(
+    sys.version_info < (3, 14),
+    reason="bool-as-fd RuntimeWarning was added in Python 3.14 (CI runs 3.11)",
+)
 
 
 class TestPytestRuntimeWarningGate(unittest.TestCase):
@@ -51,6 +60,7 @@ class TestPytestRuntimeWarningGate(unittest.TestCase):
     fire at runtime.
     """
 
+    @_requires_bool_fd_warning
     def test_os_stat_with_bool_argument_raises_runtime_warning(self):
         """``os.stat(True)`` MUST trip the strict global gate and emit
         ``RuntimeWarning``.
@@ -64,6 +74,7 @@ class TestPytestRuntimeWarningGate(unittest.TestCase):
         with pytest.raises(RuntimeWarning):
             os.stat(True)
 
+    @_requires_bool_fd_warning
     def test_open_with_bool_argument_raises_runtime_warning(self):
         """``open(True, "r")`` MUST trip the strict global gate.
 
