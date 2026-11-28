@@ -387,9 +387,9 @@ These are automatically enforced on every change:
 When working on this project, these invariants are critical:
 
 ### Test Suite
-- 203 test files in `tests/` — counts move every sprint; run the suite rather than quoting stale numbers
-- Pre-flight gates: 12 gates via `python scripts/run_all_gates.py` (authoritative list in AGENTS.md §4)
-- Monolithic parallel (`-n auto`) is UNSAFE above ~35 files per xdist worker (known-failures operating notes): use `python scripts/run_parallel_chunked.py` (≤15-file chunks + heavy trailing chunk) or run serial (`-n 0`)
+- The suite lives in `tests/` — counts move every sprint; run it rather than quoting stale numbers
+- Pre-flight gates: 13 gates via `python scripts/run_all_gates.py` (authoritative list in AGENTS.md §4)
+- Default `pytest` is SERIAL and safe. For the full suite use `python -X utf8 scripts/run_parallel_chunked.py` (≤15-file chunks + heavy trailing chunk); a monolithic `-n auto` run over the whole tree is refused by `conftest.py` because it crashes an xdist worker (native access violation) and stalls at session end
 
 ### Architecture Quick Reference
 | Module | LOC | Purpose |

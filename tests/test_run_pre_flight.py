@@ -200,6 +200,12 @@ class TestRunPreFlight(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        if not WRAPPER_PATH.is_file():
+            raise unittest.SkipTest(
+                "local pre-flight wrapper missing: _runs/_run_pre_flight.sh is "
+                "not part of the checkout (_runs/ is git-ignored). Provision "
+                "it and verify directly: bash _runs/_run_pre_flight.sh"
+            )
         if not _bash_works():
             raise unittest.SkipTest(
                 "bash subprocess cannot run Python stubs reliably on this "

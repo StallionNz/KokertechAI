@@ -212,6 +212,40 @@ def pytest_addoption(parser):
 # ---------------------------------------------------------------------------
 
 
+_MONOLITHIC_XDIST_BYPASS_ENV = "KOKERTECH_ALLOW_MONOLITHIC_XDIST"
+
+
+def _refuse_monolithic_xdist(config):
+    """Fail fast on `pytest -n ...` over the whole tree.
+
+    A monolithic xdist run of `tests/` crashes a worker with a native Windows
+    access violation inside the Qt-heavy files and then stalls at session end
+    (2026-11-28 reproduction: `node down: Not properly terminated` + 20-minute
+    hang). Those same files pass under xdist on their own, and serial/chunked
+    runs are green, so the defect is the whole-tree parallel mode rather than
+    any one test. Refusing it here converts a native crash into an actionable
+    message; explicit file/test arguments (the chunked runner, single-file
+    runs) are allowed through.
+    """
+    if os.environ.get(_MONOLITHIC_XDIST_BYPASS_ENV) == "1":
+        return
+    numprocesses = config.getoption("numprocesses", default=0)
+    if not numprocesses or str(numprocesses) == "0":
+        return
+    selected = [str(arg) for arg in (config.invocation_params.args or ())]
+    if any(arg.endswith(".py") or "::" in arg for arg in selected):
+        return
+    pytest.exit(
+        "Refusing a monolithic full-suite xdist run: it crashes an xdist worker "
+        "with a native access violation and then stalls at session end.\n"
+        "  Fast, CI-identical full suite: python -X utf8 scripts/run_parallel_chunked.py\n"
+        "  Parallel single file:          python -m pytest tests/<file>.py -n auto --dist loadscope\n"
+        "  Serial (default):              python -m pytest tests/<file>.py\n"
+        f"  Override (not for CI):         {_MONOLITHIC_XDIST_BYPASS_ENV}=1\n",
+        returncode=2,
+    )
+
+
 def pytest_configure(config):
     """
     Run before test collection begins — redirect test logs to a separate file
@@ -223,6 +257,8 @@ def pytest_configure(config):
     The plugin's entry point name is ``pytest-qt``, NOT ``qt`` — so
     ``get_plugin("qt")`` and ``-p no:qt`` are both silent no-ops.
     """
+    _refuse_monolithic_xdist(config)
+
     # Set Qt to offscreen platform so PyQt6 tests don't pop up visible
     # Python GUI windows on the desktop during test runs.
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -678,6 +714,18 @@ def _default_deny_vault_isolation(request):
     if "cognitive_auditor" in sys.modules:
         sys.modules["cognitive_auditor"].DB_PATH = path
 
+    # vault_cleaner binds `from config import DB_PATH` at import time, so a
+    # module already imported earlier in the session keeps the production path
+    # and `_resolve_active_db_path()` then prefers that stale value over the
+    # per-test temp DB (it honours any DB_PATH that differs from config).
+    # Left unredirected, `vault_cleaner.run()` in a test wiped/checked the real
+    # workspace vault, and the outcome depended on whether that file existed —
+    # the order-dependent failure in test_repo_audit_bugfixes.py.
+    orig_vault_cleaner_db_path = None
+    if "vault_cleaner" in sys.modules:
+        orig_vault_cleaner_db_path = getattr(sys.modules["vault_cleaner"], "DB_PATH", None)
+        sys.modules["vault_cleaner"].DB_PATH = path
+
     if "tabs.scheduled_actions_tab" in sys.modules:
         sys.modules["tabs.scheduled_actions_tab"].DB_PATH = path
 
@@ -697,6 +745,8 @@ def _default_deny_vault_isolation(request):
         pass
     if orig_config_db_path is not None:
         config.DB_PATH = orig_config_db_path
+    if orig_vault_cleaner_db_path is not None and "vault_cleaner" in sys.modules:
+        sys.modules["vault_cleaner"].DB_PATH = orig_vault_cleaner_db_path
     os.environ.pop("KOKERTECH_TEST_SUMMARY_FILE", None)
     if os.path.exists(sum_path):
         try:
