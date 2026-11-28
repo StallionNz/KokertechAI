@@ -295,7 +295,14 @@ class KokertechDashboard(
 
         try:
             from onboarding_wizard import is_first_run
-            if is_first_run():
+            if CONFIG.get("mock_mode", False):
+                # Headless smoke/mock runs (KOKERTECH_MOCK_MODE=1) must never open
+                # the modal first-run wizard: its exec() waits for input that never
+                # arrives, so the frozen-bundle smoke test hangs in a pristine
+                # workspace until the timeout kills it.
+                self.file_logger.info("[Startup] Onboarding skipped (mock mode)")
+                QTimer.singleShot(200, self._check_save_integrity)
+            elif is_first_run():
                 self.file_logger.info(
                     "[Startup] Onboarding wizard scheduled (first run detected)"
                 )

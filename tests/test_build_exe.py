@@ -128,26 +128,32 @@ class TestBuildExeCommandConstruction(unittest.TestCase):
             with open(os.path.join(tmp_dist, "KokertechAI.exe"), "wb") as f:
                 f.write(b"MZ")
 
-            # Clean bundle passes when subprocess exits 0 with --smoke-check
+            # Clean bundle passes when subprocess exits 0 with --smoke-check.
+            # communicate() must drain the pipes; wait() alone deadlocks once
+            # llama.cpp's model-load log fills the OS pipe buffer.
             mock_proc = MagicMock()
-            mock_proc.wait.return_value = 0
+            mock_proc.returncode = 0
             mock_proc.communicate.return_value = ("KOKERTECH_SMOKE_OK\n", "")
             mock_proc.poll.return_value = 0
             with patch("subprocess.Popen", return_value=mock_proc) as mock_popen:
                 rc = build_exe.smoke_test_bundle(tmp_dist, onefile=False, timeout_s=1.0)
             self.assertEqual(rc, 0)
+            mock_proc.wait.assert_not_called()
             self.assertEqual(mock_popen.call_args.args[0], [os.path.join(tmp_dist, "KokertechAI.exe"), "--smoke-check"])
             self.assertEqual(mock_popen.call_args.kwargs["env"]["QT_QPA_PLATFORM"], "offscreen")
 
             # TimeoutExpired must FAIL (return 1), never false-positive pass
             import subprocess
             timeout_proc = MagicMock()
-            timeout_proc.wait.side_effect = [subprocess.TimeoutExpired(cmd="exe", timeout=1.0), 0]
+            timeout_proc.communicate.side_effect = [
+                subprocess.TimeoutExpired(cmd="exe", timeout=1.0),
+                ("", ""),
+            ]
             timeout_proc.poll.return_value = 0
             with patch("subprocess.Popen", return_value=timeout_proc):
                 rc_timeout = build_exe.smoke_test_bundle(tmp_dist, onefile=False, timeout_s=1.0)
             self.assertEqual(rc_timeout, 1)
-            timeout_proc.terminate.assert_called_once()
+            timeout_proc.kill.assert_called_once()
 
             # Stray .pyc causes smoke test failure
             with open(os.path.join(tmp_dist, "_internal", "plugins", "bad.pyc"), "wb") as f:
@@ -211,6 +217,22 @@ class TestBuildExeCommandConstruction(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(staged, "__pycache__")))
             self.assertFalse(os.path.exists(os.path.join(staged, "repo_graph_data.json")))
             self.assertFalse(os.path.exists(os.path.join(staged, "dashboard_preview.png")))
+        finally:
+            shutil.rmtree(tmp_ws, ignore_errors=True)
+
+    def test_stage_bundle_folder_is_idempotent_across_rebuilds(self):
+        """ANTI-FRAGILITY: re-staging into an existing stage root must not raise WinError 183."""
+        tmp_ws = tempfile.mkdtemp(prefix="kt_stage_twice_")
+        try:
+            os.makedirs(os.path.join(tmp_ws, "plugins", "nested"))
+            with open(os.path.join(tmp_ws, "plugins", "nested", "keep.txt"), "w", encoding="utf-8") as f:
+                f.write("keep")
+
+            stage_root = os.path.join(tmp_ws, "build", "staged_data")
+            first = build_exe._stage_bundle_folder(tmp_ws, stage_root, "plugins")
+            second = build_exe._stage_bundle_folder(tmp_ws, stage_root, "plugins")
+            self.assertEqual(first, second)
+            self.assertTrue(os.path.isfile(os.path.join(second, "nested", "keep.txt")))
         finally:
             shutil.rmtree(tmp_ws, ignore_errors=True)
 

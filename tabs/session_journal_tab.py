@@ -513,12 +513,13 @@ class SessionJournalTabMixin:
             # Pause auto-refresh so the imported data stays visible
             self._sj_timer.stop()
 
+            # Backslashes inside an f-string expression are a SyntaxError on
+            # Python 3.11/3.12 (PEP 701 only relaxed this in 3.12+); normalise
+            # the separator first so the source compiles on the CI interpreter.
+            filename = path.replace("\\", "/").rsplit("/", 1)[-1]
             self._sj_populate_table(
                 events,
-                extra_badge=(
-                    f" | Imported: {len(events)} events from "
-                    f"{path.rsplit('/', 1)[-1].rsplit('\\', 1)[-1]}"
-                ),
+                extra_badge=f" | Imported: {len(events)} events from {filename}",
             )
         except (OSError, IOError, json.JSONDecodeError, KeyError,
                 ValueError, TypeError, AttributeError) as e:
@@ -588,9 +589,9 @@ class SessionJournalTabMixin:
                 with open(path, "w", encoding="utf-8") as f:
                     json.dump(events, f, indent=2, default=str, ensure_ascii=False)
 
+            filename = path.replace("\\", "/").rsplit("/", 1)[-1]
             self._sj_stats.setText(
-                f"Exported {len(events)} events to "
-                f"{path.rsplit('/', 1)[-1].rsplit('\\', 1)[-1]}"
+                f"Exported {len(events)} events to {filename}"
                 f" | {datetime.now(timezone.utc).strftime('%H:%M:%S')}"
             )
         except (OSError, IOError) as e:

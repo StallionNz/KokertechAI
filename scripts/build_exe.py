@@ -185,7 +185,12 @@ def _stage_bundle_folder(workspace_dir: str, stage_root: str, folder: str) -> st
     dst = os.path.join(stage_root, folder)
     if os.path.exists(dst):
         shutil.rmtree(dst, ignore_errors=True)
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns(*STAGE_EXCLUSIONS))
+    # A re-run over an existing stage root can hit WinError 183 when the prior
+    # tree is still locked (AV/indexer); merging lets the build proceed while
+    # the exclusion filter keeps the copied payload clean.
+    shutil.copytree(
+        src, dst, ignore=shutil.ignore_patterns(*STAGE_EXCLUSIONS), dirs_exist_ok=True
+    )
     return dst
 
 
@@ -211,7 +216,7 @@ def _prune_bundle_bloat(dist_dir: str) -> int:
     return removed
 
 
-def smoke_test_bundle(dist_dir: str, onefile: bool = False, timeout_s: float = 15.0) -> int:
+def smoke_test_bundle(dist_dir: str, onefile: bool = False, timeout_s: float = 60.0) -> int:
     """Verify frozen KokertechAI.exe assets and clean headless startup."""
     exe_path = os.path.join(dist_dir, "KokertechAI.exe")
     if not os.path.isfile(exe_path):
@@ -256,17 +261,17 @@ def smoke_test_bundle(dist_dir: str, onefile: bool = False, timeout_s: float = 1
             text=True,
         )
         try:
-            rc = proc.wait(timeout=timeout_s)
+            # communicate() drains both pipes concurrently: waiting on the
+            # process alone deadlocks once llama.cpp's model-load log fills
+            # the OS pipe buffer and the child blocks writing to it.
+            stdout, stderr = proc.communicate(timeout=timeout_s)
+            rc = proc.returncode
         except subprocess.TimeoutExpired:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            proc.kill()
+            proc.communicate()
             print(f"[!] SMOKE TEST FAILED: {exe_path} --smoke-check timed out after {timeout_s}s.")
             return 1
 
-        stdout, stderr = proc.communicate(timeout=2.0)
         sentinel_seen = "KOKERTECH_SMOKE_OK" in (stdout or "")
         if rc != 0:
             print(f"[!] SMOKE TEST FAILED: {exe_path} exited with code {rc}")

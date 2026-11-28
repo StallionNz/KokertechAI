@@ -208,6 +208,16 @@ class TestDashboardInitBranches:
         self._make(is_first_run=True)
         self._mocks["is_first_run"].assert_called_once()
 
+    def test_onboarding_skipped_in_mock_mode(self):
+        """ANTI-FRAGILITY: headless mock runs never open the modal first-run wizard.
+
+        The frozen-bundle smoke test runs with KOKERTECH_MOCK_MODE=1 in an empty
+        workspace, where the wizard's exec() would block until the timeout.
+        """
+        self._make(is_first_run=True, mock_mode=True)
+        self._mocks["is_first_run"].assert_not_called()
+        self._mocks["run_onboarding"].assert_not_called()
+
     def test_notification_init_exception_handled(self):
         """When get_notification_manager raises, __init__ logs debug and continues."""
         self._make(notify_raises=True)
