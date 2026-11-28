@@ -95,7 +95,10 @@ class TestWorkflowTabMixin(unittest.TestCase):
 
         ``run_on_main_thread`` executes inline on the main thread, so the
         assertions hold without pumping the session-wide queue; the bounded
-        ``_flush_queued_events`` also covers the queued-signal path.
+        ``_flush_queued_events`` also covers the queued-signal path. That
+        queued-signal half rides on a zero-timer callback firing when the
+        application event loop runs, owned by
+        ``test_workflow_timer_fires_via_application_event_loop``.
         """
         from tabs.workflow_tab import WorkflowTabMixin
         from workflow_engine import WorkflowDefinition, WorkflowResult, StepResult

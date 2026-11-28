@@ -216,7 +216,12 @@ class TestInferRelationshipType(unittest.TestCase):
         self.assertEqual(infer_relationship_type("Arbitrary statement one", "Arbitrary statement two"), "RELATES_TO")
 
     def test_get_conn_respects_memory_vault_db_path(self):
-        """ANTI-FRAGILITY: _get_conn respects memory_vault.DB_PATH under vault isolation."""
+        """ANTI-FRAGILITY: _get_conn respects memory_vault.DB_PATH under vault isolation.
+
+        A pooled connection bound to the PREVIOUS DB_PATH must not be handed
+        back once isolation switches the path; that discard is owned by
+        ``test_get_conn_discards_stale_pooled_conn``.
+        """
         import auto_linker
         with patch.object(auto_linker.memory_vault, "DB_PATH", "temp_isolated_vault.db"):
             with patch("sqlite3.connect") as mock_conn:

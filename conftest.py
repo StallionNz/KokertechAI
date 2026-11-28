@@ -1007,26 +1007,37 @@ def pytest_collection_finish(session):
     # which may be 0 in some environments despite successful collection.
     current = len(session.items) or session.testscollected
 
-    # Update mode
+    # Update mode. Refused under CI: a PR must not be able to lower the
+    # baseline it is measured against (the count would otherwise ratchet
+    # itself down on any run that reaches this hook).
     if os.environ.get("KOKERTECH_UPDATE_TEST_BASELINE") == "1":
-        baseline_path.write_text(json.dumps({"count": current, "updated": "auto"}, indent=2), encoding="utf-8")
-        sys.stderr.write(f"[test-count gate] Baseline UPDATED to {current} ({baseline_path})\n")
-        return
+        if os.environ.get("CI"):
+            sys.stderr.write(
+                "[test-count gate] KOKERTECH_UPDATE_TEST_BASELINE ignored under CI; "
+                "re-seed locally and commit tests/_baseline_test_count.json.\n"
+            )
+        else:
+            baseline_path.write_text(json.dumps({"count": current, "updated": "auto"}, indent=2), encoding="utf-8")
+            sys.stderr.write(f"[test-count gate] Baseline UPDATED to {current} ({baseline_path})\n")
+            return
 
-    # Comparison mode
+    # Comparison mode. Fail CLOSED: a deleted baseline used to disable the
+    # gate silently, which is the one failure mode it exists to prevent.
     if not baseline_path.exists():
-        sys.stderr.write(
-            f"[test-count gate] Baseline missing at {baseline_path}. "
-            f"Run KOKERTECH_UPDATE_TEST_BASELINE=1 pytest to seed it.\n"
+        raise RuntimeError(
+            f"Test-count CI gate FAILED: baseline missing at {baseline_path}.\n"
+            f"  - Re-seed locally and commit the diff:\n"
+            f"      KOKERTECH_UPDATE_TEST_BASELINE=1 python -m pytest tests/ --collect-only\n"
         )
-        return
 
     try:
         baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
         expected = int(baseline.get("count", 0))
-    except (json.JSONDecodeError, ValueError, KeyError):
-        sys.stderr.write(f"[test-count gate] Baseline corrupt at {baseline_path}. Re-seed with KOKERTECH_UPDATE_TEST_BASELINE=1.\n")
-        return
+    except (json.JSONDecodeError, ValueError, KeyError) as exc:
+        raise RuntimeError(
+            f"Test-count CI gate FAILED: baseline corrupt at {baseline_path} "
+            f"({exc}). Re-seed with KOKERTECH_UPDATE_TEST_BASELINE=1."
+        ) from exc
 
     threshold = int(session.config.getini("test_drop_threshold"))
     drop = expected - current

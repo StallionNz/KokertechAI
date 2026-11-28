@@ -240,7 +240,16 @@ class TestCallChainEndToEnd(unittest.TestCase):
     # -- Tests -------------------------------------------------------
 
     def test_full_call_chain_structured_mode(self):
-        """E2E: Controller -> _TestProvider -> parse_ai -> store_memory.
+        """ANTI-FRAGILITY: the provider messages and history asserted below
+        contain the user's own words because routing injects a context block
+        instead of rewriting the turn — the invariant owned by
+        ``test_process_input_keeps_the_raw_user_turn_in_history``.
+
+        Building the controller in ``setUp`` also needs the canonical service
+        factories to exist in a cross-file batch; that wiring is owned by
+        ``test_register_canonical_services_restores_after_full_wipe``.
+
+        E2E: Controller -> _TestProvider -> parse_ai -> store_memory.
 
         Verifies the FULL chain:
           1. process_input calls the _TestProvider exactly once.
@@ -863,7 +872,12 @@ class TestCallChainEndToEnd(unittest.TestCase):
         )
 
     def test_persona_a_sentinel_persona_b_recovers_cleanly(self):
-        """E2E: Persona A returns sentinel, persona B recovers with clean response.
+        """ANTI-FRAGILITY: persona A and persona B must receive the same
+        unrouted prompt for the sentinel/clean comparison below to mean
+        anything; the router staying out of the personas path is owned by
+        ``test_process_input_with_personas_never_routes``.
+
+        E2E: Persona A returns sentinel, persona B recovers with clean response.
 
         ``process_input_with_personas()`` dispatches the same prompt to two
         personas sequentially using the same provider. This test simulates
@@ -963,7 +977,12 @@ class TestCallChainEndToEnd(unittest.TestCase):
         )
 
     def test_multi_model_one_sentinel_one_clean(self):
-        """E2E: Multi-model dispatch — one model returns sentinel, the other clean.
+        """ANTI-FRAGILITY: both model specs are dispatched on the same raw
+        prompt, so the sentinel/clean comparison below is valid only while
+        the router stays out of the multi-model path — owned by
+        ``test_process_input_multi_never_routes``.
+
+        E2E: Multi-model dispatch — one model returns sentinel, the other clean.
 
         ``process_input_multi()`` dispatches to multiple models in parallel.
         This test passes two model specs: model-A returns sentinel text

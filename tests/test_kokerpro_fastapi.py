@@ -36,7 +36,11 @@ class TestFastAPISystemEndpoints(unittest.TestCase):
         self.assertTrue(data["memory_vault_healthy"])
 
     def test_health_endpoint_degraded(self):
-        """GET /api/v2/health reports degraded when AI provider is unavailable."""
+        """ANTI-FRAGILITY: GET /api/v2/health reports degraded when AI provider is unavailable.
+
+        The unloaded-provider branch, including the amber HTMX badge, is owned
+        by ``test_health_degraded_when_provider_not_loaded``.
+        """
         with patch("kokerpro_fastapi.get_provider", return_value=None), \
              patch("kokerpro_fastapi.memory_vault.get_all_core_memories", return_value=[{"id": 1}]):
             resp = self.client.get("/api/v2/health")
@@ -105,7 +109,12 @@ class TestFastAPIChatEndpoints(unittest.TestCase):
         self.assertEqual(resp.status_code, 400)
 
     def test_chat_stream_endpoint(self):
-        """POST /api/v2/chat/stream returns text/event-stream chunks."""
+        """ANTI-FRAGILITY: POST /api/v2/chat/stream returns text/event-stream chunks.
+
+        Persona / temperature / max_tokens forwarding and SSE error
+        sanitisation on this same endpoint are owned by
+        ``test_chat_and_stream_honor_persona_temperature_max_tokens_and_sanitize_errors``.
+        """
         mock_provider = MagicMock()
         mock_provider.chat_completion_stream.return_value = [
             {"content": "Chunk 1 "},
@@ -177,7 +186,12 @@ class TestFastAPIChatEndpoints(unittest.TestCase):
                 self.assertTrue(any("Delayed token" in line for line in lines))
 
     def test_dashboard_renders_streaming_chat_app(self):
-        """GET / returns HTML dashboard wired with Alpine streaming client."""
+        """ANTI-FRAGILITY: GET / returns the HTML dashboard wired with the Alpine streaming client.
+
+        The script this page embeds is only runnable while the dashboard stays
+        valid JS with an escaped ``model_name``, owned by
+        ``test_dashboard_script_valid_js_and_xss_safe_model_name``.
+        """
         resp = self.client.get("/")
         self.assertEqual(resp.status_code, 200)
         self.assertIn("dashboardApp()", resp.text)
@@ -185,7 +199,11 @@ class TestFastAPIChatEndpoints(unittest.TestCase):
         self.assertIn("/api/v2/chat/stream", resp.text)
 
     def test_chat_requires_auth_when_token_configured(self):
-        """POST /api/v2/chat enforces auth token if web_api_token is set."""
+        """ANTI-FRAGILITY: POST /api/v2/chat enforces auth token if web_api_token is set.
+
+        The loopback host / Origin / cross-site gate that runs ahead of this
+        token check is owned by ``test_loopback_csrf_and_dns_rebinding_defense``.
+        """
         from config import CONFIG
         with patch.dict(CONFIG, {"web_api_token": "secret_vault_token_42"}):
             # Unauthorized call fails with 401
@@ -220,7 +238,11 @@ class TestFastAPIClassificationAndSettings(unittest.TestCase):
         self.client = TestClient(self.app)
 
     def test_classify_success(self):
-        """POST /api/v2/classify returns intent classification."""
+        """ANTI-FRAGILITY: POST /api/v2/classify returns intent classification.
+
+        A provider result carrying ``error: None`` must still count as success,
+        which is owned by ``test_sync_chat_and_classify_succeed_when_error_is_none``.
+        """
         with patch("plugins.classify_intent.execute", return_value={
             "intent": "StatusCheck",
             "confidence": 0.98,
@@ -319,7 +341,11 @@ class TestFastAPIMemoryAndHTMX(unittest.TestCase):
         self.assertIn("alpinejs", resp.text)
 
     def test_htmx_chat_fragment(self):
-        """POST /htmx/chat returns rendered HTML fragment."""
+        """ANTI-FRAGILITY: POST /htmx/chat returns a rendered HTML fragment.
+
+        Escaping exactly once (no double-escaped entities in the fragment) is
+        owned by ``test_htmx_chat_escapes_html_once_without_double_escaping``.
+        """
         mock_provider = MagicMock()
         mock_provider.chat_completion.return_value = {
             "content": "<thinking>Thinking</thinking><final_output>HTML Response</final_output>"
@@ -485,7 +511,12 @@ class TestFastAPIGraphEndpoints(unittest.TestCase):
         self.assertEqual(len(data["nodes"]), 1)
 
     def test_graph_export_nodes_csv(self):
-        """GET /api/v2/graph/export/nodes.csv returns text/csv with node headers."""
+        """ANTI-FRAGILITY: GET /api/v2/graph/export/nodes.csv returns text/csv with node headers.
+
+        The DB-failure branch of both CSV exports (500 with a detail message,
+        never a silently empty 200 CSV) is owned by
+        ``test_csv_export_returns_500_on_sqlite_failure``.
+        """
         resp = self.client.get("/api/v2/graph/export/nodes.csv")
         self.assertEqual(resp.status_code, 200)
         self.assertIn("text/csv", resp.headers.get("content-type", ""))
@@ -535,7 +566,12 @@ class TestFastAPILogsAndHTMX(unittest.TestCase):
         self.client.post("/htmx/plugins/SYSTEM_STATUS/toggle")
 
     def test_htmx_graph_summary(self):
-        """GET /htmx/graph returns graph cards HTML fragment."""
+        """ANTI-FRAGILITY: GET /htmx/graph returns a graph cards HTML fragment.
+
+        The ``role="alert"`` banner this fragment must render when the triple
+        query fails is owned by
+        ``test_htmx_graph_renders_alert_on_triple_query_error``.
+        """
         resp = self.client.get("/htmx/graph")
         self.assertEqual(resp.status_code, 200)
         self.assertIn("Core Nodes", resp.text)

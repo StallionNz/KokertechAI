@@ -42,7 +42,7 @@
 | §9 | [UI Tab System](#9-ui-tab-system) | 24 tab modules across 24 files; imports + thread-safety + error-handling conventions | Read when adding new tabs, threading UI work, or wiring error paths. |
 | §10 | [Coding Conventions](#10-coding-conventions) | Services / Schemas / Registries / Pools naming; Sprint 17 lazy-singleton + factory + isolation conventions | Read when adding new §10-eligible symbols (service / schema / registry / pool / singleton / factory). |
 | §11 | [Configuration System](#11-configuration-system) | `app_settings.json` + `user_identity.json` + `personas.json`; `local_llm` config + auto-backup | Read when adding CONFIG keys or Settings-tab wiring. |
-| §12 | [Testing Patterns](#12-testing-patterns) | 153-test-file suite, QApplication lifecycle, cross-file isolation, `_suppress_quit` flag, ANTI-FRAGILITY/REGRESSION GUARD doc-comments | Read when writing tests, debugging CI failures, or adopting ANTI-FRAGILITY comments. |
+| §12 | [Testing Patterns](#12-testing-patterns) | pytest suite, QApplication lifecycle, cross-file isolation, `_suppress_quit` flag, ANTI-FRAGILITY/REGRESSION GUARD doc-comments | Read when writing tests, debugging CI failures, or adopting ANTI-FRAGILITY comments. |
 | §13 | [Common Pitfalls & Gotchas](#13-common-pitfalls--gotchas) | 400 errors, perpetual audit logs, C++ timer errors, cross-file Qt hangs, fd exhaustion, pytest pipe starvation, silent broad-catch bug-masking | Read FIRST when hitting a known error pattern — your bug is probably here. |
 | §14 | [Protocol Preset System](#14-protocol-preset-system) | 3 built-in templates (Structured + Freeform + Concise Coder) editable via Settings; live validation + amber warnings | Read when changing AI prompt protocols or building the protocol editor. |
 | §15 | [Document Inventory](#15-document-inventory) | Master list of the root docs + supporting scripts; `mcp_server.py` reliability upgrades | Read when locating a doc, identifying documentation gaps, or wiring DR cron jobs. |
@@ -1128,6 +1128,12 @@ fires four write-paths back-to-back for partial-guard detection.
 
 REGRESSION GUARD siblings do **NOT** cross-link back — they own the invariant; ANTI-FRAGILITY tests document the dependency. Skip this pattern for trivial smoke tests whose body is shorter than any 5-line explanation — the math is already in the body code.
 
+**Phrasing accepted by the validator:** any backtick-quoted ``test_<name>`` in the docstring is a cross-link. Links are matched by test name across the whole suite, so a link survives a file move and a duplicate name in another module cannot shadow the real guard. A link is valid only when some same-named test is tagged `REGRESSION GUARD`; otherwise the finding is `STALE` (hard fail). A doc naming itself is not a link. The forms in use:
+
+- `Stricter regression guard ``test_x`` ...` — the original rotation-test form.
+- `... is owned by ``test_x``` — sibling-invariant wording; one link per owning guard.
+- `see ``test_x``` — the workspace-guard form.
+
 #### Worked example: `tests/test_log_rotation.py`
 
 | Count | Tag | Notes |
@@ -1137,6 +1143,27 @@ REGRESSION GUARD siblings do **NOT** cross-link back — they own the invariant;
 | 0 | Un-annotated | every test carries exactly one of the two tags |
 
 The tags are documentation-only (no runtime cost) but drastically improve future-refactor survivability. All 13 tests pass in ~5s.
+
+#### Enforcement and the baseline ratchet
+
+`scripts/validate_anti_fragility.py` is the machine check for everything above: it scans `tests/` recursively, parses each `test_*` docstring, and reports
+
+| Finding | Meaning | Severity |
+|---|---|---|
+| `STALE` | a cross-link names a test that does not exist, or no same-named test is a REGRESSION GUARD | hard fail |
+| `PARSE-ERROR` | a module could not be read/parsed, so its docs were never audited | hard fail |
+| `MISSING` | an ANTI-FRAGILITY doc anchors an invariant (inside its `Invariant:` block) that a guard covers without being cross-linked | advisory |
+| `ORPHAN` | a REGRESSION GUARD that no ANTI-FRAGILITY doc cross-links anywhere in the suite | advisory |
+
+Advisories are accepted, not ignored: `scripts/anti_fragility_baseline.json` records the ids (`<file>::<test>::<kind>::<key>`) that are intentionally outstanding. Gate 13 of `scripts/run_all_gates.py` (mirrored by the pre-commit hook) runs the validator with `--baseline`, which fails on any advisory missing from that file.
+
+The baseline is ratchet-down only:
+
+- `--write-baseline <file>` prunes ids that no longer fire and **refuses to add** ids the file does not already contain (exit 2, listing them). Accepted growth requires `--allow-baseline-growth`.
+- A baselined id whose finding has disappeared is reported as `RESOLVED` and **fails the gate**, so the file is pruned in the same change that pays the debt.
+- A by-design self-contained guard opts out with `# pragma: anti-fragility-orphan-ok` directly above its `def` — never as a way to avoid writing a consumer.
+
+**Outstanding-advisory triage.** Every id still in the baseline carries a recorded verdict in `docs/ANTI_FRAGILITY_TRIAGE.md`: either the AF doc that now consumes it, or why no honest consumer exists (the guarded path is never exercised, the consumer mocks the guarded branch, or a separate implementation owns the same policy). Re-check the affected rows when adding an AF doc to one of those modules, and prune the id with `--write-baseline` in the same change that pays it. `--baseline` reports an `UNTRIAGED` hard fail when a baselined orphan has no row in that file (override the path with `--triage`), so new accepted debt cannot land without a recorded verdict.
 
 **When adding a new invariant**: write the REGRESSION GUARD first if a dedicated black-box test is warranted, then add an ANTI-FRAGILITY doc-comment + cross-link by test name to every behavioral test whose setup depends on the new invariant. **When refactoring** an area with existing ANTI-FRAGILITY comments: read the BEFORE/AFTER block before simplifying setup; trust the REGRESSION GUARD sibling to catch any actual invariant drift via its end-state assertion.
 
@@ -1184,9 +1211,9 @@ The 3 failing tests (referenced in the compacted row above):
    (`self.window.worker = None`) and `_ab_test_running = False` reset
    to `_setup` fixture.
 
-### Pre-flight gates (run_tests.bat) -- drift-immune invariants
+### Pre-flight gates (scripts/run_all_gates.py) -- drift-immune invariants
 
-`run_tests.bat` runs pre-flight gates BEFORE pytest to catch doc / markup regressions, test-count drift, and memory-ceiling contract violations. All gates mirror the `assert_known_anchors.py` pattern, extended to a three-way exit contract: **0** = clean, **1** = offenders, **3** = `SKIP` — the gate's only input is an internal working-set doc that is absent (e.g. a fresh clone of the public repo). Skip-if-absent gates: `assert_section11_render_clean.py` + `assert_freebuff_sections_render_clean.py` (`freebuff_instructions.md`), `assert_no_corrupted_files.py` (check-2 quarantine baseline from `recovery_manifest.md`; the check-1 root-`.py` null-byte scan always runs), and `assert_continuity_file_consistency.py` (`continuace_freebuff.md`). `scripts/run_all_gates.py` renders these as `[SKIP]` and adds `skipped_count` to `--json`.
+`scripts/run_all_gates.py` runs pre-flight gates BEFORE pytest to catch doc / markup regressions, test-count drift, and memory-ceiling contract violations. All gates mirror the `assert_known_anchors.py` pattern, extended to a three-way exit contract: **0** = clean, **1** = offenders, **3** = `SKIP` — the gate's only input is an internal working-set doc that is absent (e.g. a fresh clone of the public repo). Skip-if-absent gates: `assert_section11_render_clean.py` + `assert_freebuff_sections_render_clean.py` (`freebuff_instructions.md`), `assert_no_corrupted_files.py` (check-2 quarantine baseline from `recovery_manifest.md`; the check-1 root-`.py` null-byte scan always runs), and `assert_continuity_file_consistency.py` (`continuace_freebuff.md`). `scripts/run_all_gates.py` renders these as `[SKIP]` and adds `skipped_count` to `--json`.
 
 **`assert_section11_render_clean.py`** — enforces 3 invariants on §11 of `freebuff_instructions.md`: (1) every pitfall-table row has pipe-count == 4, (2) no blank line splits footnote blockquotes, (3) every `\letter` token is wrapped in backtick code span. Exposes 4 pure-function finders (`find_pipe_violations`, `find_blockquote_break_violations`, `find_bare_backslash_violations`, `_find_code_spans`).
 

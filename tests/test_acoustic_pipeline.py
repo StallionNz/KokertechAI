@@ -335,7 +335,11 @@ class TestDuplexBargeIn(unittest.TestCase):
                     t.join(timeout=1.0)
 
     def test_speak_sapi_fallback_is_non_blocking(self):
-        """ANTI-FRAGILITY: [ENH-1] SAPI fallback speech must execute asynchronously on a worker thread."""
+        """ANTI-FRAGILITY: [ENH-1] SAPI fallback speech must execute asynchronously on a worker thread.
+
+        The COM-initialisation error path of the same fallback is pinned by
+        ``test_speak_sapi_fallback_com_error_handled``.
+        """
         pipeline = get_acoustic_pipeline()
         mock_speaker = MagicMock()
         mock_speaker.Speak.side_effect = lambda text: time.sleep(0.2)

@@ -10,7 +10,7 @@ Project root is needed so ``import Discovery`` works (Discovery.py lives
 at the project root alongside KokertechAI package modules). The
 ``scripts/`` directory is needed so ``import assert_section11_render_clean``
 and ``from assert_known_anchors import ...`` resolve to the real
-implementations next to ``run_tests.bat``.
+implementations next to ``scripts/run_all_gates.py``.
 
 The 50+ other test files in this project that use
 ``sys.path.insert(0, r\"C:\\KokertechAI\")`` are intentionally NOT migrated

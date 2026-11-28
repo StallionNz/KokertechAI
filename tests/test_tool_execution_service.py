@@ -396,6 +396,11 @@ class TestExecutePythonScript:
     """Validate Python script sandbox execution and file lifecycle."""
 
     def test_script_execution_success(self, tmp_path):
+        """ANTI-FRAGILITY: this benign script reaches execution only because
+        the screener leaves ordinary ``print`` code on the SAFE side of the
+        policy line; that allow-list is owned by
+        ``test_screen_python_code_allows_benign_stdlib_and_read_open``.
+        """
         service = ToolExecutionService(workspace=str(tmp_path))
         code = "print('Script Executed Successfully: 42')"
         result = service.execute_python_script(
@@ -411,6 +416,11 @@ class TestExecutePythonScript:
         assert not scratch_file.exists()
 
     def test_script_destructive_ast_blocked(self, tmp_path):
+        """ANTI-FRAGILITY: the policy_blocked verdict below relies on AST
+        screening flagging ``os.system`` as DESTRUCTIVE; the full bypass
+        matrix is owned by
+        ``test_screen_python_code_blocks_ast_sandbox_bypasses``.
+        """
         service = ToolExecutionService(workspace=str(tmp_path))
         code = "import os\nos.system('format C:')"
         result = service.execute_python_script(

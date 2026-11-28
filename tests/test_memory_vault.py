@@ -56,6 +56,12 @@ class TestMemoryVault(unittest.TestCase):
         _cleanup_db(self.test_db_path)
 
     def test_ensure_tables_exist(self):
+        """ANTI-FRAGILITY: re-creating a dropped schema must not assume a blank database.
+
+        The legacy-table upgrade path this initialisation rides on -- adding
+        temporal/reinforcement columns to an existing ``memory_links`` without
+        data loss -- is owned by ``test_schema_migration_backward_compatible``.
+        """
         # Drop tables to ensure ensure_tables_exist re-creates them properly
         with closing(sqlite3.connect(self.test_db_path)) as conn:
             conn.execute("DROP TABLE IF EXISTS core_memories")
@@ -237,8 +243,12 @@ class TestEpisodicJournal(unittest.TestCase):
         self.assertEqual(long_term.count("[EPISODIC: Idem potens fact]"), 1)
 
     def test_consolidate_episodic_new_rows_promoted(self):
-        """Idempotency must not suppress NEW journal rows: a row stored
-        after a consolidation run is still promoted on the next run."""
+        """ANTI-FRAGILITY: idempotency must not suppress NEW journal rows.
+
+        A row stored after a consolidation run is still promoted on the next
+        run. The at-most-once promotion this counter-test depends on is owned
+        by ``test_consolidate_episodic_idempotent``.
+        """
         memory_vault.store_episodic("First wave", session_id="s1", importance=8)
         self.assertEqual(
             memory_vault.consolidate_episodic(importance_threshold=6, max_age_days=365), 1)
@@ -1534,7 +1544,11 @@ class TestDeleteMemoryNode(unittest.TestCase):
             self.assertEqual(len(links_after), 0)
 
     def test_delete_memory_node_bidirectional_and_multi_links(self):
-        """Verify delete_memory_node removes both inbound and outbound links while preserving others."""
+        """ANTI-FRAGILITY: delete_memory_node removes both inbound and outbound links only.
+
+        That selective removal is the link half of the encapsulation owned by
+        ``test_delete_memory_node_removes_row_links_fts_and_invalidates_cache``.
+        """
         nid_a = memory_vault.store_memory("Node A", node_type="concept")
         nid_b = memory_vault.store_memory("Node B", node_type="concept")
         nid_c = memory_vault.store_memory("Node C", node_type="concept")

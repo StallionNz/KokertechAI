@@ -5,8 +5,9 @@ Executes all repository quality gates sequentially, times each one,
 and provides a consolidated status scorecard with clear error isolation.
 
 Usage:
-    python scripts/run_all_gates.py            # Run all 12 pre-flight gates
-    python scripts/run_all_gates.py --fast     # Run the 9 fast gates only
+    python scripts/run_all_gates.py            # Run all 13 pre-flight gates
+    python scripts/run_all_gates.py --with-tests  # ...plus Gate 5 (pytest)
+    python scripts/run_all_gates.py --fast     # Run the 10 fast gates only
     python scripts/run_all_gates.py --verbose  # Print full output of all gates
     python scripts/run_all_gates.py --json     # Output machine-readable JSON
 """
@@ -37,7 +38,7 @@ if sys.stderr and hasattr(sys.stderr, "reconfigure"):
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-GATES: list[dict[str, str | bool]] = [
+GATES: list[dict[str, object]] = [
     {
         "id": "section11",
         "name": "Markdown Section 11 Gate",
@@ -122,8 +123,32 @@ GATES: list[dict[str, str | bool]] = [
         "fast": True,
         "tracked": True,
     },
+    {
+        "id": "anti_fragility",
+        "name": "ANTI-FRAGILITY Doc-Comment Gate",
+        "script": "scripts/validate_anti_fragility.py",
+        # Whole-tree audit, ratcheted: STALE cross-links and unparsable test
+        # modules always fail; MISSING/ORPHAN advisories fail only when NEW
+        # relative to the committed baseline.
+        "args": ["tests/", "--baseline", "scripts/anti_fragility_baseline.json"],
+        "fast": True,
+        "tracked": True,
+    },
 ]
 
+
+# Gate 5 (the pytest suite) is optional: it needs the full dependency set and
+# runs far longer than every other gate combined, so it is excluded from the
+# default set and appended only by --with-tests. Keeping it declared here (not
+# in GATES) preserves the 13-script inventory that AGENTS.md documents.
+TESTS_GATE: dict[str, object] = {
+    "id": "pytest",
+    "name": "Full Test Suite (chunked)",
+    "script": "scripts/run_parallel_chunked.py",
+    "fast": False,
+    "tracked": True,
+    "timeout": None,  # a full suite is minutes, not the 120s gate budget
+}
 
 GATE_SKIP_EXIT = 3  # shared contract: a gate exits 3 when its working-set input is absent
 
@@ -142,14 +167,18 @@ def _format_skip() -> str:
     return "[SKIP]"
 
 
-def run_gate(gate: dict[str, str | bool], verbose: bool = False) -> dict[str, object]:
+def run_gate(
+    gate: dict[str, object], verbose: bool = False, timeout: int | None = 120
+) -> dict[str, object]:
     """Execute a single gate script and return timing and results."""
     script_rel = str(gate["script"])
     script_path = REPO_ROOT / script_rel
     gate_name = str(gate["name"])
+    extra_args = [str(arg) for arg in gate.get("args", [])]
 
     if not script_path.is_file():
         return {
+            "id": str(gate.get("id", "")),
             "name": gate_name,
             "script": script_rel,
             "ok": False,
@@ -162,18 +191,19 @@ def run_gate(gate: dict[str, str | bool], verbose: bool = False) -> dict[str, ob
     start = time.perf_counter()
     try:
         proc = subprocess.run(  # noqa: S603
-            [sys.executable, str(script_path)],
+            [sys.executable, str(script_path), *extra_args],
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=120,
+            timeout=timeout,
         )
         duration = time.perf_counter() - start
         ok = (proc.returncode == 0)
         skipped = (proc.returncode == GATE_SKIP_EXIT)
         return {
+            "id": str(gate.get("id", "")),
             "name": gate_name,
             "script": script_rel,
             "ok": ok,
@@ -186,6 +216,7 @@ def run_gate(gate: dict[str, str | bool], verbose: bool = False) -> dict[str, ob
     except (subprocess.SubprocessError, OSError, ValueError) as err:
         duration = time.perf_counter() - start
         return {
+            "id": str(gate.get("id", "")),
             "name": gate_name,
             "script": script_rel,
             "ok": False,
@@ -214,6 +245,11 @@ def main() -> int:
     )
     parser.add_argument("--verbose", action="store_true", help="Print detailed stdout for all gates")
     parser.add_argument("--json", dest="as_json", action="store_true", help="Output summary in JSON format")
+    parser.add_argument(
+        "--with-tests",
+        action="store_true",
+        help="also run Gate 5 (the chunked full pytest suite); not part of the default set",
+    )
     args = parser.parse_args()
 
     selected_gates = [
@@ -222,6 +258,11 @@ def main() -> int:
         if (not args.fast or g["fast"])
         and (not args.tracked_only or g.get("tracked", True))
     ]
+
+    if args.with_tests:
+        # Gate 5 is the pytest suite; the default set stays fast and
+        # dependency-light, while --with-tests runs the whole contract.
+        selected_gates.append(TESTS_GATE)
 
     if not args.as_json:
         print("=" * 68)
@@ -235,7 +276,7 @@ def main() -> int:
     total_start = time.perf_counter()
 
     for idx, gate in enumerate(selected_gates, 1):
-        res = run_gate(gate, verbose=args.verbose)
+        res = run_gate(gate, verbose=args.verbose, timeout=gate.get("timeout", 120))  # type: ignore[arg-type]
         results.append(res)
         ok = bool(res["ok"])
         skipped = bool(res.get("skipped", False))
@@ -280,6 +321,9 @@ def main() -> int:
         print(json.dumps(payload, indent=2))
         return 0 if len(failed_gates) == 0 else 1
 
+    if not args.with_tests:
+        print("  Note: Gate 5 (pytest) is not part of this runner; run")
+        print("        `python scripts/run_parallel_chunked.py` or add --with-tests.")
     print("-" * 68)
     if failed_gates:
         print(f"  FAILED: {len(failed_gates)} gate(s) failed in {total_duration:.2f}s.")

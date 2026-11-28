@@ -103,14 +103,22 @@ class TestSensoryRouting(unittest.TestCase):
             self.assertEqual(target, "active_window")
 
     def test_should_not_route_normal_when_disabled(self) -> None:
-        """ANTI-FRAGILITY: Standard conversational queries bypass sensory mesh."""
+        """ANTI-FRAGILITY: Standard conversational queries bypass sensory mesh.
+
+        The positive half of the same gate is owned by
+        ``test_should_route_natural_language_when_enabled``.
+        """
         with patch.dict(CONFIG, {"sensory_mesh_enabled": False}):
             is_sensory, query, target = self.svc.should_route_sensory("What is the capital of New Zealand?")
             self.assertFalse(is_sensory)
             self.assertEqual(query, "")
 
     def test_should_not_route_empty_or_invalid(self) -> None:
-        """ANTI-FRAGILITY: Empty or None input safely returns False."""
+        """ANTI-FRAGILITY: Empty or None input safely returns False.
+
+        The contrast case -- a ``<<SEE>>`` tag with no prompt still routes with
+        the default prompt -- is owned by ``test_should_route_see_empty``.
+        """
         self.assertEqual(self.svc.should_route_sensory(""), (False, "", "active_window"))
         self.assertEqual(self.svc.should_route_sensory("   "), (False, "", "active_window"))
         self.assertEqual(self.svc.should_route_sensory(None), (False, "", "active_window"))  # type: ignore[arg-type]

@@ -54,7 +54,11 @@ DOC_PATH = PROJECT_ROOT / "KNOWLEDGE.md"
 # new docs/*.md file lands in the next CI run without a code edit.
 # Drift-resistance: glob capture is the same pattern as
 # ``_scratch/extract_all.py::_DOCS_GLOB``.
-DOC_PATHS = [DOC_PATH] + sorted((PROJECT_ROOT / "docs").glob("*.md"))
+# README.md is published, linked from the knowledge base, and carries its own
+# anchors, so it belongs to the same contract (it was previously unscanned).
+DOC_PATHS = [DOC_PATH, PROJECT_ROOT / "README.md"] + sorted(
+    (PROJECT_ROOT / "docs").glob("*.md")
+)
 
 
 def gh_anchor(heading_text):
@@ -157,6 +161,44 @@ def resolve_target_filename(target_path, source_path):
     return basename or source_path
 
 
+def _rel_posix(path):
+    """Repo-relative POSIX key for a path, or "" when it is outside the repo."""
+    try:
+        return path.resolve().relative_to(PROJECT_ROOT).as_posix()
+    except (ValueError, OSError):
+        return ""
+
+
+def _resolve_target_key(target_path, source_path, registry, anchor=None):
+    """Resolve a link target to the registry key that should validate it.
+
+    Candidates are tried most-specific first (the path relative to the source
+    file, then the historical basename) and the first one that actually
+    CONTAINS ``anchor`` wins. Falling through to the basename keeps a
+    retired redirect stub (``docs/KNOWLEDGE.md``, one heading) from shadowing
+    the substantial root doc the historical link means. With no anchor, or no
+    candidate that resolves it, the most specific candidate is returned so a
+    broken link is reported against the file it literally names.
+    """
+    if not target_path:
+        return source_path.name
+    cleaned = target_path.split('?', 1)[0].replace('\\', '/')
+    candidate = Path(cleaned)
+    keys = []
+    if not candidate.is_absolute():
+        exact = _rel_posix(source_path.parent / candidate)
+        if exact in registry:
+            keys.append(exact)
+    basename = resolve_target_filename(target_path, source_path.name)
+    if basename not in keys:
+        keys.append(basename)
+    if anchor:
+        for key in keys:
+            if anchor in registry.get(key, {}):
+                return key
+    return keys[0]
+
+
 def find_bare_section_mentions(text):
     """Yield (line_no, section_number_int) for every bare mention.
 
@@ -217,7 +259,18 @@ def scan_cross_file_anchors(doc_paths):
     for p in doc_paths:
         if not p.exists():
             continue
-        registry.setdefault(p.name, {}).update(load_real_slugs(p))
+        slugs = load_real_slugs(p)
+        # Register both the repo-relative path and the basename: the former
+        # makes resolution unambiguous, the latter keeps absolute/odd link
+        # targets working exactly as before.
+        registry.setdefault(p.name, {}).update(slugs)
+        rel_key = _rel_posix(p)
+        if rel_key and slugs:
+            # A redirect stub has no headings, so it cannot validate an
+            # anchor. Registering it under its exact path would shadow the
+            # substantial same-named doc (docs/KNOWLEDGE.md vs KNOWLEDGE.md)
+            # the link actually means; fall back to the basename union instead.
+            registry.setdefault(rel_key, {}).update(slugs)
 
     broken = OrderedDict()
     for source_p in doc_paths:
@@ -230,9 +283,9 @@ def scan_cross_file_anchors(doc_paths):
                 continue
             if anchor is None or anchor == '':
                 continue  # no anchor to validate
-            target_filename = resolve_target_filename(target_path, source_p.name)
+            target_filename = _resolve_target_key(target_path, source_p, registry, anchor)
             # Intra-file: skip (Pass 1 handles these).
-            if target_filename == source_p.name:
+            if target_filename in {source_p.name, _rel_posix(source_p)}:
                 continue
             # External/local unknown file: skip silently -- the gate does
             # not flag broken FILE references, only broken ANCHORS within

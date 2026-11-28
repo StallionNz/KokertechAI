@@ -76,8 +76,9 @@ _SUMMARY_LINE_RE = re.compile(
 def build_chunks():
     """Return a list of {"files": [...], "workers": int|None} chunk dicts.
 
-    workers=None means use pytest.ini's default (-n auto); an int caps the
-    worker count for that chunk via a trailing `-n N` (last -n wins).
+    workers=None means `-n auto` for that chunk (passed explicitly on the
+    command line, because pytest.ini's default is deliberately serial); an int
+    caps the worker count for that chunk via `-n N`.
     """
     files = sorted(os.path.basename(p) for p in glob.glob(os.path.join(TESTS, "test_*.py")))
     heavy = [f for f in files if f in HEAVY]
@@ -110,14 +111,17 @@ def kill_tree(pid):
 def run_chunk(i, chunk):
     """Run one chunk; returns (exit_code_or_None, elapsed_s, log_path).
 
-    chunk is a {"files": [...], "workers": int|None} dict. A trailing `-n N`
-    overrides pytest.ini's addopts `-n auto` (last -n wins in xdist).
+    chunk is a {"files": [...], "workers": int|None} dict. Parallelism is
+    requested HERE, not inherited from pytest.ini (whose default is serial so
+    that a bare `pytest` cannot crash an xdist worker): workers=None requests
+    `-n auto`, an int requests `-n N`. `--dist loadscope` keeps module-scoped
+    fixtures in one worker in every mode.
     """
     log_path = os.path.join(LOG_DIR, f"chunk_{i:02d}.log")
     cmd = [sys.executable, "-X", "utf8", "-m", "pytest", "-q", "--tb=line",
            "-rf", "-p", "no:cacheprovider"]
-    if chunk["workers"] is not None:
-        cmd += ["-n", str(chunk["workers"])]
+    workers = "auto" if chunk["workers"] is None else str(chunk["workers"])
+    cmd += ["-n", workers, "--dist", "loadscope"]
     cmd += [os.path.join("tests", f) for f in chunk["files"]]
     t0 = time.monotonic()
     with open(log_path, "w", encoding="utf-8", errors="replace") as log:
@@ -169,9 +173,22 @@ def assert_full_suite_test_count(total_collected: int, root_dir: str = ROOT) -> 
     """Verify aggregate test count across all chunks against tests/_baseline_test_count.json."""
     baseline_path = Path(root_dir) / "tests" / "_baseline_test_count.json"
     if not baseline_path.is_file():
-        return True, f"[test-count gate] Baseline missing at {baseline_path}; skipping check."
+        # Fail CLOSED: a deleted baseline used to disable the gate silently,
+        # which is the one failure mode the gate exists to prevent.
+        return False, (
+            f"[test-count gate] Baseline missing at {baseline_path}; the count "
+            "gate is offline. Restore/commit the baseline (or seed it locally "
+            "with KOKERTECH_UPDATE_TEST_BASELINE=1)."
+        )
 
     if os.environ.get("KOKERTECH_UPDATE_TEST_BASELINE") == "1":
+        # Refused under CI: a PR must not be able to lower the baseline it is
+        # measured against. Re-seeding is a local act with a committed diff.
+        if os.environ.get("CI"):
+            return False, (
+                "[test-count gate] KOKERTECH_UPDATE_TEST_BASELINE ignored under "
+                "CI; re-seed locally and commit tests/_baseline_test_count.json."
+            )
         baseline_path.write_text(
             json.dumps({"count": total_collected, "updated": "auto"}, indent=2),
             encoding="utf-8",

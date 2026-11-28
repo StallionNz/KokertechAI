@@ -219,8 +219,15 @@ def run_selftest():
 
 # --- Main ---------------------------------------------------------------------
 def main(argv):
+    # Run the embedded matcher self-test on EVERY invocation. It was
+    # previously reachable only by passing --self-test by hand, so a broken
+    # matcher (or a regex edit that stopped matching) could report CLEAN
+    # forever. A gate that cannot detect its own failures has no verdict.
+    selftest_rc = run_selftest()
+    if selftest_rc != 0:
+        return 2
     if "--self-test" in argv:
-        return run_selftest()
+        return 0
 
     violations = []
     scanned = 0

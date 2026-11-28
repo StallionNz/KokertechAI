@@ -16,6 +16,12 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TEST_FILE = REPO_ROOT / "tests" / "test_assert_section11_render_clean.py"
+TESTS_DIR = REPO_ROOT / "tests"
+
+# Repo-wide floor: the per-class counts below only guard ONE file. Before
+# 2026-11-28 an entire test module could be deleted and this gate stayed
+# green (the collected-count gate in conftest.py only fires on a full run).
+EXPECTED_MIN_TEST_FILES = 212
 
 EXPECTED_COUNTS = {
     "TestFindCodeSpans": 10,
@@ -47,6 +53,16 @@ def _parse_test_classes(file_path=TEST_FILE):
     return classes
 
 
+def _count_test_files():
+    """Return the number of ``test_*.py`` modules anywhere under tests/."""
+    if not TESTS_DIR.is_dir():
+        return 0
+    return sum(
+        1 for p in TESTS_DIR.rglob("test_*.py")
+        if "__pycache__" not in p.parts
+    )
+
+
 def find_missing_test_methods(file_path=TEST_FILE):
     """Return {class_name: {expected_min, actual, missing}} for regressions."""
     classes = _parse_test_classes(file_path)
@@ -64,6 +80,13 @@ def find_missing_test_methods(file_path=TEST_FILE):
             offenders[cls_name] = {"expected_min": EXPECTED_COUNTS[cls_name], "actual": 0, "missing": EXPECTED_COUNTS[cls_name]}
     if total_actual < EXPECTED_TOTAL:
         offenders["_TOTAL"] = {"expected_min": EXPECTED_TOTAL, "actual": total_actual, "missing": EXPECTED_TOTAL - total_actual}
+    file_count = _count_test_files()
+    if file_count < EXPECTED_MIN_TEST_FILES:
+        offenders["_TEST_FILES"] = {
+            "expected_min": EXPECTED_MIN_TEST_FILES,
+            "actual": file_count,
+            "missing": EXPECTED_MIN_TEST_FILES - file_count,
+        }
     return offenders
 
 
@@ -106,6 +129,11 @@ def _summary(file_path=TEST_FILE):
             "total_actual": total_actual,
             "total_ok": total_actual >= EXPECTED_TOTAL,
             "per_class": per_class,
+            "test_files": {
+                "expected_min": EXPECTED_MIN_TEST_FILES,
+                "actual": _count_test_files(),
+                "ok": _count_test_files() >= EXPECTED_MIN_TEST_FILES,
+            },
             "offenders": {k: v for k, v in offenders.items() if k != "_FILE_MISSING"},
             "offender_count": len(offenders),
             "file_missing": "_FILE_MISSING" in offenders,

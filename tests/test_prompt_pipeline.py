@@ -83,6 +83,12 @@ class TestPersonaFilter(unittest.TestCase):
 
     @patch.dict("config.CONFIG", {"god_reviewer_contract": True, "active_agent": "Kokertech"}, clear=False)
     def test_contract_injected_and_frontmatter_stripped(self):
+        """ANTI-FRAGILITY: contract injection depends on the empty-agent
+        fallback — this context never sets ``active_agent``, so the filter
+        must resolve ``CONFIG["active_agent"]`` (``Kokertech``) to find the
+        contract file. That fallback is owned by
+        ``test_active_agent_default_empty_honors_config_buffy``.
+        """
         ctx = PromptContext(system_prompt="Base prompt", workspace=self.temp_dir.name)
         flt = PersonaFilter(workspace=self.temp_dir.name)
         res = flt.apply(ctx)

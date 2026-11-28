@@ -47,6 +47,49 @@ def _create_test_dialog(controller=None):
     return dialog
 
 
+def _destroy_dialog(dialog):
+    """Close and deterministically destroy a test MiniHudDialog.
+
+    The dialog owns a parentless companion window (``self.companion``), a
+    parentless tray menu (``self._tray_menu``) and QTimer/canvas children.
+    When those are left to CPython's garbage collector, the C++ objects can
+    be freed from inside ``QApplication.sendPostedEvents`` /
+    ``processEvents()``, which aborts the interpreter with a native access
+    violation as soon as this module shares a process with another test file
+    (reproduced with ``tests/test_memory_vault.py`` first). Destroying the
+    widgets explicitly keeps teardown deterministic and independent of heap
+    layout.
+    """
+    if dialog is None:
+        return
+    companion = getattr(dialog, "companion", None)
+    tray_menu = getattr(dialog, "_tray_menu", None)
+    try:
+        dialog.close()
+    except RuntimeError:
+        return
+    for widget in (companion, tray_menu):
+        if widget is not None:
+            try:
+                widget.close()
+                widget.deleteLater()
+            except RuntimeError:
+                pass
+    try:
+        dialog.deleteLater()
+    except RuntimeError:
+        pass
+    # Flush each receiver's own deferred delete before the next one so Qt
+    # never destroys a parent and a detached satellite in the same sweep.
+    for receiver in (companion, tray_menu, dialog):
+        if receiver is not None:
+            try:
+                QApplication.sendPostedEvents(receiver, QEvent.Type.DeferredDelete)
+            except RuntimeError:
+                pass
+    QApplication.processEvents()
+
+
 class TestMiniHudInitialization(unittest.TestCase):
     """Verify window flags, layout, and component initialization."""
 
@@ -54,9 +97,7 @@ class TestMiniHudInitialization(unittest.TestCase):
         self.dialog = _create_test_dialog(controller=None)
 
     def tearDown(self):
-        self.dialog.close()
-        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-        QApplication.processEvents()
+        _destroy_dialog(self.dialog)
 
     def test_window_flags(self):
         flags = self.dialog.windowFlags()
@@ -170,7 +211,7 @@ class TestCompanionArtworkAndStates(unittest.TestCase):
         self.companion.set_animation_paused(True)
         self.companion.close()
         self.companion.deleteLater()
-        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        QApplication.sendPostedEvents(self.companion, QEvent.Type.DeferredDelete)
         QApplication.processEvents()
 
     def _write_image(self, filename, color):
@@ -315,7 +356,7 @@ class TestCompanionArtworkAndStates(unittest.TestCase):
 
     def test_state_completion_and_error_select_success_and_attention(self):
         dialog = _create_test_dialog(controller=None)
-        self.addCleanup(dialog.close)
+        self.addCleanup(_destroy_dialog, dialog)
         dialog._on_action_completed("search", "found it", is_success=True)
         assert dialog.companion.animation_state == "success"
         assert dialog._pending_state_reset_ms == 2200
@@ -342,7 +383,7 @@ class TestCompanionArtworkAndStates(unittest.TestCase):
         )
         with patch("tabs.mini_hud.QSettings", return_value=settings):
             dialog = MiniHudDialog(parent=None, controller=None)
-        self.addCleanup(dialog.close)
+        self.addCleanup(_destroy_dialog, dialog)
 
         assert dialog.companion.character_pack == os.path.abspath(self.temp_dir.name)
         assert dialog.companion.roaming
@@ -352,7 +393,7 @@ class TestCompanionArtworkAndStates(unittest.TestCase):
 
     def test_character_pack_picker_action_applies_and_persists_selected_folder(self):
         dialog = _create_test_dialog(controller=None)
-        self.addCleanup(dialog.close)
+        self.addCleanup(_destroy_dialog, dialog)
         self._write_image("idle.png", "green")
         self._write_image("success.png", "lime")
 
@@ -363,7 +404,7 @@ class TestCompanionArtworkAndStates(unittest.TestCase):
         with patch("tabs.mini_hud.QFileDialog.getExistingDirectory", return_value=self.temp_dir.name) as picker:
             dialog._create_character_pack_menu(parent_menu).actions()[0].trigger()
         parent_menu.deleteLater()
-        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        QApplication.sendPostedEvents(parent_menu, QEvent.Type.DeferredDelete)
         QApplication.processEvents()
 
         picker.assert_called_once()
@@ -378,7 +419,7 @@ class TestCompanionArtworkAndStates(unittest.TestCase):
         from PyQt6.QtWidgets import QMenu
 
         dialog = _create_test_dialog(controller=None)
-        self.addCleanup(dialog.close)
+        self.addCleanup(_destroy_dialog, dialog)
         parent_menu = QMenu(dialog)
         submenu = dialog._create_character_pack_menu(parent_menu)
         assert submenu is not None
@@ -389,7 +430,7 @@ class TestCompanionArtworkAndStates(unittest.TestCase):
 
     def test_temporary_state_reset_waits_until_companion_is_visible(self):
         dialog = _create_test_dialog(controller=None)
-        self.addCleanup(dialog.close)
+        self.addCleanup(_destroy_dialog, dialog)
 
         dialog._set_companion_state("success", reset_after_ms=5000)
         assert dialog.companion.animation_state == "success"
@@ -407,7 +448,7 @@ class TestCompanionArtworkAndStates(unittest.TestCase):
 
     def test_roaming_preference_action_stores_user_choice(self):
         dialog = _create_test_dialog(controller=None)
-        self.addCleanup(dialog.close)
+        self.addCleanup(_destroy_dialog, dialog)
         stored = {}
         dialog._companion_settings.setValue = lambda key, value: stored.__setitem__(key, value)
 
@@ -438,7 +479,7 @@ class TestCompanionArtworkAndStates(unittest.TestCase):
 
     def test_reset_character_pack_persists_builtin_and_clears_pack(self):
         dialog = _create_test_dialog(controller=None)
-        self.addCleanup(dialog.close)
+        self.addCleanup(_destroy_dialog, dialog)
         stored = {}
         dialog._companion_settings.setValue = lambda key, value: stored.__setitem__(key, value)
         self._write_image("idle.png", "green")
@@ -457,7 +498,7 @@ class TestCompanionArtworkAndStates(unittest.TestCase):
         )
         with patch("tabs.mini_hud.QSettings", return_value=settings):
             dialog = MiniHudDialog(parent=None, controller=None)
-        self.addCleanup(dialog.close)
+        self.addCleanup(_destroy_dialog, dialog)
         assert dialog.companion.character_pack == ""
 
     def test_companion_interactive_cursor_gaze_and_leave_event(self):
@@ -543,9 +584,7 @@ class TestCompanionPreferenceApi(unittest.TestCase):
         self.addCleanup(self._dispose_dialog)
 
     def _dispose_dialog(self):
-        self.dialog.close()
-        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-        QApplication.processEvents()
+        _destroy_dialog(self.dialog)
 
     def _write_image(self, path):
         from PyQt6.QtGui import QColor, QImage
@@ -627,7 +666,7 @@ class TestShippedStarterPack(unittest.TestCase):
         self.companion.set_animation_paused(True)
         self.companion.close()
         self.companion.deleteLater()
-        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        QApplication.sendPostedEvents(self.companion, QEvent.Type.DeferredDelete)
         QApplication.processEvents()
 
     def test_starter_pack_loads_and_maps_every_state(self):
@@ -665,9 +704,7 @@ class TestMiniHudModeDetection(unittest.TestCase):
         self.dialog = _create_test_dialog(controller=None)
 
     def tearDown(self):
-        self.dialog.close()
-        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-        QApplication.processEvents()
+        _destroy_dialog(self.dialog)
 
     def test_detect_mode_ai_default(self):
         assert self.dialog._detect_mode("") == MiniHudDialog.MODE_AI
@@ -717,7 +754,7 @@ class TestMiniHudHistory(unittest.TestCase):
         self.dialog = _create_test_dialog(controller=None)
 
     def tearDown(self):
-        self.dialog.close()
+        _destroy_dialog(self.dialog)
 
     def test_history_cycling(self):
         # Empty history does not crash
@@ -850,6 +887,12 @@ class TestSearchWorker(unittest.TestCase):
 
     @patch("memory_vault.fts5_search")
     def test_search_worker_success(self, mock_fts):
+        """ANTI-FRAGILITY: the HUD search renders whatever fts5_search returns.
+
+        This mock returns dicts; the production return shape (row tuples that
+        must be unpacked without ``.get()``) is owned by
+        ``test_search_worker_tuple_results_regression``.
+        """
         mock_fts.return_value = [
             {
                 "category": "core",
@@ -907,9 +950,7 @@ class TestMiniHudAffordancesAndActions(unittest.TestCase):
         self.dialog = _create_test_dialog(controller=None)
 
     def tearDown(self):
-        self.dialog.close()
-        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-        QApplication.processEvents()
+        _destroy_dialog(self.dialog)
 
     def test_clear_resets_fields(self):
         self.dialog.input_edit.setText("Some input")
@@ -984,7 +1025,12 @@ class TestMiniHudAffordancesAndActions(unittest.TestCase):
             mock_submit.assert_called_once()
 
     def test_enter_key_does_not_close_dialog(self):
-        """ANTI-FRAGILITY: QDialog must not close or accept when Key_Return is pressed."""
+        """ANTI-FRAGILITY: QDialog must not close or accept when Key_Return is pressed.
+
+        The button-level half of the same defence (no autoDefault / default
+        button to fire) is owned by ``test_auto_default_disabled_on_all_buttons``,
+        and the ``accept()`` escape hatch by ``test_dialog_accept_is_noop``.
+        """
         from PyQt6.QtCore import QEvent
         from PyQt6.QtGui import QKeyEvent
         self.dialog.show()
@@ -994,7 +1040,11 @@ class TestMiniHudAffordancesAndActions(unittest.TestCase):
         assert self.dialog.isVisible()
 
     def test_keypad_enter_does_not_close_dialog(self):
-        """ANTI-FRAGILITY: QDialog must not close or accept when Key_Enter (numpad) is pressed."""
+        """ANTI-FRAGILITY: QDialog must not close or accept when Key_Enter (numpad) is pressed.
+
+        Same defence, second key code; the autoDefault button half it relies on
+        is owned by ``test_auto_default_disabled_on_all_buttons``.
+        """
         from PyQt6.QtCore import QEvent
         from PyQt6.QtGui import QKeyEvent
         self.dialog.show()
@@ -1081,9 +1131,7 @@ class TestMiniHudAIFallback(unittest.TestCase):
             w = self.dialog._active_worker
             if hasattr(w, "isRunning") and w.isRunning():
                 w.wait(2000)
-        self.dialog.close()
-        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-        QApplication.processEvents()
+        _destroy_dialog(self.dialog)
 
     @patch("ai_base.get_provider")
     def test_direct_ai_worker_chat_completion_regression(self, mock_get_prov):
@@ -1128,7 +1176,7 @@ class TestMiniHudDockSnapping(unittest.TestCase):
         with patch("PyQt6.QtCore.QSettings", return_value=settings):
             self.dialog = MiniHudDialog(parent=None, controller=None)
         self.dialog._companion_settings = settings
-        self.addCleanup(self.dialog.close)
+        self.addCleanup(_destroy_dialog, self.dialog)
         self.addCleanup(settings.clear)
 
     def test_create_dock_snap_menu_structure(self):

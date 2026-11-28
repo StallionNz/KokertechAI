@@ -123,7 +123,13 @@ class TestChatRoute(unittest.TestCase):
         self.mock_memories = "Some core memories"
 
     def test_chat_with_history(self):
-        """Valid history -> returns reply with no sys note."""
+        """ANTI-FRAGILITY: valid history returns a reply with no sys note.
+
+        The success path requires ``error: None`` to be treated as success,
+        owned by ``test_chat_and_classify_succeed_when_error_key_is_none``, and
+        rides the loopback CSRF / DNS-rebinding gate owned by
+        ``test_loopback_csrf_and_dns_rebinding_rejected``.
+        """
         self.mock_provider.chat_completion.return_value = {
             "content": "Hello Jacques!"
         }
@@ -156,7 +162,12 @@ class TestChatRoute(unittest.TestCase):
         self.assertEqual(data["sys"], "")
 
     def test_chat_with_command(self):
-        """Reply contains valid command -> sys note populated."""
+        """ANTI-FRAGILITY: a reply containing a valid command populates the sys note.
+
+        Destructive commands must never reach ``handle_ai_intent`` from this
+        path; that block is owned by
+        ``test_destructive_bridge_action_blocked_in_flask_chat``.
+        """
         self.mock_provider.chat_completion.return_value = {
             "content": '{"action": "STORE_MEMORY", "content": "test"}'
         }

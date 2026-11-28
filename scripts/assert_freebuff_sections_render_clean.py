@@ -8,7 +8,7 @@
 #   (c) Every backslash+letter token is wrapped in a backtick code span
 #       (CommonMark BT-run state machine via ``_find_code_spans``).
 # Per-section + global risk count reported. Pre-flight gate (replaces
-# ``assert_section11_render_clean.py`` at the start of ``run_tests.bat``).
+# ``assert_section11_render_clean.py`` at the start of ``scripts/run_all_gates.py``).
 # Mirrors ``assert_known_anchors.py`` pattern (find_X / _summary / main, --json support).
 import json
 import re

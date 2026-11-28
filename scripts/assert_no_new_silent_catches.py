@@ -171,6 +171,9 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--rebaseline", action="store_true",
                         help="overwrite the baseline with current silent sites")
+    parser.add_argument("--allow-baseline-growth", action="store_true",
+                        help="with --rebaseline: accept NEW sites on purpose "
+                        "(default refuses, so debt cannot be absorbed silently)")
     args = parser.parse_args()
 
     current = silent_sites()
@@ -185,7 +188,33 @@ def main() -> int:
         key = base if n == 0 else f"{base}#{n}"
         key_to_site[key] = s
 
-    if args.rebaseline or not BASELINE.is_file():
+    if not BASELINE.is_file() and not args.rebaseline:
+        # Auto-creating the baseline on a missing file turned any deleted
+        # baseline into a green run. Seeding is explicit now.
+        print(
+            f"Gate 9: baseline missing at {BASELINE}; refusing to auto-create it "
+            "(that would absorb every current site as accepted debt).\n"
+            "Run once: python scripts/assert_no_new_silent_catches.py --rebaseline"
+        )
+        return 2
+
+    if args.rebaseline:
+        existing: set[str] = set()
+        if BASELINE.is_file():
+            try:
+                existing = set(json.loads(BASELINE.read_text(encoding="utf-8")))
+            except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+                print(f"Gate 9: baseline unreadable at {BASELINE}: {exc}")
+                return 2
+        growth = sorted(keys - existing)
+        if growth and not args.allow_baseline_growth:
+            print(f"Gate 9: refusing to grow the baseline by {len(growth)} site(s); "
+                  "fix them, or accept explicitly with --allow-baseline-growth:")
+            for key in growth[:40]:
+                print(f"  + {key}")
+            if len(growth) > 40:
+                print(f"  ... and {len(growth) - 40} more")
+            return 2
         BASELINE.write_text(
             json.dumps(keys_list, indent=1), encoding="utf-8"
         )

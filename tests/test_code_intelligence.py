@@ -708,14 +708,26 @@ class TestAuditLog(unittest.TestCase):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_audit_log_disabled_by_default(self):
-        """Gate: when CONFIG key is False/None, audit log file is NOT created."""
+        """ANTI-FRAGILITY: when CONFIG key is False/None, the audit log file is NOT created.
+
+        The disabled path must stay silent even when CONFIG itself cannot be
+        imported, which is owned by
+        ``test_audit_warns_once_on_config_import_error``.
+        """
         from services.code_intelligence import os as _os
         audit_path = _os.path.join(str(self.tmpdir), "data", "code_intelligence_audit.jsonl")
         self.ci.write_file("foo.txt", "bar")
         self.assertFalse(_os.path.exists(audit_path), "audit log must not exist when disabled")
 
     def test_audit_log_writes_on_write_file_when_enabled(self):
-        """Instrumentation: write_file emits a JSONL entry when CONFIG gate is True."""
+        """ANTI-FRAGILITY: write_file emits a JSONL entry when CONFIG gate is True.
+
+        The entry asserted here is only trustworthy while the failure path and
+        the field contract around it hold: ``chars`` (never ``bytes``) on the
+        canonical path, and an ok=False entry when the write raises, are owned
+        by ``test_audit_post_polish_write_file_chars_AND_edit_file_canonical_path``
+        and ``test_audit_log_records_failure_on_disk_full``.
+        """
         from services.code_intelligence import os as _os
         audit_path = _os.path.join(str(self.tmpdir), "data", "code_intelligence_audit.jsonl")
         with patch.dict("config.CONFIG", {"code_intelligence_audit_log": True}, clear=False):
@@ -734,7 +746,11 @@ class TestAuditLog(unittest.TestCase):
         self.assertIn("ts", entry)
 
     def test_audit_log_writes_on_git_commit_when_enabled(self):
-        """Instrumentation: git_commit emits a JSONL entry when CONFIG gate is True (allow_destructive=False still emits?)."""
+        """ANTI-FRAGILITY: git_commit emits a JSONL entry when CONFIG gate is True.
+
+        The non-zero-returncode side of the same call is owned by
+        ``test_audit_log_records_failure_on_git_non_zero_returncode``.
+        """
         # Note: with allow_destructive=False, PermissionError raises BEFORE the audit hook,
         # so this test exercises the allow_destructive=True happy path.
         from services.code_intelligence import os as _os

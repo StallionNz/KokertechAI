@@ -4,7 +4,7 @@
 # (b) No blank line splits the footnote blockquote (renders as multiple <blockquote> otherwise).
 # (c) Every backslash+letter token is wrapped in a backtick code span.
 # Mirrors assert_known_anchors.py pattern (find_X / assert_X / main, --json support).
-# Pre-flight gate: wired into run_tests.bat BEFORE assert_known_anchors.py so a ``section 11``
+# Pre-flight gate: wired into scripts/run_all_gates.py BEFORE assert_known_anchors.py so a ``section 11``
 # markup regression is caught during normal test runs (mirrors KNOWLEDGE.md §17 rationale).
 import json
 import re

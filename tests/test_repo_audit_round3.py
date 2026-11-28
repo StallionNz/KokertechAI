@@ -125,7 +125,9 @@ class TestSessionStatsRound3(unittest.TestCase):
         import xml.etree.ElementTree as ET
         from session_stats import _badge_svg
         svg = _badge_svg("Top Tag", "<script>&x</script> (2)")
-        ET.fromstring(svg)  # must be well-formed XML
+        # The input is the SVG this test generated, not untrusted XML;
+        # parsing it is how well-formedness gets asserted.
+        ET.fromstring(svg)  # noqa: S314
         self.assertNotIn("<script>", svg)
 
     def test_bool_duration_is_zero(self):

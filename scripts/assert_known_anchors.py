@@ -11,7 +11,7 @@
 #     with ``AttributeError`` on launch. Catches regex-walker / per-method
 #     boundary-walker cascades at PR-review time, before they reach users.
 # All gates fire on exit 1 so future regressions are caught at PR review
-# (pre-flight gate in ``run_tests.bat``) rather than after merge.
+# (pre-flight gate in ``scripts/run_all_gates.py``) rather than after merge.
 # Usage:
 #   python assert_known_anchors.py           # CLI: exit 0 = clean, 1 = offenders
 #   python assert_known_anchors.py --json    # JSON machine-readable report

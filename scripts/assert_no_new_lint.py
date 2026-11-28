@@ -10,10 +10,16 @@ how a 23k-LOC codebase adopts linting without a 900-error wall.
 Rebaseline ONLY after intentionally fixing a batch:
     python scripts/assert_no_new_lint.py --rebaseline
 
+``--rebaseline`` only ratchets DOWN by default: it refuses to record a
+violation key the committed baseline does not already contain, so regenerating
+the file cannot absorb new debt. Pass ``--allow-baseline-growth`` to accept a
+new violation on purpose. A ruff that is missing or produces no JSON is a
+tool failure (exit 2), never a clean tree.
+
 Exit codes:
     0  no new violations (or rebaseline succeeded)
     1  NEW violations found (fix them or, knowingly, rebaseline)
-    2  ruff not runnable / unexpected tool failure
+    2  ruff not runnable / unexpected tool failure / rebaseline growth refused
 
 # Version: 1.0.0 — 2026-09-21 — initial release (Sprint 19.8 audit)
 """
@@ -31,14 +37,14 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASELINE_PATH = os.path.join(PROJECT_ROOT, "scripts", "lint_baseline.json")
 
 
-def _run_ruff() -> tuple[int, str]:
-    """Run ruff in JSON format; returns (rc, stdout)."""
+def _run_ruff() -> tuple[int, str, str]:
+    """Run ruff in JSON format; returns (rc, stdout, stderr)."""
     proc = subprocess.run(
         [sys.executable, "-m", "ruff", "check", ".", "--output-format", "json"],
         cwd=PROJECT_ROOT, capture_output=True, text=True, encoding="utf-8",
         errors="replace",
     )
-    return proc.returncode, proc.stdout
+    return proc.returncode, proc.stdout, proc.stderr
 
 
 def _relpath(filename: str) -> str:
@@ -62,15 +68,29 @@ def _relpath(filename: str) -> str:
 
 
 def _violations() -> list[dict]:
-    rc, out = _run_ruff()
+    rc, out, err = _run_ruff()
     if rc not in (0, 1):  # ruff: 0=clean, 1=violations, >=2 = tool failure
-        sys.stderr.write(out)
+        sys.stderr.write(err or out)
         raise SystemExit(2)
     try:
         data = json.loads(out) if out.strip() else []
     except json.JSONDecodeError:
         sys.stderr.write("ruff produced non-JSON output — tool failure.\n")
         raise SystemExit(2) from None
+    if not isinstance(data, list):
+        sys.stderr.write("ruff produced unexpected JSON shape — tool failure.\n")
+        raise SystemExit(2)
+    # Fail CLOSED on a silent tool failure: `python -m ruff` exits 1 with an
+    # empty stdout when the module is not installed. That used to parse as
+    # "no violations" and pass the gate while linting nothing at all.
+    if rc == 1 and not data:
+        sys.stderr.write(
+            "ruff exited 1 with no violation JSON — tool failure, not a clean "
+            "tree. Install ruff (`python -m pip install ruff`) and re-run.\n"
+        )
+        if err.strip():
+            sys.stderr.write(err)
+        raise SystemExit(2)
     for v in data:
         if "filename" in v:
             v["filename"] = _relpath(v["filename"])
@@ -139,6 +159,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Gate 7: no NEW lint violations")
     parser.add_argument("--rebaseline", action="store_true",
                         help="overwrite the baseline with current violations")
+    parser.add_argument(
+        "--allow-baseline-growth",
+        action="store_true",
+        help="with --rebaseline: accept NEW violations on purpose (default "
+        "refuses, so debt cannot be absorbed silently)",
+    )
     args = parser.parse_args()
 
     current = _violations()
@@ -150,6 +176,37 @@ def main() -> int:
                     sym = _enclosing_symbol(v.get("filename", ""), row)
                     if sym:
                         v["logical_location"] = {"name": sym}
+        previous: dict[tuple, int] = {}
+        if os.path.exists(BASELINE_PATH):
+            try:
+                with open(BASELINE_PATH, encoding="utf-8") as f:
+                    prior = json.load(f)
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
+                print(f"Baseline unreadable: {BASELINE_PATH}: {exc}")
+                return 2
+            if not isinstance(prior, list):
+                print(f"Baseline {BASELINE_PATH} is not a JSON list.")
+                return 2
+            for entry in prior:
+                key = _key(entry)
+                previous[key] = previous.get(key, 0) + 1
+
+        remaining = dict(previous)
+        growth: dict[tuple, int] = {}
+        for violation in current:
+            key = _key(violation)
+            if remaining.get(key, 0) > 0:
+                remaining[key] -= 1
+            else:
+                growth[key] = growth.get(key, 0) + 1
+        if growth and not args.allow_baseline_growth:
+            print(f"Refusing to grow the lint baseline by "
+                  f"{sum(growth.values())} violation(s):")
+            for (filename, code, symbol), extra in sorted(growth.items())[:40]:
+                print(f"  +{extra}  {filename}:{code}:{symbol}")
+            print("Fix them, or accept explicitly with --allow-baseline-growth.")
+            return 2
+
         with open(BASELINE_PATH, "w", encoding="utf-8") as f:
             json.dump(current, f, indent=1)
         print(f"Rebaselined {len(current)} violations -> {BASELINE_PATH}")

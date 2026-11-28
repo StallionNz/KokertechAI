@@ -28,21 +28,25 @@ repos:
     hooks:
       - id: anti-fragility-validator
         name: ANTI-FRAGILITY doc-comment validator
-        # Entry runs the validator against the whole tests/ tree when the
-        # optional gitignored .agents/ skill tree is present locally; clean
-        # clones without .agents/ skip gracefully instead of aborting commits.
-        entry: python -c "import os, subprocess, sys; p = '.agents/skills/anti-fragility-pattern/scripts/validate_anti_fragility.py'; sys.exit(subprocess.call([sys.executable, p, 'tests/']) if os.path.exists(p) else 0)"
+        # The validator lives in tracked scripts/ (not the gitignored .agents/
+        # skill tree), so this hook runs identically on clean clones and CI.
+        # --baseline ratchets: baselined advisories pass, NEW ones fail.
+        # --require-baseline: on a full working tree a missing baseline is a
+        # broken ratchet, not a fresh clone, so the hook fails instead of
+        # silently auditing without one.
+        entry: python scripts/validate_anti_fragility.py tests/ --baseline scripts/anti_fragility_baseline.json --require-baseline
         language: system
         pass_filenames: false
         stages: [pre-commit]
         # Only trip on test-file edits. Doc-only edits, plugin changes,
         # scripts/ refactors, etc. are out-of-scope for this validator.
         files: ^tests/.*\.py$
-        # Default mode (no --strict): STALE findings HARD FAIL the
-        # commit. ORPHAN + MISSING are advisory only, so a doc-comment
-        # addition that is mid-flight (guard not yet cross-linked) does
-        # not block the commit. Tighten with --strict if your team
-        # prefers advisory-as-hard-fail semantics.
+        # STALE and unparsable test modules HARD FAIL the commit. MISSING
+        # and ORPHAN findings are advisory and ratcheted against
+        # scripts/anti_fragility_baseline.json: known debt passes, a NEW
+        # finding fails. After paying debt down, shrink the baseline with
+        #   python scripts/validate_anti_fragility.py tests/ \
+        #       --write-baseline scripts/anti_fragility_baseline.json
 
       - id: doc-drift-gate
         name: DOC-DRIFT gate (retired myth strings / SSOT / version sync)

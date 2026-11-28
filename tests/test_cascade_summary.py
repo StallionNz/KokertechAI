@@ -210,7 +210,10 @@ class TestClassifyNoCorruption(unittest.TestCase):
             )
 
     def test_bucket_claim_drift_marker_returns_FAIL_BUCKET_DRIFT(self):
-        """``BUCKET-CLAIM DRIFT`` marker -> ``FAIL (BUCKET_DRIFT)``.
+        """ANTI-FRAGILITY: the ``BUCKET-CLAIM DRIFT`` marker classifies as ``FAIL (BUCKET_DRIFT)``.
+
+        The gate output this classifier matches is owned by
+        ``test_summary_critical_count_exceeds_actual_rows_fires_bucket_drift``.
 
         Sprint 19.7 round-6 split: BUCKET_DRIFT (claim vs row mismatch)
         is operationally distinct from DRIFT (set mismatch); the cascade
@@ -257,7 +260,13 @@ class TestClassifyNoCorruption(unittest.TestCase):
             )
 
     def test_off_by_one_marker_returns_FAIL_OFF_BYONE(self):
-        """``OFF-BY-ONE`` marker -> ``FAIL (OFF_BYONE)``.
+        """ANTI-FRAGILITY: the ``OFF-BY-ONE`` marker classifies as ``FAIL (OFF_BYONE)``.
+
+        The marker string and its row-count evidence in BOTH directions are
+        owned by
+        ``test_43_row_manifest_with_44_disk_returns_off_by_one_with_delta_plus_1``
+        and
+        ``test_45_row_manifest_with_44_disk_returns_off_by_one_with_delta_minus_1``.
 
         Pins the 2026-07-22 Sprint-19.7 defensive checklist contract:
         the ``OFF-BY-ONE`` substring (capital-O, hyphen, capital-O, N, E)

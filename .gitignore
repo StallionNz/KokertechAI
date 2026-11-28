@@ -116,7 +116,13 @@ testKai.txt
 # it is absent, and scripts/assert_doc_drift.py / check_knowledge_anchors.py
 # .glob() these directories and tolerate their absence. Untracking keeps the
 # gate suite green while publishing nothing.
-/docs/
+# `/docs/*` (not `/docs/`) so a single file can be re-included below: git
+# cannot re-include a file whose parent DIRECTORY is excluded.
+/docs/*
+# The anti-fragility triage page is part of the gate contract (every
+# baselined ORPHAN needs a verdict row), so it must ship with the repo even
+# though the rest of docs/ stays local-only.
+!/docs/ANTI_FRAGILITY_TRIAGE.md
 /save_session.md
 /HEARTBEAT.md
 /recovery_manifest.md

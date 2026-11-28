@@ -43,7 +43,13 @@ class TestSensoryMeshUserExperience(unittest.TestCase):
         self.sensory_svc = SensoryService()
 
     def test_ux_see_tag_routing_and_prompt_formatting(self) -> None:
-        """User experience: typing <<SEE>> or <<SEE:...>> seamlessly extracts the goal and intent."""
+        """ANTI-FRAGILITY: typing <<SEE>> or <<SEE:...>> seamlessly extracts the goal and intent.
+
+        One simulation rides on four routing contracts at once; each syntax
+        form is owned by ``test_should_route_see_empty``,
+        ``test_should_route_see_query``, ``test_should_route_vision_tag`` and
+        ``test_should_route_slash_see``.
+        """
         # 1. Bare <<SEE>> tag
         should_route_bare, query_bare, target_bare = self.sensory_svc.should_route_sensory("<<SEE>>")
         self.assertTrue(should_route_bare)
@@ -59,7 +65,12 @@ class TestSensoryMeshUserExperience(unittest.TestCase):
         self.assertEqual(target, "active_window")
 
     def test_ux_see_window_targeting_simulation(self) -> None:
-        """User experience: targeting an application window (<<SEE:window(...)>>)."""
+        """ANTI-FRAGILITY: targeting an application window (<<SEE:window(...)>>).
+
+        Both halves -- clause parsing and the capture that resolves the title
+        to a bounding rect -- are owned by ``test_should_route_targeted_window``
+        and ``test_capture_framebuffer_targeted_window``.
+        """
         user_input = '<<SEE:window("Calculator"): Read the displayed digits>>'
         should_route, goal, target = self.sensory_svc.should_route_sensory(user_input)
 
@@ -80,7 +91,11 @@ class TestSensoryMeshUserExperience(unittest.TestCase):
         self.assertEqual(frame.height, 480)
 
     def test_ux_see_region_crop_simulation(self) -> None:
-        """User experience: targeting a specific screen region (<<SEE:region(...)>>)."""
+        """ANTI-FRAGILITY: targeting a specific screen region (<<SEE:region(...)>>).
+
+        Parse and crop halves are owned by ``test_should_route_targeted_region``
+        and ``test_capture_framebuffer_targeted_region``.
+        """
         user_input = "<<SEE:region(100, 200, 400, 300): Inspect the chart graph>>"
         should_route, goal, target = self.sensory_svc.should_route_sensory(user_input)
 
@@ -96,8 +111,66 @@ class TestSensoryMeshUserExperience(unittest.TestCase):
         self.assertEqual(frame.width, 400)
         self.assertEqual(frame.height, 300)
 
+    def test_ux_see_monitor_targeting_simulation(self) -> None:
+        """ANTI-FRAGILITY: targeting one display (<<SEE:monitor(N)>>) or asking
+        for the full screen / primary monitor switches the capture target.
+
+        Clause parsing is owned by ``test_should_route_targeted_monitor``, the
+        full-screen / primary synonyms by ``test_should_detect_target_monitors``,
+        and the per-index framebuffer selection by
+        ``test_capture_framebuffer_targeted_monitor``.
+        """
+        should_route, goal, target = self.sensory_svc.should_route_sensory(
+            "<<SEE:monitor(2): What is on my second display?>>"
+        )
+        self.assertTrue(should_route)
+        self.assertEqual(goal, "What is on my second display?")
+        self.assertEqual(target, "monitor:2")
+
+        # The natural-language synonyms a user can type instead.
+        _, _, full_target = self.sensory_svc.should_route_sensory(
+            "<<SEE: check full screen for open tabs>>"
+        )
+        self.assertEqual(full_target, "full")
+        _, _, primary_target = self.sensory_svc.should_route_sensory(
+            "<<SEE: inspect primary monitor>>"
+        )
+        self.assertEqual(primary_target, "primary")
+
+        # Capture the requested display. mss reserves monitor entry 0 for the
+        # virtual bounding box, so <<SEE:monitor(2)>> grabs entry 2.
+        mock_sct = MagicMock()
+        mock_sct.monitors = [
+            {"left": 0, "top": 0, "width": 3840, "height": 1080},
+            {"left": 0, "top": 0, "width": 1920, "height": 1080},
+            {"left": 1920, "top": 0, "width": 1920, "height": 1080},
+        ]
+        grabbed = MagicMock()
+        grabbed.size = (1920, 1080)
+        grabbed.rgb = b"\x00" * (1920 * 1080 * 3)
+        mock_sct.grab.return_value = grabbed
+
+        with patch(
+            "mss.MSS",
+            return_value=MagicMock(
+                __enter__=MagicMock(return_value=mock_sct),
+                __exit__=MagicMock(),
+            ),
+        ):
+            frame = self.sensory_svc.capture_framebuffer(target=target)
+
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertEqual(frame.target, "monitor:2")
+        mock_sct.grab.assert_called_with(mock_sct.monitors[2])
+
     def test_ux_ocr_fallback_experience_when_vision_model_absent(self) -> None:
-        """User experience: when vision models fail or are absent, OCR injects on-screen text."""
+        """ANTI-FRAGILITY: when vision models fail or are absent, OCR injects on-screen text.
+
+        Rides on the OCR injection and provider-failure fallbacks owned by
+        ``test_ocr_text_extraction_and_fallback_injection`` and
+        ``test_analyze_frame_fallback_on_error``.
+        """
         frame = FrameData(
             raw_bytes=b"fakejpeg",
             b64_data="ZmFrZWpwZWc=",
@@ -118,7 +191,14 @@ class TestSensoryMeshUserExperience(unittest.TestCase):
         self.assertIn("User Query: What is the error?", metadata_desc)
 
     def test_ux_multimodal_normalization_preserves_content_structures(self) -> None:
-        """User experience: multimodal messages pass to AI provider without stringification."""
+        """ANTI-FRAGILITY: multimodal messages pass to AI provider without stringification.
+
+        Structure preservation is owned by
+        ``test_normalize_preserves_multimodal_list`` and
+        ``test_coalescing_multimodal_messages``; the provider-facing message
+        shape this normalisation feeds is owned by
+        ``test_analyze_frame_with_provider_mock``.
+        """
         from ai_base import _normalize_chat_messages
 
         multimodal_content = [
@@ -141,7 +221,11 @@ class TestDuplexBargeInUserExperience(unittest.TestCase):
     """End-to-End User Experience simulations for Duplex Barge-In audio ducking & interruption."""
 
     def test_ux_two_stage_ducking_smooth_transition(self) -> None:
-        """User experience: speaking while AI speaks first ducks softly, then interrupts cleanly."""
+        """ANTI-FRAGILITY: speaking while AI speaks first ducks softly, then interrupts cleanly.
+
+        The timing thresholds and the ducking state machine are owned by
+        ``test_two_stage_ducking_state`` and ``test_pipeline_ducking_lifecycle``.
+        """
         controller = DuplexBargeInController(
             base_threshold=100.0,
             threshold_multiplier=1.0,
@@ -169,7 +253,10 @@ class TestDuplexBargeInUserExperience(unittest.TestCase):
         self.assertFalse(controller.is_ducked)
 
     def test_ux_pcm_audio_attenuation_fidelity(self) -> None:
-        """User experience: ducked audio is smoothly attenuated in RAM with zero disk I/O."""
+        """ANTI-FRAGILITY: ducked audio is smoothly attenuated in RAM with zero disk I/O.
+
+        The PCM scaling itself is owned by ``test_attenuate_wav_bytes``.
+        """
         # 16-bit PCM WAV at 16000Hz with volume 8000
         samples = np.full(320, 8000, dtype=np.int16)
         buf = io.BytesIO()
@@ -250,7 +337,12 @@ class TestSpeculativeMultiAgentHiveUserExperience(unittest.TestCase):
         mock_audit_cls: MagicMock,
         mock_synth_cls: MagicMock,
     ) -> None:
-        """User experience: user observes real-time progressive stage streaming in chat."""
+        """ANTI-FRAGILITY: user observes real-time progressive stage streaming in chat.
+
+        Badge streaming and the five-phase flow it narrates are owned by
+        ``test_hive_execution_stage_badges_streamed`` and
+        ``test_hive_execution_success_flow``.
+        """
         mock_orch = mock_orch_cls.return_value
         mock_orch.execute.return_value = "Decomposed tasks: 1. Fetch, 2. Validate"
         mock_plan = mock_plan_cls.return_value
@@ -304,7 +396,11 @@ class TestSpeculativeMultiAgentHiveUserExperience(unittest.TestCase):
         mock_audit_cls: MagicMock,
         mock_synth_cls: MagicMock,
     ) -> None:
-        """User experience: multi-candidate speculative drafting presents selection progress."""
+        """ANTI-FRAGILITY: multi-candidate speculative drafting presents selection progress.
+
+        Candidate generation and auditor selection are owned by
+        ``test_hive_execution_multi_candidate_drafting``.
+        """
         mock_orch = mock_orch_cls.return_value
         mock_orch.execute.return_value = "Directive"
         mock_plan = mock_plan_cls.return_value
@@ -340,7 +436,11 @@ class TestSpeculativeMultiAgentHiveUserExperience(unittest.TestCase):
         self.assertEqual(result["hive_meta"]["code"], "def candidate_2(): return 'robust'")
 
     def test_ux_cooperative_user_cancellation_feedback(self) -> None:
-        """User experience: cancelling mid-stream returns immediate clean feedback."""
+        """ANTI-FRAGILITY: cancelling mid-stream returns immediate clean feedback.
+
+        The cooperative stop itself is owned by
+        ``test_hive_execution_cooperative_cancellation``.
+        """
         cancel_event = threading.Event()
         cancel_event.set()  # User clicked stop immediately
 

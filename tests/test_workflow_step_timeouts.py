@@ -46,7 +46,13 @@ class TestWorkflowStepTimeouts(unittest.TestCase):
 
     def test_step_timeout_releases_caller_promptly_without_blocking_on_worker(self):
         """ANTI-FRAGILITY: Ensure ThreadPoolExecutor shutdown does NOT wait
-        for the blocked worker thread to finish when a step times out."""
+        for the blocked worker thread to finish when a step times out.
+
+        The timeout firing at all -- status='failed' with the informative
+        ``timed out after Ns`` message -- is owned by
+        ``test_step_timeout_fires_when_exceeded``; this test then measures how
+        promptly the caller is released from that fired timeout.
+        """
         step = WorkflowStep(
             name="hung_worker_step",
             action="HANG",
@@ -139,7 +145,11 @@ class TestWorkflowStepTimeouts(unittest.TestCase):
 
     def test_timed_out_step_with_retries_does_not_spawn_overlapping_retries(self):
         """ANTI-FRAGILITY: A step that times out while its worker thread is still
-        running must NOT immediately retry and spawn overlapping mutations."""
+        running must NOT immediately retry and spawn overlapping mutations.
+
+        The ``timed_out`` flag this retry-gate reads is only set because the
+        timeout itself fires, owned by ``test_step_timeout_fires_when_exceeded``.
+        """
         step = WorkflowStep(
             name="hung_retry_step",
             action="HANG",
@@ -165,7 +175,11 @@ class TestWorkflowStepTimeouts(unittest.TestCase):
 
     def test_parallel_workflow_bounded_by_wallclock_and_no_duplicates(self):
         """ANTI-FRAGILITY: Parallel execution bounded by wall-clock deadline;
-        delayed workers do not append duplicate results after timeout."""
+        delayed workers do not append duplicate results after timeout.
+
+        The wall-clock bound holds only while each step's own timeout fires,
+        owned by ``test_step_timeout_fires_when_exceeded``.
+        """
         step1 = WorkflowStep(name="p_step1", action="SLOW", timeout=0.1)
         step2 = WorkflowStep(name="p_step2", action="SLOW", timeout=0.1)
         wf = WorkflowDefinition(name="ParallelBoundedWF", steps=[step1, step2], parallel=True)

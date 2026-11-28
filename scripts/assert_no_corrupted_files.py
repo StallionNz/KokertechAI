@@ -25,8 +25,10 @@ A `.py.corrupted` file at root is EITHER:
    manifest table-row names (HARD FAIL on drift).
 3. find_stale_pyc_for_restored -- any .pyc cache whose sibling .py is currently
    clean (WARNING only, narrow except (OSError, PermissionError)).
-4. (v3 plan) check1_recursive_scan -- extend check1 to tests/, services/, tabs/,
-   plugins/ subdirs; skipped for v2 to keep gate fast.
+4. check1_recursive_scan -- check1 across root .py AND the source packages
+   (tests/, services/, tabs/, plugins/, cli/, vault/, utils/, subagents/).
+   Added 2026-11-28: the root-only scan missed the directories where nearly
+   all code lives, so a corrupted module there was invisible to the gate.
 
 ## Exit codes
 - 0 = CLEAN
@@ -75,6 +77,48 @@ def discover_corrupted_files_in_root():
 # ----------------------------------------------------------------------------
 # Helper: classify .py.corrupted files into forensic vs real_quarantine.
 # ----------------------------------------------------------------------------
+RECURSIVE_SCAN_DIRS = (
+    "tests", "services", "tabs", "plugins", "cli", "cli/handlers",
+    "vault", "utils", "subagents",
+)
+RECURSIVE_SCAN_EXCLUDES = {
+    "__pycache__", ".git", ".venv", ".tox", "Backups", "_scratch", ".scratch",
+    "_runs", "node_modules", "models", "voice_models", "data", "settings_backups",
+    "build", "dist", "docs", ".agents",
+}
+
+
+def check1_recursive_scan():
+    """Check 1 (v3): null-byte scan across the root and the source packages.
+
+    Returns ``[(repo_relative_path, null_count), ...]``. Reads every target
+    once; the candidate set is a few hundred files, well inside the gate's
+    budget, and a corrupted module in a subdirectory is exactly the class the
+    original (root-only) scan could not see.
+    """
+    candidates = list(PROJECT_ROOT.glob("*.py"))
+    for rel_dir in RECURSIVE_SCAN_DIRS:
+        base = PROJECT_ROOT / rel_dir
+        if base.is_dir():
+            candidates.extend(base.rglob("*.py"))
+
+    offenders = []
+    for f in sorted(set(candidates)):
+        if any(part in RECURSIVE_SCAN_EXCLUDES for part in f.parts):
+            continue
+        try:
+            data = f.read_bytes()
+        except OSError:
+            # Narrow: only swallow filesystem errors; bugs surface.
+            continue
+        null_count = sum(1 for b in data if b == 0)
+        if null_count >= NULL_BYTE_THRESHOLD:
+            offenders.append(
+                (str(f.relative_to(PROJECT_ROOT)).replace("\\", "/"), null_count)
+            )
+    return offenders
+
+
 def discover_quarantined_files():
     """Split .py.corrupted at root into forensic vs real_quarantine buckets.
 
@@ -458,10 +502,10 @@ def main():
     check2_skipped = False
 
     # CHECK 1: root .py with null bytes
-    corrupted = discover_corrupted_files_in_root()
+    corrupted = check1_recursive_scan()
     if corrupted:
         failed = True
-        print("[check1_corrupted_files_in_root] FAILED (" + str(len(corrupted)) + " offenders):")
+        print("[check1_corrupted_files_in_root] FAILED (" + str(len(corrupted)) + " offenders; recursive scan):")
         for fn, nulls in corrupted:
             print("  " + str(fn) + ": " + str(nulls) + " null bytes")
         print()

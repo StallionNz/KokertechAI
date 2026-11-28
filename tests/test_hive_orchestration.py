@@ -60,7 +60,13 @@ class TestHiveServiceRouting(unittest.TestCase):
             self.assertEqual(goal, "")
 
     def test_should_not_route_invalid_inputs(self) -> None:
-        """ANTI-FRAGILITY: Empty, None, or whitespace inputs must safely return False."""
+        """ANTI-FRAGILITY: Empty, None, or whitespace inputs must safely return False.
+
+        This early-return must not swallow the routing paths it protects; the
+        positive halves are owned by ``test_should_route_hive_tag``,
+        ``test_should_route_agent_tag``, ``test_should_route_slash_hive`` and
+        ``test_should_route_config_toggle_with_complex_intent``.
+        """
         self.assertEqual(self.hive_svc.should_route_to_hive(""), (False, ""))
         self.assertEqual(self.hive_svc.should_route_to_hive("   "), (False, ""))
         self.assertEqual(self.hive_svc.should_route_to_hive(None), (False, ""))  # type: ignore[arg-type]
@@ -328,7 +334,12 @@ class TestSpeculativeDraftEngine(unittest.TestCase):
         self.engine = SpeculativeDraftEngine()
 
     def test_draft_and_verify_disabled(self) -> None:
-        """ANTI-FRAGILITY: When speculative drafting is disabled, calls verifier single-pass."""
+        """ANTI-FRAGILITY: When speculative drafting is disabled, calls verifier single-pass.
+
+        The enabled and draft-error branches are owned by
+        ``test_draft_and_verify_enabled_success`` and
+        ``test_draft_and_verify_failure_fallback``.
+        """
         mock_provider = MagicMock()
         mock_provider.chat_completion.return_value = {"content": "standard verified code"}
 
@@ -420,7 +431,11 @@ class TestControllerHiveIntegration(unittest.TestCase):
         self.assertIn("Hive Deliverable", mock_store.call_args[0][0])
 
     def test_controller_bypasses_hive_for_standard_input(self) -> None:
-        """ANTI-FRAGILITY: Standard input does not invoke execute_hive_flow."""
+        """ANTI-FRAGILITY: Standard input does not invoke execute_hive_flow.
+
+        The routing half of the same branch is owned by
+        ``test_controller_routes_hive_tag``.
+        """
         with patch("kokertechController.get_provider"):
             from kokertechController import KokertechController
             ctrl = KokertechController()
