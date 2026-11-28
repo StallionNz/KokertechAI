@@ -5522,10 +5522,16 @@ class TestReadCachedJson(unittest.TestCase):
             json.dump(new_payload, f)
 
 
-        # Ensure mtime advances on filesystems with second-resolution mtime
+        # Force a distinct mtime: some CI filesystems only advance the
 
 
-        time.sleep(0.05)
+        # timestamp in coarse steps, which defeats the mtime-keyed cache.
+
+
+        current = os.path.getmtime(path)
+
+
+        os.utime(path, (current + 1.0, current + 1.0))
 
 
         return os.path.getmtime(path)

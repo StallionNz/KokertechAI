@@ -1211,9 +1211,14 @@ class TestAppLifecycleMixin(unittest.TestCase):
         socket.create_connection = MagicMock(side_effect=OSError)
         shlex.split = MagicMock(return_value=["lms", "serve"])
         subprocess.Popen = MagicMock()
+        # LM Studio need not be installed: pin the PATH lookup so the daemon
+        # allowlist accepts 'lms serve' on a bare CI runner.
         with patch.dict("app_lifecycle.CONFIG", {
             "api_port": 1234, "api_cmd": "lms serve", "vram_limit_mb": 4096
-        }, clear=True):
+        }, clear=True), patch(
+            "app_lifecycle.shutil.which",
+            return_value=r"C:\Program Files\LM Studio\lms.exe",
+        ):
             try:
                 self.lc.startup_api_check()
                 import time; time.sleep(0.2)
@@ -1236,7 +1241,10 @@ class TestAppLifecycleMixin(unittest.TestCase):
         subprocess.Popen = MagicMock(side_effect=FileNotFoundError("lms missing"))
         with patch.dict("app_lifecycle.CONFIG", {
             "api_port": 1234, "api_cmd": "lms serve", "vram_limit_mb": 4096
-        }, clear=True):
+        }, clear=True), patch(
+            "app_lifecycle.shutil.which",
+            return_value=r"C:\Program Files\LM Studio\lms.exe",
+        ):
             try:
                 self.lc.startup_api_check()
                 import time; time.sleep(0.2)

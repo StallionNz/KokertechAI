@@ -2697,7 +2697,11 @@ class TestAppLifecycleHardeningAndPerf(unittest.TestCase):
             _validate_api_cmd_args(["python", "-c", "print(1)"])
         with self.assertRaises(ValueError):
             _validate_api_cmd_args(["lms", "serve", "&&", "calc"])
-        self.assertEqual(_validate_api_cmd_args(["lms", "serve"]), ["lms", "serve"])
+        # LM Studio need not be installed: pin the PATH lookup so the allowlist
+        # branch is exercised on a bare CI runner.
+        with patch("app_lifecycle.shutil.which",
+                   return_value=r"C:\Program Files\LM Studio\lms.exe"):
+            self.assertEqual(_validate_api_cmd_args(["lms", "serve"]), ["lms", "serve"])
         self.assertEqual(
             _validate_api_cmd_args(["python", "-m", "uvicorn", "kokerpro_fastapi:app"]),
             ["python", "-m", "uvicorn", "kokerpro_fastapi:app"],

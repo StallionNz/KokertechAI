@@ -232,7 +232,21 @@ def _print_log_excerpt(path, max_lines=25):
     tail = [line for line in lines if line.strip()][-max_lines:]
     print(f"    --- last {len(tail)} lines of {os.path.basename(path)} ---", flush=True)
     for line in tail:
-        print(f"    {line}", flush=True)
+        _safe_print(f"    {line}")
+
+
+def _safe_print(text):
+    """Print text without letting an unencodable character abort the run.
+
+    CI consoles are cp1252; a chunk log containing an emoji raised
+    UnicodeEncodeError from inside the failure reporting and killed the
+    runner before the remaining chunks ran.
+    """
+    try:
+        print(text, flush=True)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+        print(text.encode(encoding, "replace").decode(encoding, "replace"), flush=True)
 
 
 def main():
