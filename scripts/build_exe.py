@@ -98,7 +98,7 @@ PLUGIN_HIDDEN_IMPORTS: tuple[str, ...] = (
 
 def get_project_version(workspace_dir: str = WORKSPACE_DIR) -> Tuple[Tuple[int, int, int, int], str]:
     """Extract current project version from canonical version sources or CHANGELOG.md [EXT-34]."""
-    version_str = "0.42.0"
+    version_str = "0.43.0"
     for candidate in ("version.py", "config.py", "main.py"):
         cand_path = os.path.join(workspace_dir, candidate)
         if os.path.exists(cand_path):
@@ -110,7 +110,7 @@ def get_project_version(workspace_dir: str = WORKSPACE_DIR) -> Tuple[Tuple[int, 
                     version_str = f"{m.group(1)}.{m.group(2)}.{m.group(3)}"
                     return (int(m.group(1)), int(m.group(2)), int(m.group(3)), 0), version_str
             except (OSError, ValueError):
-                version_str = "0.42.0"
+                version_str = "0.43.0"
 
     changelog = os.path.join(workspace_dir, "CHANGELOG.md")
     if os.path.exists(changelog):
@@ -123,14 +123,14 @@ def get_project_version(workspace_dir: str = WORKSPACE_DIR) -> Tuple[Tuple[int, 
                         parts = [int(m.group(1)), int(m.group(2)), int(m.group(3)), 0]
                         return (parts[0], parts[1], parts[2], parts[3]), version_str
         except (OSError, ValueError):
-            version_str = "0.42.0"
-    return (0, 42, 0, 0), version_str
+            version_str = "0.43.0"
+    return (0, 43, 0, 0), version_str
 
 
 def create_version_info_file(
     output_path: str,
-    version_tuple: Tuple[int, int, int, int] = (0, 42, 0, 0),
-    version_str: str = "0.42.0",
+    version_tuple: Tuple[int, int, int, int] = (0, 43, 0, 0),
+    version_str: str = "0.43.0",
     company_name: str = "KokertechAI",
     file_description: str = "KokertechAI Desktop Automation System",
     copyright_str: str = "Copyright (C) 2026 Kokertech Pty Ltd (Jacques de Koker)",

@@ -182,10 +182,10 @@ class TestBuildExeCommandConstruction(unittest.TestCase):
         finally:
             shutil.rmtree(tmp_dist, ignore_errors=True)
 
-        # Fallback version when no changelog exists matches 0.42.0
+        # Fallback version when no changelog exists matches 0.43.0
         tmp_empty = tempfile.mkdtemp(prefix="kt_ver_empty_")
         try:
-            self.assertEqual(build_exe.get_project_version(tmp_empty), ((0, 42, 0, 0), "0.42.0"))
+            self.assertEqual(build_exe.get_project_version(tmp_empty), ((0, 43, 0, 0), "0.43.0"))
         finally:
             shutil.rmtree(tmp_empty, ignore_errors=True)
 

@@ -6,6 +6,12 @@ Historical pre-git release notes live in the local-only `docs/` archive (not dis
 
 ## [Unreleased]
 
+- No unreleased changes yet.
+
+---
+
+## [0.43.0] - 2026-11-29
+
 - **Repository-wide bug-audit sweep (rounds 4–5)**: Closed verified defects across the vault (`db`, `search`, `core` connection-pool epochs, non-finite vector guards), tool-execution policy screening, secret-workspace path protection, loopback network boundaries, HTML sanitizer tag boundaries, provider message normalization, Docker sandbox memory limits, git-tracker caching, workflow error propagation, notification/MCP lifecycle, sensory framebuffer affinity, session export normalization, plugin edge cases (empty `write_file`, webhook failure propagation, `tool_use` timeout, `read_file`/`read_excel`/`generate_docx` arguments), CLI session/audit pairing, fourteen dashboard tabs, and six maintenance scripts. Regression coverage lives in `tests/test_repo_audit_round4.py` and `tests/test_repo_audit_round5.py`.
 - **Suite determinism**: the CrewAI import-probe test now reloads `crew_integration` under the failing import instead of trusting cached module state, and the two non-blocking UI contracts (`update_vram`, deferred TTS voice catalog) assert "returned before the 350 ms worker finished" rather than racing a 50 ms wall-clock budget. `tests/test_classify_intent.py` injects a stub model, so intent classification no longer skips without a model file.
 - **Windows setup-wizard packaging**: added `scripts/build_installer_exe.py`, which wraps the frozen PyInstaller bundle, Piper voices and ggml/Vulkan runtime libraries into a single portable `KokertechAI_Setup.exe` (built-in `csc.exe` WinForms wizard, Zip64 streaming install, SHA-256 starter-model download, `--silent` install for CI). Fixed standalone execution (`python scripts/build_installer_exe.py`) by bootstrapping the repo root onto `sys.path`.

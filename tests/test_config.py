@@ -2779,7 +2779,7 @@ class TestConfigHardening20261118(unittest.TestCase):
         shutil.rmtree(self.td, ignore_errors=True)
 
     def test_version_and_allow_network_tools_default(self):
-        self.assertEqual(config.__version__, "0.42.0")
+        self.assertEqual(config.__version__, "0.43.0")
         # Verify default in source definition (even if user's local app_settings.json overrides runtime CONFIG)
         self.assertIn('"allow_network_tools": False', open(config.__file__, encoding="utf-8").read())
 

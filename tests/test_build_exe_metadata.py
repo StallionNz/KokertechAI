@@ -24,8 +24,8 @@ class TestBuildExeMetadata(unittest.TestCase):
     def test_get_project_version_fallback_when_no_changelog(self):
         """ANTI-FRAGILITY: [EXT-34] Gracefully returns default version if CHANGELOG.md is absent."""
         v_tuple, v_str = get_project_version(workspace_dir=self.temp_dir)
-        self.assertEqual(v_tuple, (0, 42, 0, 0))
-        self.assertEqual(v_str, "0.42.0")
+        self.assertEqual(v_tuple, (0, 43, 0, 0))
+        self.assertEqual(v_str, "0.43.0")
 
     def test_get_project_version_parses_changelog(self):
         """ANTI-FRAGILITY: [EXT-34] Successfully parses latest release version from CHANGELOG.md."""
