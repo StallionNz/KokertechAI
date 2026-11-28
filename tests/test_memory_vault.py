@@ -740,7 +740,9 @@ class TestEmbeddingCache(unittest.TestCase):
 
         def fake_encode(text):
             encode_calls.append(text)
-            return np.array([(hash(text) % 100) / 100.0] * 3, dtype=np.float32)
+            # Deterministic and collision-free: hash(text) % 100 collided for
+            # two distinct queries in ~1 % of runs (observed on CI 2026-11-29).
+            return np.array([1.0 if text == "query A" else 2.0] * 3, dtype=np.float32)
 
         mock_model = MagicMock()
         mock_model.encode.side_effect = fake_encode
