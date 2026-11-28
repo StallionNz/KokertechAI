@@ -2717,7 +2717,12 @@ class TestAppLifecycleHardeningAndPerf(unittest.TestCase):
         t0 = _t.perf_counter()
         lc.update_vram()
         elapsed_ms = (_t.perf_counter() - t0) * 1000.0
-        self.assertLess(elapsed_ms, 50.0, f"update_vram blocked UI thread for {elapsed_ms:.1f}ms")
+        # Non-blocking contract: the call must return while the 350 ms probe is
+        # still running. A hard 50 ms wall-clock budget raced the OS scheduler
+        # under 16-way parallel test load (57.9 ms observed); the bound below is
+        # still well under the probe duration, so blocking fails it.
+        self.assertFalse(done_ev.is_set(), "update_vram() waited for the VRAM probe")
+        self.assertLess(elapsed_ms, 250.0, f"update_vram blocked UI thread for {elapsed_ms:.1f}ms")
         self.assertTrue(done_ev.wait(timeout=2.0))
 
     def test_consolidation_and_daily_summary_do_not_block_main_thread(self):

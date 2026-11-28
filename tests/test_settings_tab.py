@@ -1898,7 +1898,12 @@ class TestSettingsTabHardeningAndAccessibility(unittest.TestCase):
         t0 = _t.perf_counter()
         obj._deferred_init_settings_tab()
         elapsed_ms = (_t.perf_counter() - t0) * 1000.0
-        self.assertLess(elapsed_ms, 50.0, f"_deferred_init_settings_tab blocked for {elapsed_ms:.1f}ms")
+        # Non-blocking contract: the call must return while the 350 ms voice
+        # catalog load is still running. A hard 50 ms wall-clock budget raced the
+        # OS scheduler under 16-way parallel test load (57.9 ms observed); the
+        # bound below is still well under the load duration, so blocking fails it.
+        self.assertFalse(done.is_set(), "_deferred_init_settings_tab waited for the voice catalog")
+        self.assertLess(elapsed_ms, 250.0, f"_deferred_init_settings_tab blocked for {elapsed_ms:.1f}ms")
         self.assertTrue(done.wait(timeout=2.0))
 
     def test_purge_user_vault_clears_chat_thinking_and_controller_memory(self):

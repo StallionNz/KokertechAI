@@ -61,16 +61,27 @@ class TestGetLlm(unittest.TestCase):
         return m
 
     def test_langchain_openai_import_error(self):
-        """langchain_openai not installed -> None."""
+        """langchain_openai not installed -> None.
+
+        REGRESSION GUARD: the module caches its dependency probe in
+        ``_langchain_mod`` at import time, so calling ``_get_llm()`` on an
+        already-imported module ignores a patched ``__import__``. Reloading
+        under the failing import keeps this test independent of whichever
+        sibling test last reloaded the module (it failed in full-suite runs
+        for exactly that reason).
+        """
         def mock_import(name, *args, **kwargs):
             if name == "langchain_openai":
                 raise ImportError("No module named langchain_openai")
             return _real_import(name, *args, **kwargs)
 
+        import importlib
+        import crew_integration
         with patch("builtins.__import__", side_effect=mock_import):
-            from crew_integration import _get_llm
-            result = _get_llm()
-            self.assertIsNone(result)
+            importlib.reload(crew_integration)
+            self.assertIsNone(crew_integration._get_llm())
+        # Restore the real dependency probe for every later test in this worker.
+        importlib.reload(crew_integration)
 
 class TestCrewOrchestratorInit(unittest.TestCase):
     """CrewOrchestrator.__init__ — availability detection."""

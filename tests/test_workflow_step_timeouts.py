@@ -194,8 +194,9 @@ class TestWorkflowStepTimeouts(unittest.TestCase):
             res = execute_workflow(wf)
             elapsed = time.time() - start
 
-        # Wall-clock bound: should be close to 0.1s, not 0.1 + 0.1 = 0.2s + overhead
-        self.assertLess(elapsed, 0.25)
+        # Wall-clock bound: should be bounded by parallel deadline (~0.1s + scheduler jitter),
+        # not sequential execution (0.3s + 0.3s = 0.6s)
+        self.assertLess(elapsed, 0.5)
         self.assertEqual(len(res.steps), 2)
         names = [s.step_name for s in res.steps]
         self.assertEqual(sorted(names), ["p_step1", "p_step2"])
