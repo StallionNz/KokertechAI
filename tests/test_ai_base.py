@@ -3,6 +3,7 @@
 import hashlib
 import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -1470,20 +1471,37 @@ class TestLlamaGpuBackendDeferredLoad(unittest.TestCase):
         self.assertTrue(callable(ai_base._init_llama_gpu_backend))
 
     def test_ensure_vulkan_backend_loaded_idempotent(self):
+        """A stand-in models/lp tree plus a stubbed ggml DLL exercise the real
+        registration path: the runtime itself (git-ignored models/lp) is not
+        required, so this asserts everywhere instead of skipping.
+        """
         import ai_base
 
-        app_dir = os.path.realpath(
-            getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(ai_base.__file__)))
-        )
-        if not os.path.isfile(os.path.join(app_dir, "models", "lp", "llama.dll")):
-            # models/lp is git-ignored runtime state: without the wheel DLL there
-            # is no dynamic backend to register, so the idempotency property has
-            # nothing to observe on this machine.
-            self.skipTest("llama.cpp GPU runtime not installed (models/lp/llama.dll missing)")
-        ai_base.ensure_vulkan_backend_loaded()
-        self.assertTrue(ai_base._BACKENDS_LOADED)
-        ai_base.ensure_vulkan_backend_loaded()
-        self.assertTrue(ai_base._BACKENDS_LOADED)
+        with tempfile.TemporaryDirectory() as app_dir:
+            lp = os.path.join(app_dir, "models", "lp")
+            os.makedirs(lp)
+            # _init_llama_gpu_backend gates on llama.dll and CDLL_loads ggml.dll;
+            # neither file is opened, the loads are stubbed below.
+            for dll_name in ("llama.dll", "ggml.dll"):
+                with open(os.path.join(lp, dll_name), "wb"):
+                    pass
+            fake_ggml = MagicMock()
+            with patch.object(sys, "_MEIPASS", app_dir, create=True), \
+                 patch.object(ai_base, "_BACKENDS_LOADED", False), \
+                 patch.object(ai_base, "_DLL_DIR_HANDLES", []), \
+                 patch.dict(ai_base.CONFIG, {"ggml_dll_sha256": ""}), \
+                 patch.dict(os.environ, {}, clear=False), \
+                 patch("ctypes.CDLL", return_value=fake_ggml) as fake_cdll:
+                ai_base.ensure_vulkan_backend_loaded()
+                self.assertTrue(ai_base._BACKENDS_LOADED)
+                ai_base.ensure_vulkan_backend_loaded()
+                self.assertTrue(ai_base._BACKENDS_LOADED)
+
+            # Deferred load happens once; the second call must not re-register.
+            self.assertEqual(fake_cdll.call_count, 1)
+            fake_ggml.ggml_backend_load_all_from_path.assert_called_once_with(
+                os.path.realpath(lp).encode("utf-8")
+            )
 
 
 class TestLocalLLMAccelerationAndMicroBatching(unittest.TestCase):

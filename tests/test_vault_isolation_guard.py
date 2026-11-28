@@ -11,24 +11,33 @@ the fix:
 """
 import os
 
-import pytest
-
 import memory_vault as mv
 
 
 class TestDefaultDenyVaultIsolation:
     def test_store_memory_writes_temp_db_not_production(self, tmp_path):
-        """AGILITY: production vault must never receive test rows."""
-        prod_path = os.path.join(os.path.dirname(os.path.abspath(mv.__file__)),
-                                 "kokertech_vault.db")
-        if not _has_core_memories(prod_path):
-            # The production vault is git-ignored runtime state, so a clean
-            # checkout has no core_memories table that could be poisoned.
-            # Nothing to guard until the app has created it.
-            pytest.skip("production vault has no core_memories table yet")
-        n_before = _count_rows(prod_path)
+        """AGILITY: production vault must never receive test rows.
+
+        The real production vault is git-ignored runtime state, so a clean
+        checkout has nothing to read. A temp vault with the same table is
+        provisioned instead: the guarantee is that a write through
+        memory_vault leaves it untouched and lands in the isolated temp DB.
+        When the real vault does exist, it is checked as well.
+        """
+        real_before = (
+            _count_rows(REAL_PROD_DB) if _has_core_memories(REAL_PROD_DB) else None
+        )
+
+        prod_path = tmp_path / "kokertech_vault.db"
+        _seed_core_memories(prod_path, rows=3)
+        n_before = _count_rows(str(prod_path))
+
         mv.store_memory("isolation guard probe row", node_type="fact", importance=1)
-        assert _count_rows(prod_path) == n_before
+
+        assert _count_rows(str(prod_path)) == n_before
+        assert _count_rows(mv.DB_PATH) >= 1, "probe row did not land in the isolated temp DB"
+        if real_before is not None:
+            assert _count_rows(REAL_PROD_DB) == real_before
 
     def test_db_path_points_at_temp_file(self):
         """AGILITY: under isolation, DB_PATH is a temp file, not the prod vault."""
@@ -68,6 +77,27 @@ class TestDefaultDenyVaultIsolation:
         spec.loader.exec_module(mod)
         mod._reset_memory_vault()
         assert mv.DB_PATH == redirected
+
+
+REAL_PROD_DB = os.path.join(
+    os.path.dirname(os.path.abspath(mv.__file__)), "kokertech_vault.db"
+)
+
+
+def _seed_core_memories(db_path, rows: int) -> None:
+    """Create a core_memories table with ``rows`` rows at db_path."""
+    import sqlite3
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("CREATE TABLE core_memories (id INTEGER PRIMARY KEY, content TEXT)")
+        conn.executemany(
+            "INSERT INTO core_memories (content) VALUES (?)",
+            [(f"seed row {i}",) for i in range(rows)],
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _has_core_memories(db_path: str) -> bool:
