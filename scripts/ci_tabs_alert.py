@@ -177,9 +177,13 @@ def _send_email(to_addrs, subject, body,
         with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=10) as s:
             _login(s)
             s.send_message(msg)
-    elif smtp_port == 587 or (smtp_user and smtp_port == 25):
+    elif smtp_port == 587 or smtp_user:
         with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as s:
-            s.starttls()
+            try:
+                s.starttls()
+            except smtplib.SMTPNotSupportedError:
+                # optional dependency: server does not support STARTTLS
+                pass
             _login(s)
             s.send_message(msg)
     else:
@@ -296,8 +300,14 @@ def _main(argv=None) -> int:
                 exc_info=True,
             )
             return 0
+        if not isinstance(report, dict):
+            _log_err("[alert] report JSON is not an object; skipping")
+            return 0
 
-    exit_code = int(report.get("exit_code", 0) or 0)
+    try:
+        exit_code = int(report.get("exit_code", 0) or 0)
+    except (ValueError, TypeError):
+        exit_code = 0
     if exit_code == 0:
         _log_err("[alert] exit_code=0; no alert dispatched")
         _record_history(alert_triggered=False, results=[],

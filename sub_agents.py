@@ -18,6 +18,7 @@ from typing import Optional, List, Dict, Callable, Any
 from config import CONFIG
 from logging_config import get_logger
 from ai_base import get_provider
+from services.tool_use_agent import ToolUseAgent  # noqa: F401
 
 
 logger = get_logger(name="SubAgents")

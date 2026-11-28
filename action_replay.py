@@ -96,10 +96,16 @@ def compute_messages_hash(
     Returns:
         Hex digest SHA-256 hash string.
     """
+    temp_val = 0.0
+    try:
+        temp_val = float(temperature) if temperature is not None else 0.0
+    except (ValueError, TypeError):
+        temp_val = 0.0
+
     payload = {
         "messages": _canonicalise_messages(messages),
-        "model": str(model),
-        "temperature": float(temperature),
+        "model": str(model or ""),
+        "temperature": temp_val,
         "response_format": response_format,
     }
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
@@ -112,15 +118,19 @@ def _canonicalise_messages(messages: list) -> list:
     Strips ``max_tokens`` and ``tools`` from each message's metadata
     (if present) so that minor parameter tweaks don't change the hash.
     """
+    if not messages or not isinstance(messages, (list, tuple)):
+        return []
     result = []
     for msg in messages:
+        if not isinstance(msg, dict):
+            continue
         clean = {
-            "role": msg.get("role", ""),
-            "content": msg.get("content", ""),
+            "role": str(msg.get("role") or ""),
+            "content": msg.get("content") or "",
         }
         # Preserve only the fields that affect semantic content
         if "name" in msg:
-            clean["name"] = msg["name"]
+            clean["name"] = str(msg["name"])
         result.append(clean)
     return result
 

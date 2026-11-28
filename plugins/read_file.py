@@ -32,6 +32,9 @@ def execute(intent_json):
     start_line_raw = intent_json.get("start_line")
     end_line_raw = intent_json.get("end_line")
 
+    if isinstance(start_line_raw, bool) or isinstance(end_line_raw, bool):
+        return "❌ Invalid start_line or end_line parameter: must be an integer, not boolean."
+
     try:
         start_line = int(start_line_raw) if start_line_raw is not None else None
         end_line = int(end_line_raw) if end_line_raw is not None else None
@@ -40,12 +43,14 @@ def execute(intent_json):
 
     if start_line is not None and start_line < 1:
         start_line = 1
+    if end_line is not None and end_line < 1:
+        return "❌ Invalid line range: end_line must be greater than or equal to 1."
     if start_line is not None and end_line is not None and end_line < start_line:
         return f"❌ Invalid line range: start_line ({start_line}) cannot be greater than end_line ({end_line})."
 
     # Strip leading slashes to prevent absolute path override hacks
     raw_stem = os.path.splitext(os.path.basename(str(raw_path).rstrip("\\/")))[0].upper()
-    full_path = os.path.realpath(os.path.abspath(os.path.join(WORKSPACE_DIR, raw_path.lstrip("\\/"))))
+    full_path = os.path.realpath(os.path.abspath(os.path.join(WORKSPACE_DIR, str(raw_path).lstrip("\\/"))))
     full_stem = os.path.splitext(os.path.basename(full_path))[0].upper()
     _reserved_devices = {
         "CON", "PRN", "AUX", "NUL",

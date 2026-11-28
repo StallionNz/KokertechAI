@@ -580,15 +580,22 @@ class AcousticPipeline:
         try:
             import pyaudio
             pa = pyaudio.PyAudio()
-            count = pa.get_device_count()
-            pa.terminate()
-            return count > 0
-        except (ImportError, OSError):
+            try:
+                count = pa.get_device_count()
+                for idx in range(count):
+                    info = pa.get_device_info_by_index(idx)
+                    if int(info.get("maxInputChannels", 0) or 0) > 0:
+                        return True
+                return False
+            finally:
+                pa.terminate()
+        except (ImportError, OSError, ValueError, TypeError):
             return False
 
     def is_piper_available(self) -> bool:
         """Return True if Piper and voice models are available."""
-        return len(discover_available_voices()) > 0
+        import importlib.util
+        return importlib.util.find_spec("piper") is not None and len(discover_available_voices()) > 0
 
     def is_whisper_available(self) -> bool:
         """Return True if Whisper can be imported."""
@@ -607,7 +614,7 @@ class AcousticPipeline:
             self._playback_queue.put_nowait(None)
         except queue.Full:
             pass
-        worker = getattr(self, "_worker_thread", None)
+        worker = getattr(self, "_playback_thread", None)
         if worker is not None and worker.is_alive() and worker is not threading.current_thread():
             worker.join(timeout=1.0)
 
@@ -759,7 +766,7 @@ class VoiceLoopWorker(QThread):
             self.status_signal.emit("⏳ Transcribing audio with Whisper...")
             pcm_bytes = b"".join(frames)
             text = self.pipeline.transcribe(pcm_bytes)
-            if not text or text.startswith("Transcription error"):
+            if not text or text.startswith(("Transcription error", "Transcription unavailable")):
                 self.status_signal.emit("No clear speech detected.")
                 self.finished_signal.emit({"transcription": "", "reply": ""})
                 return

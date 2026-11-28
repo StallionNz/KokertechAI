@@ -453,6 +453,7 @@ class MiniHudDialog(QDialog):
         self._parent = parent
         self._controller = controller
         self._active_worker: Optional[QThread] = None
+        self._retired_workers: List[QThread] = []
         self._cancel_event = threading.Event()
         self._history: List[str] = []
         self._history_index: int = -1
@@ -529,7 +530,7 @@ class MiniHudDialog(QDialog):
         header_layout.addWidget(self.mode_badge)
 
         active_provider = CONFIG.get("active_provider", "local_llm")
-        self.provider_badge = QLabel(f"🟢 {active_provider}")
+        self.provider_badge = QLabel(f"⚪ {active_provider}")
         self.provider_badge.setObjectName("hud_badge")
         header_layout.addWidget(self.provider_badge)
 
@@ -1826,7 +1827,7 @@ class MiniHudDialog(QDialog):
     def _on_ai_reply(self, reply_dict: dict):
         if not isinstance(reply_dict, dict):
             reply_dict = {"final": str(reply_dict)}
-        final_text = reply_dict.get("final", "")
+        final_text = reply_dict.get("final") or ""
         if not self.output_view.toPlainText().strip():
             self.output_view.setPlainText(final_text)
         is_success = not reply_dict.get("stopped", False) and not final_text.startswith("❌")
@@ -1839,6 +1840,8 @@ class MiniHudDialog(QDialog):
 
         status_prefix = "✅" if is_success else "❌"
         self.status_label.setText(f"{status_prefix} Done ({elapsed:.0f}ms)")
+        self.btn_stop.hide()
+        self.btn_run.show()
         self._set_companion_state("success" if is_success else "attention", reset_after_ms=2200)
         self.action_completed.emit(mode, result_text)
 
@@ -1896,21 +1899,27 @@ class MiniHudDialog(QDialog):
         """Halt in-flight generation or command worker."""
         self._cancel_event.set()
         if self._active_worker is not None:
-            if hasattr(self._active_worker, "cancel_event") and hasattr(self._active_worker.cancel_event, "set"):
+            worker = self._active_worker
+            if hasattr(worker, "cancel_event") and hasattr(worker.cancel_event, "set"):
                 try:
-                    self._active_worker.cancel_event.set()
+                    worker.cancel_event.set()
                 except (RuntimeError, AttributeError):
                     pass
-            if hasattr(self._active_worker, "requestInterruption"):
+            if hasattr(worker, "requestInterruption"):
                 try:
-                    self._active_worker.requestInterruption()
+                    worker.requestInterruption()
                 except (RuntimeError, AttributeError):
                     pass
-            if self._active_worker.isRunning():
+            if worker.isRunning():
                 try:
-                    self._active_worker.wait(1000)
+                    worker.wait(200)
                 except (RuntimeError, AttributeError):
                     pass
+            if worker.isRunning():
+                self._retired_workers.append(worker)
+                worker.finished.connect(
+                    lambda w=worker: self._retired_workers.remove(w) if w in self._retired_workers else None
+                )
             self.status_label.setText("⏹ Stopped by user.")
             self._set_companion_state("attention", reset_after_ms=2200)
         self._reset_worker_state()

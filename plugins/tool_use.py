@@ -46,7 +46,14 @@ def execute(intent_json):
         The final result string from the ToolUseAgent.
     """
     task = intent_json.get("task") or intent_json.get("query")
-    timeout = int(intent_json.get("timeout", 300))
+    raw_timeout = intent_json.get("timeout", 300)
+    try:
+        if isinstance(raw_timeout, bool) or raw_timeout is None:
+            timeout = 300
+        else:
+            timeout = int(raw_timeout)
+    except (ValueError, TypeError):
+        timeout = 300
 
     if not task:
         return "❌ Missing 'task' parameter for TOOL_USE command."
@@ -60,6 +67,11 @@ def execute(intent_json):
             f"timeout={timeout}s"
         )
         result = agent.execute(task, timeout=timeout)
+        if isinstance(result, str):
+            if result.startswith("[ToolUser] Error:") or result.startswith("[ToolUser] Failed:"):
+                return f"❌ {result}"
+            if result.startswith("[ToolUser] Blocked:"):
+                return f"[BLOCKED] {result}"
         return result
 
     except ImportError as e:

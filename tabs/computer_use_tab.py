@@ -130,6 +130,19 @@ class ComputerUseTabMixin:
     def _init_safety(self):
         import computer_use as cu
         cu.set_confirm_callback(self._cu_confirm)
+        if hasattr(self, "chk_safety"):
+            self.chk_safety.setChecked(bool(getattr(cu, "_safety_enabled", True)))
+
+    def teardown_computer_use_tab(self):
+        """Reset confirmation callback on tab teardown."""
+        try:
+            import computer_use as cu
+            cu.set_confirm_callback(None)
+        except (ImportError, AttributeError):
+            pass
+
+    def teardown(self):
+        self.teardown_computer_use_tab()
 
     def _cu_log(self, text):
         """Append plain text to the computer-use log."""
@@ -138,14 +151,18 @@ class ComputerUseTabMixin:
             from utils.qt_dispatch import run_on_main_thread
             run_on_main_thread(lambda: self._cu_log(text))
             return
-        from PyQt6.QtGui import QTextCursor
-        cursor = self.cu_log.textCursor()
-        cursor.movePosition(QTextCursor.MoveOperation.End)
-        cursor.insertText(str(text) + "\n")
-        self.cu_log.setTextCursor(cursor)
-        self.cu_log.verticalScrollBar().setValue(
-            self.cu_log.verticalScrollBar().maximum()
-        )
+        try:
+            from PyQt6.QtGui import QTextCursor
+            cursor = self.cu_log.textCursor()
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            cursor.insertText(str(text) + "\n")
+            self.cu_log.setTextCursor(cursor)
+            self.cu_log.verticalScrollBar().setValue(
+                self.cu_log.verticalScrollBar().maximum()
+            )
+        except RuntimeError:
+            # intentional: widget destroyed during background log dispatch
+            pass
 
     def _toggle_safety(self, enabled):
         import computer_use as cu
@@ -156,9 +173,10 @@ class ComputerUseTabMixin:
         import threading
         from PyQt6.QtWidgets import QMessageBox
 
+        parent_w = self if isinstance(self, QWidget) else None
         if threading.current_thread() == threading.main_thread():
             reply = QMessageBox.question(
-                self, "⚠️ Confirm Computer Action",
+                parent_w, "⚠️ Confirm Computer Action",
                 f"Allow: {action_desc}?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No
@@ -172,7 +190,7 @@ class ComputerUseTabMixin:
         def _ask():
             try:
                 reply = QMessageBox.question(
-                    self, "⚠️ Confirm Computer Action",
+                    parent_w, "⚠️ Confirm Computer Action",
                     f"Allow: {action_desc}?",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                     QMessageBox.StandardButton.No

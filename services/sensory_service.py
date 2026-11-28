@@ -431,21 +431,22 @@ class SensoryService:
             except (ImportError, OSError, RuntimeError, ValueError) as exc:
                 logger.debug(f"ImageGrab fallback failed: {exc}")
 
-        # Strategy 3: Qt screen grab if QApplication is active
-        if pil_image is None:
+        # Strategy 3: Qt screen grab if QApplication is active on the main GUI thread
+        if pil_image is None and threading.current_thread() is threading.main_thread():
             try:
-                from PyQt6.QtGui import QGuiApplication
+                from PyQt6.QtGui import QGuiApplication, QImage
 
                 primary_screen = QGuiApplication.primaryScreen()
                 if primary_screen:
                     pixmap = primary_screen.grabWindow(0)
                     if not pixmap.isNull():
-                        qimg = pixmap.toImage()
+                        qimg = pixmap.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
                         buffer = qimg.bits().asstring(qimg.sizeInBytes())
                         pil_image = Image.frombuffer(
-                            "RGBA", (qimg.width(), qimg.height()), buffer, "raw", "RGBA", 0, 1
+                            "RGBA", (qimg.width(), qimg.height()), buffer,
+                            "raw", "RGBA", qimg.bytesPerLine(), 1,
                         ).convert("RGB")
-            except (ImportError, RuntimeError, TypeError, AttributeError, OSError) as exc:
+            except (ImportError, RuntimeError, TypeError, AttributeError, OSError, ValueError) as exc:
                 logger.debug(f"Qt screen grab fallback failed: {exc}")
 
         # Strategy 4: Synthetic placeholder for headless / non-interactive testing

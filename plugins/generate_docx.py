@@ -47,14 +47,28 @@ def _parse_table_row(line: str) -> list:
     return [cell.strip() for cell in s.split('|')]
 
 def execute(intent_json):
-    filename = intent_json.get("filename", "report.docx")
-    title = intent_json.get("title", "Executive Report")
-    content = intent_json.get("content", "")
+    raw_filename = intent_json.get("filename") or "report.docx"
+    filename = str(raw_filename).strip() if raw_filename else "report.docx"
+    raw_title = intent_json.get("title") or "Executive Report"
+    title = str(raw_title).strip() if raw_title else "Executive Report"
+    raw_content = intent_json.get("content") or ""
+    content = str(raw_content) if raw_content is not None else ""
 
-    if not filename.endswith('.docx'):
+    if not filename.lower().endswith('.docx'):
         filename += '.docx'
 
-    full_path = os.path.realpath(os.path.abspath(os.path.join(WORKSPACE_DIR, filename.lstrip("\\/"))))
+    clean_path = filename.lstrip("\\/")
+    full_path = os.path.realpath(os.path.abspath(os.path.join(WORKSPACE_DIR, clean_path)))
+
+    raw_stem = os.path.splitext(os.path.basename(clean_path.rstrip("\\/")))[0].upper()
+    full_stem = os.path.splitext(os.path.basename(full_path))[0].upper()
+    _reserved_devices = {
+        "CON", "PRN", "AUX", "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+    if raw_stem in _reserved_devices or full_stem in _reserved_devices:
+        return "❌ Security Exception: Target path is a reserved Windows device name."
 
     # Security Gate: Prevent path traversal and protected/secret path overwrite
     if not is_within_workspace(full_path, WORKSPACE_DIR):
@@ -127,6 +141,7 @@ def execute(intent_json):
             else:
                 doc.add_paragraph(block)
         
+        os.makedirs(os.path.dirname(full_path), exist_ok=True)
         doc.save(full_path)
         return f"✅ Successfully generated Word document: {full_path}"
     except (OSError, ValueError, RuntimeError, TypeError, AttributeError) as e:

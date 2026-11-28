@@ -441,7 +441,7 @@ def is_secret_workspace_path(full_path: str, root: str | None = None) -> bool:
         return False
     rel_norm, base_lower = rel_info
     if (
-        base_lower in (".env", "app_settings.json")
+        base_lower in (".env", "app_settings.json", "user_identity.json")
         or base_lower.startswith(".env.")
         or base_lower.endswith(_SECRET_WORKSPACE_EXTENSIONS)
         or _is_workspace_database_name(base_lower)

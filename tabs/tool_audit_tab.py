@@ -225,13 +225,17 @@ class ToolAuditTabMixin:
                             {
                                 "ts": e.get("ts", ""),
                                 "command": e.get("command", e.get("event", "UNKNOWN")),
-                                "params": json.dumps(e.get("details", e), default=str),
+                                "params": json.dumps(e.get("details") or e, default=str),
                                 "result": e.get("status", "logged"),
-                                "success": e.get("event") not in ("blocked", "error", "timeout", "memory_kill"),
+                                "success": (
+                                    e.get("event") not in ("blocked", "error", "timeout", "memory_kill", "containment_violation", "script_blocked")
+                                    and e.get("status") not in ("blocked", "error", "timeout", "failed", "kill")
+                                    and e.get("exit_code") in (None, 0)
+                                ),
                                 "duration_ms": e.get("duration_ms", 0.0),
                             }
                             for e in raw_entries
-                            if not cmd_filter or e.get("command") == cmd_filter
+                            if e.get("event") != "start" and (not cmd_filter or e.get("command") == cmd_filter)
                         ]
                     if jsonl_sig is not None:
                         self._ta_jsonl_sig = jsonl_sig

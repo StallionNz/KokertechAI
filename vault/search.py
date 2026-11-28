@@ -49,6 +49,32 @@ def _get_mv():
     return sys.modules.get("memory_vault")
 
 
+def _days_old(ts, now: Optional[datetime] = None) -> float:
+    """Compute days elapsed since timestamp `ts` relative to `now` (defaulting to UTC now)."""
+    if ts is None or isinstance(ts, bool):
+        return 0.0
+    if now is None:
+        now = datetime.now(timezone.utc)
+    try:
+        if isinstance(ts, (int, float)):
+            dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+        elif isinstance(ts, str):
+            s = ts.strip()
+            if "T" in s:
+                dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+            elif len(s) >= 19 and s[4:5] == "-" and s[7:8] == "-":
+                dt = datetime.strptime(s[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+            else:
+                return 0.0
+        else:
+            return 0.0
+        return max(0.0, (now - dt).total_seconds() / 86400.0)
+    except (ValueError, TypeError, IndexError, OverflowError, OSError):
+        return 0.0
+
+
 def _get_logger():
     """Return logger, prioritizing memory_vault.logger if patched during tests."""
     mv = _get_mv()
@@ -130,11 +156,15 @@ def _search_vectors_by_embedding(query_emb, top_k: int) -> list:
     q = np.asarray(query_emb, dtype=np.float32)
     if q.ndim != 1 or q.shape[0] != matrix.shape[1]:
         return []
-    q_norm = np.linalg.norm(q)
-    if q_norm == 0:
+    if not np.all(np.isfinite(q)):
+        return []
+    q_norm = float(np.linalg.norm(q))
+    if not np.isfinite(q_norm) or q_norm == 0.0:
         return []
     q = q / q_norm
     scores = matrix @ q
+    if not np.all(np.isfinite(scores)):
+        scores = np.nan_to_num(scores, nan=-np.inf, posinf=1.0, neginf=-np.inf)
     if top_k < scores.shape[0]:
         top_idx = np.argpartition(-scores, top_k)[:top_k]
     else:
@@ -374,7 +404,7 @@ def _fts_remove_row(conn, fts_table: str, row_id: int, old_value: Optional[str])
                 (row_id, value),
             )
             return
-        except sqlite3.OperationalError as exc:
+        except sqlite3.DatabaseError as exc:
             _get_logger().debug(f"_fts_remove_row special delete failed for row {row_id}; falling back to plain DELETE: {exc}")
     conn.execute(f"DELETE FROM {fts_table} WHERE rowid = ?", (row_id,))  # noqa: S608 — fts_table validated against _FTS_TABLES (raises otherwise)
 
@@ -402,14 +432,15 @@ def _fts_sync_core_update(
     if not _is_fts_sync_enabled():
         return
     try:
-        _fts_remove_row(conn, "core_memories_fts", row_id, old_content or None)
+        # Preserve empty string "" old_content so FTS5 deletes using "" instead of re-reading mutated content.
+        _fts_remove_row(conn, "core_memories_fts", row_id, old_content)
         conn.execute(
             "INSERT INTO core_memories_fts (rowid, content) VALUES (?, ?)",
             (row_id, new_content),
         )
         if commit:
             conn.commit()
-    except sqlite3.OperationalError as e:
+    except sqlite3.DatabaseError as e:
         _get_logger().warning(f"_fts_sync_core_update failed for row {row_id}: {e}")
         if not commit:
             raise
@@ -460,14 +491,15 @@ def _fts_sync_episodic_update(
     if not _is_fts_sync_enabled():
         return
     try:
-        _fts_remove_row(conn, "episodic_journal_fts", row_id, old_summary or None)
+        # Preserve empty string "" old_summary so FTS5 deletes using "" instead of re-reading mutated summary.
+        _fts_remove_row(conn, "episodic_journal_fts", row_id, old_summary)
         conn.execute(
             "INSERT INTO episodic_journal_fts (rowid, summary) VALUES (?, ?)",
             (row_id, new_summary),
         )
         if commit:
             conn.commit()
-    except sqlite3.OperationalError as e:
+    except sqlite3.DatabaseError as e:
         _get_logger().warning(f"_fts_sync_episodic_update failed for row {row_id}: {e}")
         if not commit:
             raise
@@ -838,16 +870,7 @@ def time_decay_rerank(results: list, decay_days: Optional[float] = None) -> list
         if isinstance(r, dict):
             score = float(r.get("score", 1.0))
             ts = r.get("timestamp") or r.get("created_at")
-            days_old = 0.0
-            if ts:
-                try:
-                    if isinstance(ts, (int, float)):
-                        dt = datetime.fromtimestamp(ts, tz=timezone.utc)
-                    else:
-                        dt = datetime.strptime(str(ts)[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-                    days_old = max(0.0, (now - dt).total_seconds() / 86400.0)
-                except (ValueError, IndexError):
-                    days_old = 0.0
+            days_old = _days_old(ts, now=now)
             decay_factor = math.exp(-days_old / max(decay_days, 1.0))
             r_copy = dict(r)
             r_copy["score"] = score * decay_factor
@@ -864,17 +887,7 @@ def time_decay_rerank(results: list, decay_days: Optional[float] = None) -> list
         elif len(r) == 3:
             ts = r[2]
 
-        days_old = 0.0
-        if ts:
-            try:
-                if isinstance(ts, (int, float)):
-                    dt = datetime.fromtimestamp(ts, tz=timezone.utc)
-                    days_old = max(0.0, (now - dt).total_seconds() / 86400.0)
-                elif isinstance(ts, str) and len(ts) >= 19 and ts[4:5] == "-" and ts[7:8] == "-":
-                    dt = datetime.strptime(ts[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-                    days_old = max(0.0, (now - dt).total_seconds() / 86400.0)
-            except (ValueError, IndexError):
-                days_old = 0.0
+        days_old = _days_old(ts)
         decay_factor = math.exp(-days_old / max(decay_days, 1.0))
         if len(r) > 4:
             decayed.append((r[0], r[1], r[2], score * decay_factor, *r[4:]))

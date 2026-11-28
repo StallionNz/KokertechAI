@@ -170,6 +170,9 @@ class RagTabMixin:
             import memory_vault
             entries = memory_vault.get_recent_episodic(limit=100)
         except (sqlite3.Error, ImportError, RuntimeError, OSError, ValueError, TypeError, KeyError) as e:
+            self.rag_total_queries.setText("Total Research Queries: 0")
+            self.rag_avg_hops.setText("Avg Hops: 0")
+            self.rag_total_sources.setText("Total Sources Retrieved: 0")
             err_item = QTreeWidgetItem(
                 self.rag_history_tree,
                 [f"⚠️ Could not load research history: {e}", "", "", ""],
@@ -193,6 +196,9 @@ class RagTabMixin:
                 rag_entries.append((ep, tags))
 
         if not rag_entries:
+            self.rag_total_queries.setText("Total Research Queries: 0")
+            self.rag_avg_hops.setText("Avg Hops: 0")
+            self.rag_total_sources.setText("Total Sources Retrieved: 0")
             empty_item = QTreeWidgetItem(
                 self.rag_history_tree,
                 ["(no research queries yet — run <<RAG:query>> in chat)", "", "", ""],

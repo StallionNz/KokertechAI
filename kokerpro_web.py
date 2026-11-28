@@ -362,7 +362,7 @@ def update_settings():
     for key in SAFE_CONFIG_KEYS:
         if key in data:
             val = data[key]
-            if key in CONFIG and type(val) is not type(CONFIG[key]):
+            if key in CONFIG and CONFIG[key] is not None and type(val) is not type(CONFIG[key]):
                 continue
             if key not in CONFIG and not isinstance(val, (str, int, float, bool)):
                 continue

@@ -1643,14 +1643,19 @@ class SettingsTabMixin:
         if getattr(self, '_shutting_down', False):
             return
         if getattr(self, '_syncing', False):
-            return  # restore-time setValue (v0.22.15): don't re-save/audit a sync
+            return
         _val = int(value)
         _paired = self._THRESHOLD_PAIRS.get(key)
         if _paired is not None and _paired in CONFIG:
-            if key.endswith("_warning_pct") and _val > CONFIG[_paired]:
-                _val = CONFIG[_paired]
-            elif key.endswith("_critical_pct") and _val < CONFIG[_paired]:
-                _val = CONFIG[_paired]
+            try:
+                paired_val = int(CONFIG[_paired])
+                if key.endswith("_warning_pct") and _val > paired_val:
+                    _val = paired_val
+                elif key.endswith("_critical_pct") and _val < paired_val:
+                    _val = paired_val
+            except (ValueError, TypeError):
+                # graceful fallback: non-integer threshold config
+                pass
         CONFIG[key] = _val
         self._persist_settings(f"{self._THRESHOLD_LABELS.get(key, key)} threshold")
         if hasattr(self, 'log_to_audit'):
@@ -1714,23 +1719,9 @@ class SettingsTabMixin:
     # Shutdown-safe via `_shutting_down` guard (no writes during teardown).
 
     def _on_chat_history_toggle(self, checked: bool):
-        """Reactive handler for Settings → chat-history checkbox toggles.
-
-        Order matters and matches the test contract:
-          1. Shutdown guard.
-          2. ON→OFF: flush any pending debounce save BEFORE flipping CONFIG
-             (so the final ON-state content lands on disk while still ON).
-          3. Mutate ``CONFIG["chat_history_enabled"]``.
-          4. ``save_settings()`` persists immediately so a crash mid-toggle
-             can never lose the user's choice.
-          5. Refresh the sidebar badge via ``_update_chat_history_badge()``
-             (reactive UX: badge reflects the new state instantly).
-          6. Audit log line.
-          7. ON→OFF only: if a stale ``data/chat_history.json`` exists,
-             prompt the user to delete it. Yes → call ``_clear_chat_history``
-             + '🗑️...' audit line. No → 'ℹ️...' audit line.
-        """
         if getattr(self, '_shutting_down', False):
+            return
+        if getattr(self, '_syncing', False):
             return
 
         # 1. ON→OFF: flush BEFORE config flip (test ordering: docstring says
@@ -2896,8 +2887,14 @@ class SettingsTabMixin:
         provider_key = self._PROVIDER_MAP.get(self.provider_combo.currentText(), "local_llm")
         CONFIG["active_provider"] = provider_key
         CONFIG["vram_limit_mb"] = self.vram_spinbox.value()
-        CONFIG["model_name"] = self.model_combo.currentText().strip() or CONFIG.get("model_name", "")
-        CONFIG["model_file"] = self.model_combo.currentData() or CONFIG.get("model_name", "")
+        typed_model = self.model_combo.currentText().strip()
+        idx = self.model_combo.findText(typed_model)
+        if isinstance(idx, int) and idx >= 0:
+            model_data = self.model_combo.itemData(idx)
+        else:
+            model_data = typed_model
+        CONFIG["model_name"] = typed_model or CONFIG.get("model_name", "")
+        CONFIG["model_file"] = model_data or CONFIG.get("model_name", "")
         if hasattr(self, "models_dir_input"):
                 CONFIG["models_dir"] = self.models_dir_input.text().strip() or CONFIG.get("models_dir", "")
         if hasattr(self, "llm_n_ctx_spin"):

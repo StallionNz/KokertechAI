@@ -96,10 +96,24 @@ def generate_prediction(history, current_prompt):
         # Build messages: system + truncated history + current prompt
         messages = [{"role": "system", "content": system_prompt}]
 
+        current_prompt = "" if current_prompt is None else str(current_prompt)
+
         # Include last N history entries, truncating long ones
         recent_history = history[-_MAX_HISTORY_ENTRIES:] if history else []
         for msg in recent_history:
-            content = msg.get("content", "")
+            if not isinstance(msg, dict):
+                continue
+            raw_c = msg.get("content", "")
+            if isinstance(raw_c, list):
+                content = " ".join(
+                    str(p.get("text", "")) if isinstance(p, dict) else (str(p) if isinstance(p, str) else "")
+                    for p in raw_c
+                    if (isinstance(p, dict) and (p.get("type") == "text" or "text" in p)) or isinstance(p, str)
+                )
+            elif raw_c is None:
+                content = ""
+            else:
+                content = str(raw_c)
             if len(content) > _MAX_HISTORY_CHARS:
                 content = content[:_MAX_HISTORY_CHARS] + " [TRUNCATED]"
             messages.append({
@@ -109,8 +123,8 @@ def generate_prediction(history, current_prompt):
 
         # Avoid redundant consecutive user prompt if recent history already ends with current_prompt
         last_role = messages[-1]["role"] if messages else None
-        last_content = messages[-1].get("content", "") if messages else ""
-        if last_role == "user" and last_content.strip() == current_prompt.strip():
+        last_content = messages[-1].get("content") or "" if messages else ""
+        if last_role == "user" and str(last_content).strip() == current_prompt.strip():
             messages[-1]["content"] = f"Current prompt: {current_prompt}"
         else:
             messages.append({
@@ -136,7 +150,7 @@ def generate_prediction(history, current_prompt):
 
         return _parse_suggestions(content)
 
-    except (RuntimeError, ValueError, OSError) as exc:
+    except (RuntimeError, ValueError, OSError, TypeError, AttributeError) as exc:
         logger.debug(f"Desire engine failed: {exc}")
         return None
 

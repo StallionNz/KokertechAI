@@ -514,17 +514,29 @@ class WebViewTabMixin:
 
     def _on_url_changed(self, url):
         """Update the URL bar and nav button states when the page URL changes."""
-        self.web_url_input.setText(url.toString())
+        url_str = url.toString()
+        if url_str and url_str != "about:blank":
+            self.web_url_input.setText(url_str)
         if getattr(self, '_web_engine_available', False):
             try:
                 history = self.web_view.page().history()
                 self.btn_back.setEnabled(history.canGoBack())
                 self.btn_forward.setEnabled(history.canGoForward())
             except (AttributeError, RuntimeError):
+                # intentional: web engine page destroyed
                 pass
 
     def _on_load_finished(self, ok):
         """Update UI when page finishes loading."""
+        current_url = ""
+        try:
+            current_url = self.web_url_input.text().strip()
+        except (AttributeError, RuntimeError):
+            # intentional: url input destroyed
+            pass
+        if current_url == "about:blank":
+            return
+
         if ok:
             self.web_page_status.setText("Page loaded")
         else:
@@ -535,6 +547,7 @@ class WebViewTabMixin:
                 self.btn_back.setEnabled(history.canGoBack())
                 self.btn_forward.setEnabled(history.canGoForward())
             except (AttributeError, RuntimeError):
+                # intentional: web engine page destroyed
                 pass
 
     # ── Lifecycle integration ──

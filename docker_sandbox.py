@@ -274,17 +274,12 @@ def _execute_in_docker(code, config):
                 volumes[fpath] = {"bind": "/code.py", "mode": "ro"}
                 container_code_path = "/code.py"
 
-            mem_limit = config.memory_limit if config.memory_limit else "256m"
+            mem_mb = _parse_memory_limit_mb(config.memory_limit) if config.memory_limit else 256
+            mem_limit = f"{mem_mb}m"
+            mem_swap_limit = f"{mem_mb * 2}m"
             cpu_period = config.cpu_period or 100000
             cpu_quota = config.cpu_quota or 50000
             timeout = config.timeout or 30
-
-            mem_swap_limit = mem_limit
-            try:
-                mem_mb = int(''.join(c for c in mem_limit if c.isdigit()))
-                mem_swap_limit = f"{mem_mb * 2}m"
-            except (ValueError, TypeError):
-                mem_swap_limit = mem_limit
 
             container = client.containers.run(
                 config.image,

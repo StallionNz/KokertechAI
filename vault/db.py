@@ -29,6 +29,7 @@ _db_initialized: bool = False
 _connection_pool = threading.local()
 _pool_lock = threading.Lock()
 _all_active_conns: set[sqlite3.Connection] = set()
+_pool_epoch: int = 0
 _MAX_POOL_SIZE = 5
 
 
@@ -84,11 +85,11 @@ def _get_conn() -> sqlite3.Connection:
     """
     active_path = get_db_path()
 
-    if not hasattr(_connection_pool, "pool"):
-        _connection_pool.pool = []
-
     while True:
         with _pool_lock:
+            if getattr(_connection_pool, "epoch", 0) != _pool_epoch or not hasattr(_connection_pool, "pool"):
+                _connection_pool.pool = []
+                _connection_pool.epoch = _pool_epoch
             if not _connection_pool.pool:
                 break
             conn = _connection_pool.pool.pop()
@@ -98,8 +99,8 @@ def _get_conn() -> sqlite3.Connection:
             _all_active_conns.discard(conn)
         try:
             conn.close()
-        except (sqlite3.Error, OSError):
-            pass
+        except (sqlite3.Error, OSError) as exc:
+            logger.debug(f"Stale pooled connection close failed: {exc}")
 
     conn = sqlite3.connect(active_path, timeout=15.0)
     conn.execute("PRAGMA foreign_keys = ON")
@@ -117,21 +118,21 @@ def _return_conn(conn: Optional[sqlite3.Connection]) -> None:
     if conn is not None:
         try:
             conn.rollback()
-        except (sqlite3.Error, OSError):
-            pass
-
-        if not hasattr(_connection_pool, "pool"):
-            _connection_pool.pool = []
+        except (sqlite3.Error, OSError) as exc:
+            logger.debug(f"Rollback before pool return failed: {exc}")
 
         with _pool_lock:
-            if len(_connection_pool.pool) < _MAX_POOL_SIZE:
+            if getattr(_connection_pool, "epoch", 0) != _pool_epoch or not hasattr(_connection_pool, "pool"):
+                _connection_pool.pool = []
+                _connection_pool.epoch = _pool_epoch
+            if conn in _all_active_conns and len(_connection_pool.pool) < _MAX_POOL_SIZE:
                 _connection_pool.pool.append(conn)
             else:
                 _all_active_conns.discard(conn)
                 try:
                     conn.close()
-                except (sqlite3.Error, OSError):
-                    pass
+                except (sqlite3.Error, OSError) as exc:
+                    logger.debug(f"Overflow/retired connection close failed: {exc}")
 
 
 @contextmanager
@@ -161,14 +162,17 @@ def get_conn() -> Iterator[sqlite3.Connection]:
 
 def _clear_connection_pool() -> None:
     """Close all pooled connections across all threads and empty the pool."""
+    global _pool_epoch
     with _pool_lock:
+        _pool_epoch += 1
         if hasattr(_connection_pool, "pool"):
             _connection_pool.pool.clear()
+        _connection_pool.epoch = _pool_epoch
         for conn in list(_all_active_conns):
             try:
                 conn.close()
-            except (sqlite3.Error, OSError):
-                pass
+            except (sqlite3.Error, OSError) as exc:
+                logger.debug(f"Pool teardown connection close failed: {exc}")
         _all_active_conns.clear()
 
     # Wire vault_wal_checkpoint_on_close (EXT-6)

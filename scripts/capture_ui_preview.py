@@ -38,9 +38,11 @@ def capture_preview(output_path: str = "assets/dashboard_preview.png") -> bool:
 
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
 
+    captured = [False]
     def _do_grab():
         pixmap = window.grab()
         success = pixmap.save(output_path)
+        captured[0] = bool(success)
         if success:
             print(f"Screenshot successfully saved to {output_path}")
         else:
@@ -50,7 +52,7 @@ def capture_preview(output_path: str = "assets/dashboard_preview.png") -> bool:
 
     QTimer.singleShot(600, _do_grab)
     app.exec()
-    return True
+    return captured[0]
 
 
 if __name__ == "__main__":

@@ -281,23 +281,28 @@ class AppHotkeysMixin:
         kc.start_keepalive("analyzing", 30000)
 
         def _do():
+            import html as _html
+            from html_sanitizer import escape_message_html
             try:
                 capture = ScreenCapture(save_dir=os.path.join(WORKSPACE_DIR, "data", "screenshots"))
                 filepath, window_title = capture.capture()
+                safe_title = _html.escape(str(window_title or ""))
+                safe_path = _html.escape(str(filepath or ""))
                 kc.log(f"Screen captured from '{window_title}' ({kc.elapsed}s)")
-                kc.update_chat(f"<b>✅ Screen captured from:</b> {window_title} <i>({kc.elapsed}s)</i><br>")
+                kc.update_chat(f"<b>✅ Screen captured from:</b> {safe_title} <i>({kc.elapsed}s)</i><br>")
 
                 kc.set_btn_text("🧠 Analyzing...")
                 kc.update_chat("<b>⏳ Analyzing screenshot with gemma-4-e2b...</b> <i>(this may take 60-120s)</i><br>")
 
                 vision = VisionAnalyzer()
                 analysis = vision.analyze(filepath, context=f"Window: {window_title}")
+                safe_analysis = escape_message_html(str(analysis or ""))
 
                 result = (
                     f"<b>📸 Screen Capture Complete</b> <i>({kc.elapsed}s total)</i><br>"
-                    f"<b>Window:</b> {window_title}<br>"
-                    f"<b>Saved:</b> {filepath}<br><br>"
-                    f"{analysis}"
+                    f"<b>Window:</b> {safe_title}<br>"
+                    f"<b>Saved:</b> {safe_path}<br><br>"
+                    f"{safe_analysis}"
                 )
                 kc.log(f"Vision analysis complete ({kc.elapsed}s)")
                 kc.update_chat(result)
@@ -305,13 +310,14 @@ class AppHotkeysMixin:
             except Exception as e:  # noqa: BLE001
                 err = f"Screen capture failed after {kc.elapsed}s: {e}"
                 kc.log(err)
-                kc.update_chat(f"<b style='color:#EF4444;'>❌ {err}</b><br>")
+                kc.update_chat(f"<b style='color:#EF4444;'>❌ {_html.escape(err)}</b><br>")
             finally:
                 kc.done()
 
         threading.Thread(target=_do, daemon=True).start()
 
     def _action_ocr_file(self):
+        import html as _html
         filepath, _ = QFileDialog.getOpenFileName(
             self, "Select Image for OCR", WORKSPACE_DIR,
             "Images (*.png *.jpg *.jpeg *.bmp *.tiff *.gif)"
@@ -320,13 +326,15 @@ class AppHotkeysMixin:
             return
 
         from keepalive_helper import KeepaliveContext
+        safe_path = _html.escape(str(filepath))
+        safe_base = _html.escape(os.path.basename(filepath))
         kc = KeepaliveContext(
             button=getattr(self, 'btn_ocr', None),
             log_callback=self.log_to_audit,
             chat_callback=lambda html: self._append_chat(html),
         )
         kc.set_btn_text("📄 OCR Loading...")
-        kc.update_chat(f"<b>Running OCR on:</b> {os.path.basename(filepath)}<br>")
+        kc.update_chat(f"<b>Running OCR on:</b> {safe_base}<br>")
         kc.log("OCR loading image...")
         kc.start_keepalive("processing", 15000)
 
@@ -344,8 +352,8 @@ class AppHotkeysMixin:
                 if not text:
                     result = (
                         f"<b>🔍 OCR Complete</b> <i>({kc.elapsed}s)</i><br>"
-                        f"<b>File:</b> {filepath}<br>"
-                        f"<b>Result:</b> No text found in {os.path.basename(filepath)}"
+                        f"<b>File:</b> {safe_path}<br>"
+                        f"<b>Result:</b> No text found in {safe_base}"
                     )
                 else:
                     if len(text) > 2000:
@@ -354,9 +362,9 @@ class AppHotkeysMixin:
                         display_text = text
                     result = (
                         f"<b>🔍 OCR Complete</b> <i>({kc.elapsed}s)</i><br>"
-                        f"<b>File:</b> {filepath}<br>"
+                        f"<b>File:</b> {safe_path}<br>"
                         f"<b>Extracted text ({len(text)} chars):</b><br>"
-                        f"<pre style='white-space:pre-wrap;'>{display_text}</pre>"
+                        f"<pre style='white-space:pre-wrap;'>{_html.escape(display_text)}</pre>"
                     )
 
                 kc.log(f"OCR complete ({kc.elapsed}s)")
@@ -365,7 +373,7 @@ class AppHotkeysMixin:
             except ImportError:
                 err = f"OCR deps missing after {kc.elapsed}s. Run: pip install Pillow pytesseract"
                 kc.log(err)
-                kc.update_chat(f"<b style='color:#EF4444;'>❌ {err}</b><br>")
+                kc.update_chat(f"<b style='color:#EF4444;'>❌ {_html.escape(err)}</b><br>")
             except (RuntimeError, OSError, ValueError) as e:
                 msg = str(e)
                 if "tesseract" in msg.lower():
@@ -373,7 +381,7 @@ class AppHotkeysMixin:
                 else:
                     err = f"OCR failed after {kc.elapsed}s: {e}"
                 kc.log(err)
-                kc.update_chat(f"<b style='color:#EF4444;'>❌ {err}</b><br>")
+                kc.update_chat(f"<b style='color:#EF4444;'>❌ {_html.escape(err)}</b><br>")
             finally:
                 kc.done()
 

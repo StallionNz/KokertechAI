@@ -27,10 +27,11 @@ MAX_ROWS = 5000
 
 def execute(intent_json):
     raw_path = intent_json.get("path")
-    if not raw_path:
+    if not raw_path or not str(raw_path).strip():
         return "❌ Missing 'path' parameter."
 
-    full_path = os.path.realpath(os.path.abspath(os.path.join(WORKSPACE_DIR, raw_path.lstrip("\\/"))))
+    clean_path = str(raw_path).strip().lstrip("\\/")
+    full_path = os.path.realpath(os.path.abspath(os.path.join(WORKSPACE_DIR, clean_path)))
 
     if not is_within_workspace(full_path, WORKSPACE_DIR):
         return "❌ Security Exception: Target path is outside the workspace."
@@ -39,6 +40,8 @@ def execute(intent_json):
 
     if not os.path.exists(full_path):
         return f"❌ File not found: {full_path}"
+    if os.path.isdir(full_path):
+        return f"❌ Target path is a directory, not a spreadsheet file: {full_path}"
 
     try:
         file_size = os.path.getsize(full_path)
@@ -58,7 +61,7 @@ def execute(intent_json):
         except (ValueError, TypeError):
             row_limit = MAX_ROWS
 
-        if full_path.endswith('.csv'):
+        if full_path.lower().endswith('.csv'):
             df = pd.read_csv(full_path, nrows=row_limit)
         else:
             df = pd.read_excel(full_path, nrows=row_limit)

@@ -140,12 +140,14 @@ class VoiceOutput:
                 wf.setframerate(22050)
                 for chunk in chunks:
                     wf.writeframes(chunk.audio_int16_bytes)
-            if os.path.getsize(wav_path) > 0:
+            if os.path.isfile(wav_path) and os.path.getsize(wav_path) > 0:
                 _play_wav_file(wav_path)
         finally:
             try:
-                os.remove(wav_path)
+                if os.path.exists(wav_path):
+                    os.remove(wav_path)
             except OSError:
+                # intentional: temp wav cleanup
                 pass
 
     # ── Windows SAPI fallback ───────────────────────────────────────
@@ -362,6 +364,8 @@ class VisionAnalyzer:
 
         prompt = prompt or context or "Describe this image."
         provider = get_provider(self.provider_name) if self.provider_name else get_provider()
+        if not provider:
+            return "Error: AI provider not available"
         messages = [{
             "role": "user",
             "content": [
@@ -369,11 +373,15 @@ class VisionAnalyzer:
                 {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
             ],
         }]
-        result = provider.chat_completion(
-            messages=messages, model=self.model_name, max_tokens=max_tokens,
-        )
-        if isinstance(result, dict):
-            if result.get("error"):
-                return result["error"]
-            return result.get("content", "")
-        return str(result)
+        try:
+            result = provider.chat_completion(
+                messages=messages, model=self.model_name, max_tokens=max_tokens,
+            )
+            if isinstance(result, dict):
+                if result.get("error"):
+                    return str(result["error"])
+                return str(result.get("content") or "")
+            return str(result)
+        except Exception as exc:  # noqa: BLE001 — vision query failure returned as error string
+            logger.warning("Copilot vision analysis failed", exc_info=True)
+            return f"Error: {exc}"

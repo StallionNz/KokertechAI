@@ -56,12 +56,17 @@ def is_crewai_available():
 
 
 def _get_llm():
-    """Return a ChatOpenAI instance, or None if langchain_openai is unavailable."""
+    """Return a local loopback ChatOpenAI instance, or None if langchain_openai is unavailable."""
     if _langchain_mod is None:
         return None
     try:
+        from config import CONFIG
+        port = int(CONFIG.get("api_port", 8080) or 8080)
+        model_name = str(CONFIG.get("model_name") or "local-model")
         return _langchain_mod.ChatOpenAI(
-            model="gpt-4",
+            model=model_name,
+            base_url=f"http://127.0.0.1:{port}/v1",
+            api_key="local",
             temperature=0.2,
             max_tokens=2000,
         )

@@ -50,6 +50,39 @@ BT = "```"  # code fence
 BREAK_PATTERNS = [". ", ", ", " "]
 
 # ---------------------------------------------------------------------------
+# Protection helper — skip code fences and YAML frontmatter
+# ---------------------------------------------------------------------------
+
+def _protected_line_indices(lines: list[str]) -> set[int]:
+    """Return set of line indices that are inside code fences or YAML frontmatter."""
+    protected = set()
+    in_fence = False
+    fence_char = ""
+
+    start_idx = 0
+    if lines and lines[0].strip() == "---":
+        protected.add(0)
+        for i in range(1, len(lines)):
+            protected.add(i)
+            if lines[i].strip() == "---":
+                start_idx = i + 1
+                break
+
+    for i in range(start_idx, len(lines)):
+        line = lines[i].strip()
+        if not in_fence:
+            if line.startswith("```") or line.startswith("~~~"):
+                in_fence = True
+                fence_char = line[:3]
+                protected.add(i)
+        else:
+            protected.add(i)
+            if line.startswith(fence_char):
+                in_fence = False
+                fence_char = ""
+    return protected
+
+# ---------------------------------------------------------------------------
 # Fix functions — each takes a string, returns (new_string, changed: bool)
 # ---------------------------------------------------------------------------
 
@@ -57,11 +90,12 @@ BREAK_PATTERNS = [". ", ", ", " "]
 def fix_md003(text: str) -> tuple[str, bool]:
     """Convert setext headings (===, ---) to ATX style (MD003 heading-style)."""
     lines = text.split(NL)
+    protected = _protected_line_indices(lines)
     out = []
     changed = False
     i = 0
     while i < len(lines):
-        if i + 1 < len(lines):
+        if i not in protected and i + 1 < len(lines) and (i + 1) not in protected:
             n = lines[i + 1].strip()
             if n and len(n) >= 3 and (all(c == "=" for c in n) or all(c == "-" for c in n)):
                 if lines[i].strip() and not lines[i].lstrip().startswith("#"):
@@ -80,9 +114,13 @@ def fix_md003(text: str) -> tuple[str, bool]:
 def fix_md004(text: str) -> tuple[str, bool]:
     """Normalize unordered list markers (* / +) to - (MD004 ul-style)."""
     lines = text.split(NL)
+    protected = _protected_line_indices(lines)
     out: list[str] = []
     changed = False
-    for line in lines:
+    for i, line in enumerate(lines):
+        if i in protected:
+            out.append(line)
+            continue
         s = line.lstrip()
         marker = ""
         if s.startswith("* "):
@@ -164,9 +202,13 @@ def fix_md012(text: str) -> tuple[str, bool]:
 def fix_md018(text: str) -> tuple[str, bool]:
     """Add space after '#' in ATX headings (MD018 no-missing-space-atx)."""
     lines = text.split(NL)
+    protected = _protected_line_indices(lines)
     out = []
     changed = False
-    for line in lines:
+    for idx, line in enumerate(lines):
+        if idx in protected:
+            out.append(line)
+            continue
         s = line.lstrip()
         if s.startswith("#") and not s.startswith("#!"):
             i = 0
@@ -184,9 +226,13 @@ def fix_md018(text: str) -> tuple[str, bool]:
 def fix_md022(text: str) -> tuple[str, bool]:
     """Add blank lines around headings (MD022 blanks-around-headings)."""
     lines = text.split(NL)
+    protected = _protected_line_indices(lines)
     out: list[str] = []
     changed = False
     for i, line in enumerate(lines):
+        if i in protected:
+            out.append(line)
+            continue
         s = line.strip()
         is_heading = bool(s) and s[0] == "#" and not s.startswith("#!") and (
             len(s) == 1 or s[1] == " "
@@ -211,12 +257,15 @@ def fix_md025(text: str) -> tuple[str, bool]:
     duplicate H1 is not the file's first heading.
     """
     lines = text.split(NL)
+    protected = _protected_line_indices(lines)
     out = []
     first_h1_seen = False
     file_has_h1 = False
     changed = False
     # First pass: check if file has an H1
-    for line in lines:
+    for idx, line in enumerate(lines):
+        if idx in protected:
+            continue
         s = line.lstrip()
         if s.startswith("# ") and not s.startswith("## "):
             file_has_h1 = True
@@ -224,7 +273,10 @@ def fix_md025(text: str) -> tuple[str, bool]:
     if not file_has_h1:
         return text, False
     # Second pass: promote 2nd+ H1 to H2
-    for line in lines:
+    for idx, line in enumerate(lines):
+        if idx in protected:
+            out.append(line)
+            continue
         s = line.lstrip()
         if s.startswith("# ") and not s.startswith("## "):
             if first_h1_seen:
@@ -244,9 +296,13 @@ def fix_md026(text: str) -> tuple[str, bool]:
     Preserves all other whitespace and content.
     """
     lines = text.split(NL)
+    protected = _protected_line_indices(lines)
     out = []
     changed = False
-    for line in lines:
+    for idx, line in enumerate(lines):
+        if idx in protected:
+            out.append(line)
+            continue
         s = line.rstrip()
         stripped = s.lstrip()
         if not stripped or stripped[0] != "#":
@@ -496,10 +552,14 @@ def fix_md036(text: str) -> tuple[str, bool]:
     deeper than its parent. A bare `**text**` with no parent becomes `## `.
     """
     lines = text.split(NL)
+    protected = _protected_line_indices(lines)
     out = []
     changed = False
     last_heading_level = 0  # 0 = before any heading (treat as H1 parent)
-    for line in lines:
+    for idx, line in enumerate(lines):
+        if idx in protected:
+            out.append(line)
+            continue
         s = line.strip()
         # Skip list items, tables, blockquotes
         if not s or s.startswith(("- ", "* ", "+ ", "1.", "2.", "3.", "4.", "5.", "6.", "7.", "8.", "9.", "0.", "|", ">")):

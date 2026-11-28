@@ -18,6 +18,44 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 
+def _norm_text(val: Any) -> str:
+    """Flatten str / multimodal list / None into plain text for export renderers."""
+    if isinstance(val, str):
+        return val
+    if isinstance(val, list):
+        parts = []
+        for p in val:
+            if isinstance(p, dict):
+                if p.get("type") == "text" or "text" in p:
+                    parts.append(str(p.get("text", "")))
+                elif p.get("type") == "image_url":
+                    parts.append("[image]")
+            elif isinstance(p, str):
+                parts.append(p)
+        return " ".join(s for s in parts if s)
+    if val is None:
+        return ""
+    return str(val)
+
+
+def _norm_tags(tags: Any) -> List[str]:
+    """Normalize tags from list, tuple, JSON array string, or scalar to list[str]."""
+    if isinstance(tags, str):
+        s = tags.strip()
+        if not s:
+            return []
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, list):
+                return [str(t) for t in parsed if t is not None]
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return [s]
+        return [s]
+    if isinstance(tags, (list, tuple)):
+        return [str(t) for t in tags if t is not None]
+    return []
+
+
 def render_html(
     data: List[Dict[str, Any]],
     title: str = "Chat History Export",
@@ -76,19 +114,19 @@ def render_html(
         for item in section.get("items", []):
             msg_type = item.get("type", "")
             role = item.get("role", "")
-            ts = html.escape(str(item.get("timestamp", "")), quote=True)
-            content = html.escape(str(item.get("content") or item.get("summary") or ""), quote=True)
-            importance = html.escape(str(item.get("importance", "")), quote=True)
-            tags = item.get("tags", [])
+            ts = html.escape(str(item.get("timestamp") or ""), quote=True)
+            content = html.escape(_norm_text(item.get("content") or item.get("summary") or ""), quote=True)
+            importance = html.escape(str(item.get("importance") if item.get("importance") is not None else ""), quote=True)
+            tags = _norm_tags(item.get("tags"))
             tags_str = (
-                " ".join(f'<span class="tag">{html.escape(str(t), quote=True)}</span>' for t in tags)
+                " ".join(f'<span class="tag">{html.escape(t, quote=True)}</span>' for t in tags)
                 if tags
                 else ""
             )
 
             if msg_type == "message":
                 emoji = "🤖" if role == "assistant" else "👤"
-                role_label = html.escape(role.upper() if role else "?", quote=True)
+                role_label = html.escape(str(role).upper() if role else "?", quote=True)
                 css_class = role if role in ("user", "assistant") else ""
                 html_parts.append(
                     f'<div class="message {css_class}">'
@@ -155,14 +193,15 @@ def render_markdown(
         for item in section.get("items", []):
             msg_type = item.get("type", "")
             role = item.get("role", "")
-            ts = item.get("timestamp", "")
-            content = item.get("content") or item.get("summary") or ""
-            importance = item.get("importance", "")
-            tags = item.get("tags", [])
+            ts = str(item.get("timestamp") or "")
+            content = _norm_text(item.get("content") or item.get("summary") or "")
+            importance = item.get("importance") if item.get("importance") is not None else ""
+            tags = _norm_tags(item.get("tags"))
 
             if msg_type == "message":
                 emoji = "🤖" if role == "assistant" else "👤"
-                lines.append(f"### {emoji} {role.upper()} — {ts}")
+                role_label = str(role).upper() if role else "?"
+                lines.append(f"### {emoji} {role_label} — {ts}")
                 lines.append("")
                 lines.append(content)
                 lines.append("")
@@ -235,12 +274,12 @@ def render_single_entry_markdown(
 
     msg_type = item.get("type", "")
     role = item.get("role", "")
-    ts = item.get("timestamp") or item.get("ts", "")
-    content = item.get("content") or item.get("summary") or ""
+    ts = str(item.get("timestamp") or item.get("ts") or "")
+    content = _norm_text(item.get("content") or item.get("summary") or "")
 
     title = "Chat History Entry"
     if msg_type == "message":
-        title = f"Message — {role.upper() if role else 'ROLE'}"
+        title = f"Message — {str(role).upper() if role else 'ROLE'}"
     elif msg_type == "episodic":
         title = "Episodic Summary"
     elif msg_type == "vault":
@@ -257,8 +296,8 @@ def render_single_entry_markdown(
         lines.append("")
 
     if msg_type == "episodic":
-        importance = item.get("importance", "")
-        tags = item.get("tags", [])
+        importance = item.get("importance") if item.get("importance") is not None else ""
+        tags = _norm_tags(item.get("tags"))
         tags_str = ", ".join(tags) if tags else "—"
         lines.append(f"- **Importance:** {importance}/10")
         lines.append(f"- **Tags:** {tags_str}")

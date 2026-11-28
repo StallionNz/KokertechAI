@@ -460,6 +460,9 @@ def _run_single_step(step: WorkflowStep) -> StepResult:
             factory.register(workspace_path)
             result = review_file(workspace_path, filepath)
             output = json.dumps(result.asdict()) if hasattr(result, 'asdict') else str(result)
+            if getattr(result, "status", "") == "error":
+                err_msg = getattr(result, "error_msg", "") or "code_review failed"
+                return StepResult(step_name=step.name, status="failed", error=err_msg, output=output)
             return StepResult(step_name=step.name, status="success", output=output)
 
         else:

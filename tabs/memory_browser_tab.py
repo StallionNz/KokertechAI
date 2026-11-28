@@ -258,19 +258,22 @@ class MemoryBrowserTabMixin:
                 self.episodic_table.setRowCount(len(episodes))
                 for row, ep in enumerate(episodes):
                     ep_id = ep.get("id", "?")
-                    ts = ep.get("timestamp", "")
-                    summary = ep.get("summary", "")
-                    importance = ep.get("importance_score", 5)
-                    tags_raw = ep.get("tags", "[]")
-                    session_id = ep.get("session_id", "")
+                    ts = ep.get("timestamp") or ""
+                    summary = ep.get("summary") or ""
+                    imp_val = ep.get("importance_score")
+                    importance = 5 if imp_val is None else imp_val
+                    tags_raw = ep.get("tags") or "[]"
+                    session_id = ep.get("session_id") or ""
                     if isinstance(tags_raw, str):
                         try:
                             tags = json.loads(tags_raw)
                         except (json.JSONDecodeError, TypeError):
                             tags = []
+                    elif isinstance(tags_raw, (list, tuple)):
+                        tags = list(tags_raw)
                     else:
-                        tags = tags_raw or []
-                    tags_str = ", ".join(t[:15] for t in tags[:3])
+                        tags = [str(tags_raw)] if tags_raw else []
+                    tags_str = ", ".join(str(t)[:15] for t in tags[:3])
 
                     self.episodic_table.setItem(row, 0, QTableWidgetItem(str(ep_id)))
                     self.episodic_table.setItem(row, 1, QTableWidgetItem(ts or ""))
@@ -293,7 +296,7 @@ class MemoryBrowserTabMixin:
                             "timestamp": ts,
                         }
                     )
-        except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
+        except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError) as e:
             self.episodic_table.setRowCount(1)
             self.episodic_table.setItem(0, 0, QTableWidgetItem(f"Error: {e}"))
         finally:
@@ -312,11 +315,12 @@ class MemoryBrowserTabMixin:
                 for row, r in enumerate(memories):
                     self.core_table.setItem(row, 0, QTableWidgetItem(str(r["id"])))
                     self.core_table.setItem(row, 1, QTableWidgetItem((r.get("timestamp") or "")))
-                    content = r.get("content", "")
+                    content = r.get("content") or ""
                     preview = content[:120] + ("..." if len(content) > 120 else "")
                     self.core_table.setItem(row, 2, QTableWidgetItem(preview))
                     self.core_table.setItem(row, 3, QTableWidgetItem(r.get("node_type") or "fact"))
-                    self.core_table.setItem(row, 4, QTableWidgetItem(str(r.get("importance_score") or 5)))
+                    imp_core = r.get("importance_score")
+                    self.core_table.setItem(row, 4, QTableWidgetItem(str(5 if imp_core is None else imp_core)))
 
                     self.core_table.item(row, 0).setData(
                         Qt.ItemDataRole.UserRole,
@@ -325,12 +329,12 @@ class MemoryBrowserTabMixin:
                             "source": "core",
                             "full_content": content,
                             "node_type": r.get("node_type"),
-                            "importance": r.get("importance_score") or 5,
+                            "importance": 5 if imp_core is None else imp_core,
                             "tags": r.get("tags"),
                             "timestamp": r.get("timestamp"),
                         }
                     )
-        except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
+        except (sqlite3.Error, OSError, ValueError, RuntimeError, TypeError) as e:
             self.core_table.setRowCount(1)
             self.core_table.setItem(0, 0, QTableWidgetItem(f"Error: {e}"))
         finally:

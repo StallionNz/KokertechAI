@@ -247,16 +247,16 @@ def _strip_dangerous_tags_content(html):
         String with dangerous tag blocks removed.
     """
     for tag in DANGEROUS_TAGS_WITH_CONTENT:
-        # Case-insensitive, handles attributes inside opening tag
+        # Case-insensitive, handles attributes inside opening tag with tag-name boundary
         html = re.sub(
-            rf"<{tag}[^>]*>.*?</{tag}>",
+            rf"<{tag}(?=\s|>|/|$)[^>]*>.*?</{tag}\s*>",
             "",
             html,
             flags=re.IGNORECASE | re.DOTALL,
         )
         # Also handle self-closing variants
         html = re.sub(
-            rf"<{tag}[^>]*/>",
+            rf"<{tag}(?=\s|/)[^>]*/>",
             "",
             html,
             flags=re.IGNORECASE,
@@ -280,7 +280,7 @@ def _strip_dangerous_tags(html):
     """
     for tag in DANGEROUS_TAGS_STRIP_TAG_ONLY:
         html = re.sub(
-            rf"</?{tag}[^>]*>",
+            rf"</?{tag}(?=\s|>|/|$)[^>]*>",
             "",
             html,
             flags=re.IGNORECASE,

@@ -102,7 +102,18 @@ def _auto_resume(context: dict):
             from cli.formatting import console
             console.print(f"[system]Found previous session '{last.get('name')}' ({len(last['chat_history'])} messages). Resuming...[/system]")
             context["session_name"] = last.get("name", "default")
-            context["chat_history"] = list(last.get("chat_history", []))
+            resumed = list(last.get("chat_history", []))
+            context["chat_history"] = resumed
+            ctrl = context.get("_controller")
+            if ctrl is not None:
+                lock = getattr(ctrl, "_lock", None)
+                if lock is not None:
+                    with lock:
+                        ctrl.history = list(resumed)
+                        if hasattr(ctrl, "_history_svc"):
+                            ctrl._history_svc.history = ctrl.history
+                else:
+                    ctrl.history = list(resumed)
     except Exception as e:  # noqa: BLE001 — auto-resume read fallback (logged)
         logger.debug(f"Auto-resume skipped: {e}")
 
@@ -145,7 +156,12 @@ def _process_with_controller(controller, text: str, context: dict):
                 print_thinking(msg)
 
         res = controller.process_input(text, agent_type="Executive", log_callback=log_cb)
-        reply = res.get("final", "")
+        if isinstance(res, dict) and res.get("error") and not res.get("final"):
+            if context.get("chat_history") and context["chat_history"][-1].get("role") == "user":
+                context["chat_history"].pop()
+            print_error(str(res["error"]))
+            return
+        reply = res.get("final", "") if isinstance(res, dict) else str(res or "")
         context["chat_history"].append({"role": "assistant", "content": reply})
         print_response(reply)
 

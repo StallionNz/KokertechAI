@@ -114,7 +114,9 @@ def compare_models(provider_name: str, model_names: list, timeout: int = 60):
         bench["provider"] = provider_name
         results.append(bench)
 
-    results.sort(key=lambda r: (-r.get("ok", False), -r.get("tokens_per_second", 0)))
+    results.sort(
+        key=lambda r: (-1 if r.get("ok") else 0, -float(r.get("tokens_per_second") or 0.0))
+    )
     return results
 
 
@@ -156,11 +158,13 @@ def log_benchmark_result(result: dict):
 
     Uses auto_logger.journal_event to persist the result.
     """
+    if not isinstance(result, dict):
+        return
     try:
         from auto_logger import journal_event
         model = result.get("model", "unknown")
         tps = result.get("tokens_per_second", 0)
         summary = f"{model}: {tps} tok/s"
         journal_event("benchmark", summary, data=result)
-    except ImportError:
-        pass
+    except (ImportError, OSError, ValueError, RuntimeError) as e:
+        logger.debug(f"Benchmark event logging failed: {e}")

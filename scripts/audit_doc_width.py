@@ -55,6 +55,8 @@ def _load_sections():
     lines = text.splitlines()
     h2_re = re.compile(r"^## (\d+)\. ")
     sections = [[i, l] for i, l in enumerate(lines) if h2_re.match(l)]
+    if not sections:
+        return [], lines
     for k in range(len(sections) - 1):
         sections[k].append(sections[k + 1][0])
     sections[-1].append(len(lines))
@@ -132,7 +134,7 @@ def find_dead_code_after_return(file_path=SETTINGS_TAB_PY):
     already returned `group` so anything below is unreachable."""
     if not file_path.exists():
         return []
-    text = file_path.read_text(encoding="utf-8")
+    text = _filter_intentional_duplicates(file_path.read_text(encoding="utf-8"))
     out = []
     for name, body_lines in _walk_create_group_methods(text):
         try:
@@ -161,7 +163,7 @@ def find_unreachable_group_setlayout(file_path=SETTINGS_TAB_PY):
     `_create_*_group` methods without manual whitelist maintenance."""
     if not file_path.exists():
         return []
-    text = file_path.read_text(encoding="utf-8")
+    text = _filter_intentional_duplicates(file_path.read_text(encoding="utf-8"))
     out = []
     for m in UNREACHABLE_SETLAYOUT_RE.finditer(text):
         group_name = m.group(1)
@@ -181,7 +183,7 @@ def find_duplicate_persona_rebuilds(file_path=SETTINGS_TAB_PY):
     candidate is reported with line number + distance to the previous."""
     if not file_path.exists():
         return []
-    text = file_path.read_text(encoding="utf-8")
+    text = _filter_intentional_duplicates(file_path.read_text(encoding="utf-8"))
     out = []
     needle = PERSONA_ADD_ITEMS_NEEDLE
     last_pos = None

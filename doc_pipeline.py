@@ -109,7 +109,12 @@ def _classify_file(filepath: str) -> str:
         - ``"skip"``  — Binary or unsupported format (skipped)
     """
     base_lower = os.path.basename(filepath).lower()
-    if base_lower in (".env", "app_settings.json") or base_lower.startswith(".env."):
+    from config import is_secret_workspace_path
+    if (
+        base_lower in (".env", "app_settings.json", "user_identity.json")
+        or base_lower.startswith(".env.")
+        or is_secret_workspace_path(filepath, WORKSPACE_DIR)
+    ):
         return "skip"
     _, ext = os.path.splitext(filepath)
     ext = ext.lower()

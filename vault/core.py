@@ -211,8 +211,14 @@ def _encode_embedding(emb) -> bytes:
     Saves ~91% vs the legacy JSON-text format (384 dims: 768 bytes binary
     vs ~8.4 KB JSON text, measured on production).
     """
-    arr = np.asarray(emb, dtype=np.float16)
-    return arr.tobytes()
+    arr32 = np.asarray(emb, dtype=np.float32)
+    if arr32.size > 0:
+        if not np.all(np.isfinite(arr32)):
+            arr32 = np.nan_to_num(arr32, nan=0.0, posinf=65504.0, neginf=-65504.0)
+        if float(np.max(np.abs(arr32))) > 65504.0:
+            norm = float(np.linalg.norm(arr32))
+            arr32 = arr32 / norm if norm > 0.0 else np.clip(arr32, -65504.0, 65504.0)
+    return arr32.astype(np.float16).tobytes()
 
 
 def _decode_embedding(raw):
@@ -366,7 +372,7 @@ def _append_batch_to_vector_cache(pairs: list[tuple[int, Optional[bytes]]]) -> b
             _invalidate_vector_cache()
             return False
         emb = _decode_embedding(embedding_blob)
-        if emb is None or emb.ndim != 1 or emb.shape[0] != _EMBEDDING_DIM:
+        if emb is None or emb.ndim != 1 or emb.shape[0] != _EMBEDDING_DIM or not np.all(np.isfinite(emb)):
             _invalidate_vector_cache()
             return False
         norm = float(np.linalg.norm(emb))
@@ -463,7 +469,7 @@ def _get_vector_matrix():
         emb = _decode_embedding(r["embedding"])
         if emb is None:
             continue
-        if emb.ndim == 1 and emb.shape[0] == _EMBEDDING_DIM:
+        if emb.ndim == 1 and emb.shape[0] == _EMBEDDING_DIM and np.all(np.isfinite(emb)):
             ids.append(r["id"])
             vecs.append(emb)
         else:

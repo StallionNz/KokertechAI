@@ -54,11 +54,16 @@ class PluginStoreTabMixin:
         pr = self._ps_get_registry()
         if not pr:
             return []
-        potential_deps = CORE_PLUGIN_DEPENDENCIES.get(cmd, [])
+        cmd_norm = str(cmd).strip().lower()
+        alias_map = {"mcp_connect": "mcp_client"}
+        cmd_norm = alias_map.get(cmd_norm, cmd_norm)
+
+        potential_deps = [d.lower() for d in CORE_PLUGIN_DEPENDENCIES.get(cmd_norm, [])]
         active_deps = []
-        for dep in potential_deps:
-            if dep in pr.plugins and pr.is_enabled(dep):
-                active_deps.append(dep)
+        for p_cmd in pr.plugins.keys():
+            p_lower = str(p_cmd).strip().lower()
+            if p_lower in potential_deps and pr.is_enabled(p_cmd):
+                active_deps.append(p_cmd)
         return active_deps
 
     @property
@@ -297,75 +302,79 @@ class PluginStoreTabMixin:
         else:
             self._ps_sort_health_btn.setText("Sort by Health")
 
-        self._ps_table.setRowCount(len(plugins))
+        try:
+            self._ps_table.setRowCount(len(plugins))
 
-        enabled_count = 0
-        total_errors = 0
+            enabled_count = 0
+            total_errors = 0
 
-        for i, p in enumerate(plugins):
-            self._ps_table.setItem(i, 0, QTableWidgetItem(p["name"]))
-            self._ps_table.setItem(i, 1, QTableWidgetItem(p["command"]))
+            for i, p in enumerate(plugins):
+                self._ps_table.setItem(i, 0, QTableWidgetItem(p["name"]))
+                self._ps_table.setItem(i, 1, QTableWidgetItem(p["command"]))
 
-            ver_item = QTableWidgetItem(p["version"])
-            ver_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self._ps_table.setItem(i, 2, ver_item)
+                ver_item = QTableWidgetItem(p["version"])
+                ver_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self._ps_table.setItem(i, 2, ver_item)
 
-            tags_str = ", ".join(p["tags"][:3])
-            tags_extra = len(p["tags"]) - 3
-            if tags_extra > 0:
-                tags_str += f" (+{tags_extra})"
-            self._ps_table.setItem(i, 3, QTableWidgetItem(tags_str))
+                tags_str = ", ".join(p["tags"][:3])
+                tags_extra = len(p["tags"]) - 3
+                if tags_extra > 0:
+                    tags_str += f" (+{tags_extra})"
+                self._ps_table.setItem(i, 3, QTableWidgetItem(tags_str))
 
-            # Status column
-            if p["enabled"]:
-                enabled_count += 1
-                status_item = QTableWidgetItem("✅ Enabled")
-                status_item.setForeground(Qt.GlobalColor.green)
-            else:
-                status_item = QTableWidgetItem("⏸️ Disabled")
-                status_item.setForeground(Qt.GlobalColor.gray)
-            self._ps_table.setItem(i, 4, status_item)
+                # Status column
+                if p["enabled"]:
+                    enabled_count += 1
+                    status_item = QTableWidgetItem("✅ Enabled")
+                    status_item.setForeground(Qt.GlobalColor.green)
+                else:
+                    status_item = QTableWidgetItem("⏸️ Disabled")
+                    status_item.setForeground(Qt.GlobalColor.gray)
+                self._ps_table.setItem(i, 4, status_item)
 
-            # Error count column
-            err_count = p["error_count"]
-            total_errors += err_count
-            err_item = QTableWidgetItem(str(err_count) if err_count > 0 else "—")
-            if err_count > 0:
-                err_item.setForeground(Qt.GlobalColor.red)
-            else:
-                err_item.setForeground(Qt.GlobalColor.green)
-            self._ps_table.setItem(i, 5, err_item)
+                # Error count column
+                err_count = p["error_count"]
+                total_errors += err_count
+                err_item = QTableWidgetItem(str(err_count) if err_count > 0 else "—")
+                if err_count > 0:
+                    err_item.setForeground(Qt.GlobalColor.red)
+                else:
+                    err_item.setForeground(Qt.GlobalColor.green)
+                self._ps_table.setItem(i, 5, err_item)
 
-            # Health score column
-            health = p.get("health", {})
-            h_label = health.get("status_label", "⚪ Unknown")
-            score_text = _format_health_score(health.get("score"))
-            if score_text != "?":
-                h_label += f" ({score_text})"
-            health_item = QTableWidgetItem(h_label)
-            h_status = health.get("status", "unknown")
-            if h_status == "healthy":
-                health_item.setForeground(Qt.GlobalColor.green)
-            elif h_status == "degraded":
-                health_item.setForeground(Qt.GlobalColor.yellow)
-            elif h_status == "unhealthy":
-                health_item.setForeground(Qt.GlobalColor.red)
-            else:
-                health_item.setForeground(Qt.GlobalColor.gray)
-            self._ps_table.setItem(i, 6, health_item)
+                # Health score column
+                health = p.get("health", {})
+                h_label = health.get("status_label", "⚪ Unknown")
+                score_text = _format_health_score(health.get("score"))
+                if score_text != "?":
+                    h_label += f" ({score_text})"
+                health_item = QTableWidgetItem(h_label)
+                h_status = health.get("status", "unknown")
+                if h_status == "healthy":
+                    health_item.setForeground(Qt.GlobalColor.green)
+                elif h_status == "degraded":
+                    health_item.setForeground(Qt.GlobalColor.yellow)
+                elif h_status == "unhealthy":
+                    health_item.setForeground(Qt.GlobalColor.red)
+                else:
+                    health_item.setForeground(Qt.GlobalColor.gray)
+                self._ps_table.setItem(i, 6, health_item)
 
-            # Store full plugin data for detail view
-            self._ps_table.item(i, 0).setData(
-                Qt.ItemDataRole.UserRole, p
+                # Store full plugin data for detail view
+                self._ps_table.item(i, 0).setData(
+                    Qt.ItemDataRole.UserRole, p
+                )
+
+            # Update stats
+            total = len(plugins)
+            disabled = total - enabled_count
+            self._ps_stats_label.setText(
+                f"Total: {total} | Enabled: {enabled_count} | "
+                f"Disabled: {disabled} | Errors: {total_errors}"
             )
-
-        # Update stats
-        total = len(plugins)
-        disabled = total - enabled_count
-        self._ps_stats_label.setText(
-            f"Total: {total} | Enabled: {enabled_count} | "
-            f"Disabled: {disabled} | Errors: {total_errors}"
-        )
+        except RuntimeError:
+            # intentional: widget destroyed during table refresh
+            pass
 
     # ── Selection ──────────────────────────────────────────────────
 

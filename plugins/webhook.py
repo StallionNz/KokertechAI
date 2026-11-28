@@ -174,6 +174,8 @@ def _register_route(app, cmd, plugin_fn):
 
         try:
             result = pr.execute_command({**payload, "action": cmd})
+            if plugin_registry.result_indicates_failure(result):
+                return jsonify({"ok": False, "command": cmd, "error": str(result)}), 500
             return jsonify({"ok": True, "command": cmd, "result": _coerce_json_result(result)})
         except (OSError, ValueError, RuntimeError, TypeError, KeyError) as e:
             logger.error(f"Webhook /webhook/{cmd} execution failed: {e}")
@@ -230,7 +232,7 @@ def execute(intent_json):
     Returns:
         str: Result of the triggered plugin, or error description.
     """
-    target = intent_json.get("target", "").upper().strip()
+    target = str(intent_json.get("target") or "").upper().strip()
     payload = intent_json.get("payload", {})
 
     if not target:
@@ -258,6 +260,8 @@ def execute(intent_json):
 
     try:
         result = pr.execute_command({**payload, "action": target})
+        if plugin_registry.result_indicates_failure(result):
+            return f"❌ Webhook target '{target}' failed: {result}"
         logger.info(f"WEBHOOK -> {target}: executed via AI command")
         return f"✅ Webhook triggered '{target}': {result}"
     except (OSError, ValueError, RuntimeError, TypeError, KeyError) as e:
@@ -336,6 +340,11 @@ def register_fastapi(fastapi_app):
 
                     try:
                         res = pr.execute_command({**payload, "action": command_name})
+                        if plugin_registry.result_indicates_failure(res):
+                            return JSONResponse(
+                                {"ok": False, "command": command_name, "error": str(res)},
+                                status_code=500,
+                            )
                         return JSONResponse({"ok": True, "command": command_name, "result": _coerce_json_result(res)})
                     except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
                         logger.error(f"Webhook /webhook/{command_name} execution failed: {exc}")

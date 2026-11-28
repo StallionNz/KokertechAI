@@ -905,9 +905,9 @@ def decompile_body(code_obj, indent=4, insts=None, is_class_body=False):  # noqa
         # ── Assignment: subscript ──
         if op == 'STORE_SUBSCR':
             if len(expr_stack) >= 3:
-                val = expr_stack.pop()
                 key = expr_stack.pop()
                 obj = expr_stack.pop()
+                val = expr_stack.pop()
                 lines.append(f'{prefix}{obj}[{key}] = {val}')
             i += 1
             continue
@@ -1729,7 +1729,20 @@ def main():
     args = parser.parse_args()
 
     pyc = args.pyc_path
-    out = args.output_path or pyc.replace(".cpython-312.pyc", ".py").replace("__pycache__/", "")
+    pyc_p = pathlib.Path(pyc)
+    if args.output_path:
+        out = args.output_path
+    else:
+        stem = pyc_p.stem
+        # Strip .cpython-XYZ if present
+        stem = re.sub(r"\.cpython-\d+", "", stem)
+        parent = pyc_p.parent
+        if parent.name == "__pycache__":
+            parent = parent.parent
+        out_p = parent / f"{stem}.py"
+        out = str(out_p)
+    if pathlib.Path(out).resolve() == pyc_p.resolve():
+        raise ValueError(f"Output path cannot overwrite input .pyc file: {out}")
     skip_props = args.skip_properties
 
     code = load_code(pyc)

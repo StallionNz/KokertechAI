@@ -11,6 +11,22 @@ from time_utils import local_stamp_from_epoch, local_stamp_str
 
 logger = logging.getLogger(__name__)
 
+def _content_text(val) -> str:
+    """Normalize message content to plain text across strings and multimodal lists."""
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val
+    if isinstance(val, list):
+        parts = []
+        for item in val:
+            if isinstance(item, dict):
+                parts.append(str(item.get("text", "")))
+            else:
+                parts.append(str(item))
+        return " ".join(parts)
+    return str(val)
+
 SESSIONS_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), ".sessions")
 ARCHIVE_DIR = os.path.join(SESSIONS_DIR, "archive")
 BACKUP_DIR = os.path.join(SESSIONS_DIR, "backups")
@@ -155,13 +171,14 @@ def save_session(name: str, chat_history: list, context_summary: str = "",
     safe = _safe_name(name)
     path = os.path.join(SESSIONS_DIR, f"{safe}.json")
 
+    existing = None
     existing_tags = []
     existing_notes = ""
     if os.path.isfile(path):
         existing = _read_session_file(path)
         if existing:
-            existing_tags = existing.get("tags", [])
-            existing_notes = existing.get("notes", "")
+            existing_tags = existing.get("tags") or []
+            existing_notes = existing.get("notes") or ""
 
     merged_tags = list(set((tags or []) + existing_tags))
     merged_notes = f"{existing_notes}\n{notes}".strip() if notes else existing_notes
@@ -171,10 +188,10 @@ def save_session(name: str, chat_history: list, context_summary: str = "",
         "context_summary": context_summary,
         "message_count": len(chat_history),
         "tags": merged_tags, "notes": merged_notes,
-        "favorite": (existing or {}).get("favorite", False) if os.path.isfile(path) else False,
+        "favorite": (existing or {}).get("favorite", False) if existing else False,
         "parent_session": parent_session,
         "duration_minutes": round(duration_minutes, 1),
-        "word_count": sum(len(m.get("content", "").split()) for m in chat_history),
+        "word_count": sum(len(_content_text(m.get("content", "")).split()) for m in chat_history if isinstance(m, dict)),
         "config_overrides": config_overrides or {},
         "created": _get_mtime_or_now(path),
         "updated": local_stamp_str("%Y-%m-%d %H:%M:%S"),
@@ -208,14 +225,16 @@ def merge_session(base_name: str, merge_name: str) -> Optional[dict]:
     if base is None or merge is None:
         return None
     # Merge with dedup: skip messages from merge that already appear in base
-    base_content = {m.get("content", "") for m in base.get("chat_history", [])}
+    base_content = {_content_text(m.get("content", "")) for m in base.get("chat_history", []) if isinstance(m, dict)}
     for m in merge.get("chat_history", []):
-        if m.get("content", "") not in base_content:
+        if isinstance(m, dict) and _content_text(m.get("content", "")) not in base_content:
             base["chat_history"].append(m)
-            base_content.add(m.get("content", ""))
+            base_content.add(_content_text(m.get("content", "")))
     base["message_count"] = len(base["chat_history"])
     base["updated"] = local_stamp_str("%Y-%m-%d %H:%M:%S")
-    base["tags"] = list(set(base.get("tags", []) + merge.get("tags", [])))
+    base_tags = base.get("tags") or []
+    merge_tags = merge.get("tags") or []
+    base["tags"] = list(set(base_tags + merge_tags))
     return base
 
 
@@ -352,7 +371,7 @@ def search_sessions(term: str) -> list:
             continue
         # Full-text search all message content
         for msg in data.get("chat_history", []):
-            if term_lower in msg.get("content", "").lower():
+            if isinstance(msg, dict) and term_lower in _content_text(msg.get("content", "")).lower():
                 results.append(_session_summary(data, path))
                 break
     results.sort(key=lambda s: s.get("updated", ""), reverse=True)
@@ -588,7 +607,7 @@ def get_session_word_count(name: str) -> int:
     data = load_session(name)
     if data is None:
         return 0
-    return sum(len(m.get("content", "").split()) for m in data.get("chat_history", []))
+    return sum(len(_content_text(m.get("content", "")).split()) for m in data.get("chat_history", []) if isinstance(m, dict))
 
 
 # ── Session notes ──

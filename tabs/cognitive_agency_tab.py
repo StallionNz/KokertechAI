@@ -268,6 +268,7 @@ class CognitiveAgencyTabMixin:
     def _load_agency_data(self, db_path: str) -> dict:
         """Read the bias-ledger and growth-arc rows. No widget access: safe off-thread."""
         data = {"biases": [], "growths": [], "bias_error": None, "growth_error": None, "fatal_error": None}
+        conn = None
         try:
             conn = sqlite3.connect(db_path, timeout=15.0)
             cursor = conn.cursor()
@@ -281,10 +282,14 @@ class CognitiveAgencyTabMixin:
                 data["growths"] = cursor.fetchall()
             except sqlite3.OperationalError as e:
                 data["growth_error"] = str(e)
-            finally:
-                conn.close()
         except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
             data["fatal_error"] = str(e)
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
         return data
 
     def _render_agency_data(self, data: dict) -> None:
@@ -317,7 +322,10 @@ class CognitiveAgencyTabMixin:
             for ri, rd in enumerate(growths):
                 self.growth_table.setItem(ri, 0, QTableWidgetItem(str(rd[0])))
                 self.growth_table.setItem(ri, 1, QTableWidgetItem(str(rd[1])))
-                shift = float(rd[2])
+                try:
+                    shift = float(rd[2]) if rd[2] is not None else 0.0
+                except (ValueError, TypeError):
+                    shift = 0.0
                 shift_str = f"+{shift}%" if shift > 0 else f"{shift}%"
                 item = QTableWidgetItem(shift_str)
                 if shift > 0: item.setForeground(QColor("#10B981"))

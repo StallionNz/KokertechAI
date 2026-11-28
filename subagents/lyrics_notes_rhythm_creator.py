@@ -211,6 +211,8 @@ class LyricsNotesRhythmCreator(SubAgent):
             from ai_base import get_provider
             
             provider = get_provider(name=self._provider_name)
+            if provider is None:
+                return "Error: No AI provider available"
             messages = [
                 {"role": "system", "content": self._music_prompt},
                 {"role": "user", "content": task},

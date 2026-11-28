@@ -130,6 +130,16 @@ class SpeculativeDraftEngine:
         if not speculative_enabled or not target_draft or target_draft == target_verifier:
             _log("⚡ Single-pass inference (speculative drafting bypass)")
             provider = get_provider(name=resolved_verifier_provider)
+            if provider is None:
+                return {
+                    "final": "Error: verifier AI provider not available",
+                    "draft": "",
+                    "verified": False,
+                    "draft_model": target_draft,
+                    "verifier_model": target_verifier,
+                    "draft_provider": resolved_draft_provider,
+                    "verifier_provider": resolved_verifier_provider,
+                }
             messages = []
             if system_prompt:
                 messages.append({"role": "system", "content": system_prompt})
@@ -197,6 +207,16 @@ class SpeculativeDraftEngine:
         # If draft failed or returned empty, do single-pass on verifier
         if not draft_content.strip():
             provider = get_provider(name=resolved_verifier_provider)
+            if provider is None:
+                return {
+                    "final": "Error: verifier AI provider not available",
+                    "draft": "",
+                    "verified": False,
+                    "draft_model": target_draft,
+                    "verifier_model": target_verifier,
+                    "draft_provider": resolved_draft_provider,
+                    "verifier_provider": resolved_verifier_provider,
+                }
             messages = []
             if system_prompt:
                 messages.append({"role": "system", "content": system_prompt})

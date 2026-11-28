@@ -46,7 +46,8 @@ def _as_bool(val, default: bool = False) -> bool:
 
 def execute(intent_json):
     raw_path = intent_json.get("path") or intent_json.get("filename")
-    content = intent_json.get("content", "")
+    raw_content = intent_json.get("content", "")
+    content = "" if raw_content is None else str(raw_content)
     mode = str(intent_json.get("mode", "overwrite")).strip().lower()
     is_append = _as_bool(intent_json.get("append"), default=False) or mode == "append"
     raw_backup = intent_json.get("create_backup", intent_json.get("backup", True))
@@ -54,8 +55,6 @@ def execute(intent_json):
     
     if not raw_path or not str(raw_path).strip(): 
         return "❌ Missing 'path' parameter."
-    if not content and not is_append:
-        return "⚠️ Warning: 'content' parameter is empty. Writing a blank file."
     
     clean_path = str(raw_path).strip().lstrip("\\/")
     if not clean_path or clean_path == ".":

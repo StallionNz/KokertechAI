@@ -23,18 +23,24 @@ class WorkspaceIndexerWorker(QThread):
                 if self.isInterruptionRequested():
                     return
                 abs_path = os.path.join(WORKSPACE_DIR, item)
-                is_dir = os.path.isdir(abs_path)
-                mod_time = datetime.fromtimestamp(os.path.getmtime(abs_path), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-                typ_lbl = "Directory" if is_dir else "Document"
-                sub_items = []
-                if is_dir:
-                    for sub_item in os.listdir(abs_path):
-                        if self.isInterruptionRequested():
-                            return
-                        sub_abs_path = os.path.join(abs_path, sub_item)
-                        sub_mod = datetime.fromtimestamp(os.path.getmtime(sub_abs_path), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-                        sub_items.append([sub_item, "Directory" if os.path.isdir(sub_abs_path) else "Document", sub_mod])
-                results.append({"main": [item, typ_lbl, mod_time], "sub": sub_items})
+                try:
+                    is_dir = os.path.isdir(abs_path)
+                    mod_time = datetime.fromtimestamp(os.path.getmtime(abs_path), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                    typ_lbl = "Directory" if is_dir else "Document"
+                    sub_items = []
+                    if is_dir and not os.path.islink(abs_path):
+                        for sub_item in os.listdir(abs_path):
+                            if self.isInterruptionRequested():
+                                return
+                            sub_abs_path = os.path.join(abs_path, sub_item)
+                            try:
+                                sub_mod = datetime.fromtimestamp(os.path.getmtime(sub_abs_path), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                                sub_items.append([sub_item, "Directory" if os.path.isdir(sub_abs_path) else "Document", sub_mod])
+                            except OSError:
+                                continue
+                    results.append({"main": [item, typ_lbl, mod_time], "sub": sub_items})
+                except OSError:
+                    continue
         except OSError:
             pass
         if not self.isInterruptionRequested():
@@ -86,6 +92,11 @@ class WorkspaceTabMixin:
         prev_worker = getattr(self, "indexer_worker", None)
         if prev_worker is not None:
             try:
+                try:
+                    prev_worker.indexed_signal.disconnect()
+                except (TypeError, RuntimeError):
+                    # teardown guard: signal already disconnected or worker deleted
+                    pass
                 if prev_worker.isRunning():
                     prev_worker.requestInterruption()
                     prev_worker.quit()
@@ -102,8 +113,12 @@ class WorkspaceTabMixin:
         self.indexer_worker.start()
 
     def populate_workspace_tree(self, results):
-        self.workspace_root_item.setText(1, "Workspace Boundary")
-        for item_data in results:
-            child_item = QTreeWidgetItem(self.workspace_root_item, item_data["main"])
-            for sub_data in item_data["sub"]:
-                QTreeWidgetItem(child_item, sub_data)
+        try:
+            self.workspace_root_item.setText(1, "Workspace Boundary")
+            for item_data in results:
+                child_item = QTreeWidgetItem(self.workspace_root_item, item_data["main"])
+                for sub_data in item_data["sub"]:
+                    QTreeWidgetItem(child_item, sub_data)
+        except RuntimeError:
+            # intentional: workspace tree destroyed before index finished
+            pass

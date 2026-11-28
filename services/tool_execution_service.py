@@ -145,6 +145,9 @@ class CommandPolicyGuard:
         "ctypes", "importlib", "pty", "winreg", "subprocess", "os", "shutil",
         "runpy", "socket", "io", "_io", "pathlib", "webbrowser", "pickle",
         "builtins", "sys", "urllib", "http", "posix", "nt", "_winapi", "msvcrt",
+        "sqlite3", "_sqlite3", "shelve", "marshal", "zipfile", "tarfile",
+        "gzip", "bz2", "lzma", "tempfile", "dbm", "fileinput", "ftplib",
+        "smtplib", "poplib", "imaplib", "telnetlib", "xmlrpc",
     })
     _DANGEROUS_PY_DUNDERS = frozenset({
         "__builtins__", "__subclasses__", "__globals__", "__code__",
@@ -159,11 +162,15 @@ class CommandPolicyGuard:
         "rmtree", "rmdir", "unlink", "write_text", "write_bytes",
         "popen", "startfile", "check_output", "check_call",
         "getoutput", "getstatusoutput", "run_path", "run_module",
+        "FileHandler", "RotatingFileHandler", "TimedRotatingFileHandler",
     })
     _DANGEROUS_PY_NAMES = frozenset({
         "rmtree", "system", "unlink", "remove", "rmdir", "write_text", "write_bytes",
         "popen", "startfile", "check_output", "check_call",
         "getoutput", "getstatusoutput", "run_path", "run_module",
+        "FileHandler", "RotatingFileHandler", "TimedRotatingFileHandler",
+        "logging.FileHandler", "logging.handlers.RotatingFileHandler",
+        "logging.handlers.TimedRotatingFileHandler",
         "shutil.rmtree", "shutil.move", "shutil.copy", "shutil.copy2",
         "shutil.copyfile", "shutil.copytree", "shutil.chown",
         "shutil.make_archive", "shutil.unpack_archive",

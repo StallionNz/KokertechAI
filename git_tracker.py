@@ -270,7 +270,7 @@ class GitTracker(QObject):
                 capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=target,
                 timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            if result.returncode == 0:
+            if result.returncode == 0 and result.stdout:
                 return result.stdout
             # Try staged diff
             result = subprocess.run(  # noqa: S603 — fixed git argv list resolved from GIT_EXECUTABLE; no shell
@@ -347,12 +347,17 @@ class GitTracker(QObject):
 
     def suggest_commit_message(self) -> str:
         """Generate a suggested commit message based on current changes."""
-        diff = self.get_diff()
+        diff = self.get_diff(staged=True) or self.get_diff(staged=False)
         if not diff:
             return "No changes to commit."
         lines = diff.split("\n")
-        changed_files = [l for l in lines if l.startswith("diff --git")]
-        files = [l.split()[-1].split("/")[-1] for l in changed_files]
+        changed_files = [l for l in lines if l.startswith("diff --git ")]
+        files = []
+        for l in changed_files:
+            m = re.search(r'\bb/(.+?)"?$', l)
+            fname = os.path.basename(m.group(1)) if m else l.split()[-1].strip('"').split("/")[-1]
+            if fname:
+                files.append(fname)
         count = len(files)
         if count == 0:
             return "No changes to commit."

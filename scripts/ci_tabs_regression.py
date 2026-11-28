@@ -103,7 +103,10 @@ def _run_one(test_file):
     # does not reliably reach subprocess.run. Exit code is authoritative.
     # Uses run_with_limits for strict timeout + memory ceiling enforcement.
     t0 = time.time()
-    ci_memory_mb = int(CONFIG.get("orchestration_ci_memory_mb", 1024))
+    try:
+        ci_memory_mb = int(CONFIG.get("orchestration_ci_memory_mb") or 1024)
+    except (ValueError, TypeError):
+        ci_memory_mb = 1024
     try:
         proc = run_with_limits(
             [sys.executable, "-m", "pytest", test_file,

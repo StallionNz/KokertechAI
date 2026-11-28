@@ -283,7 +283,11 @@ def listen_for_wake_word(callback, stop_event):
                 audio_bytes = b"".join(frames)
 
                 # Voice activity detection pre-filter [ENH-19]
-                min_rms = float(CONFIG.get("wake_word_rms_threshold", _RMS_THRESHOLD))
+                try:
+                    raw_rms = CONFIG.get("wake_word_rms_threshold")
+                    min_rms = float(raw_rms) if raw_rms is not None else float(_RMS_THRESHOLD)
+                except (ValueError, TypeError):
+                    min_rms = float(_RMS_THRESHOLD)
                 if not _is_voice_candidate(audio_bytes, min_rms=min_rms):
                     continue  # Silence, mechanical rumble, or high-frequency noise — skip Whisper
 
@@ -295,7 +299,8 @@ def listen_for_wake_word(callback, stop_event):
 
                 if _match_wake_word(text):
                     logger.info(f"Wake word detected in: {text}")
-                    callback()
+                    if callable(callback):
+                        callback()
                     # Brief cooldown to prevent re-trigger spam
                     time.sleep(1.0)
 

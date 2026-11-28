@@ -281,11 +281,12 @@ class SessionBrowserTabMixin:
             self.session_table.setRowCount(len(sessions))
 
             for i, s in enumerate(sessions):
+                self.session_table.setRowHidden(i, False)
                 sid = s.get('session_id', '')
                 start = s.get('start_time') or '?'
                 end = s.get('end_time') or 'ongoing'
                 count = str(s.get('entry_count', 0))
-                summary = s.get('summary', '')[:100]
+                summary = (s.get('summary') or '')[:100]
 
                 sid_item = QTableWidgetItem(sid)
                 sid_item.setToolTip(sid)
@@ -436,7 +437,7 @@ class SessionBrowserTabMixin:
     def _session_browser_delete_entry(self):
         """Delete the selected entry from the current session."""
         entry_id = self._session_selected_entry_id
-        if not entry_id:
+        if entry_id is None:
             return
 
         reply = QMessageBox.question(
@@ -451,7 +452,7 @@ class SessionBrowserTabMixin:
 
         try:
             import memory_vault
-            ok = memory_vault.delete_entry(entry_id)
+            ok = memory_vault.delete_entry(entry_id, source="episodic")
             if ok:
                 self.context.log(f"🗑️ Deleted entry {entry_id}")
                 self._session_browser_on_session_selected()

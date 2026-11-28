@@ -12,18 +12,50 @@ logger = logging.getLogger(__name__)
 def cmd_audit(args: str, context: dict) -> bool:
     """Audit the last interaction between user and assistant."""
     history = context.get("chat_history", [])
-    last_user = ""
-    last_ai = ""
-    for m in reversed(history):
-        if m.get("role") == "assistant" and not last_ai:
-            last_ai = m.get("content", "")
-        if m.get("role") == "user" and not last_user:
-            last_user = m.get("content", "")
-        if last_user and last_ai:
-            break
+    
+    def _text(val) -> str:
+        if val is None:
+            return ""
+        if isinstance(val, str):
+            return val
+        if isinstance(val, list):
+            parts = []
+            for item in val:
+                if isinstance(item, dict):
+                    parts.append(str(item.get("text", "")))
+                else:
+                    parts.append(str(item))
+            return " ".join(parts)
+        return str(val)
 
-    if not last_ai:
+    # Find the last assistant turn with content
+    ai_idx = None
+    last_ai = ""
+    for idx in range(len(history) - 1, -1, -1):
+        m = history[idx]
+        if isinstance(m, dict) and m.get("role") == "assistant":
+            content_str = _text(m.get("content", "")).strip()
+            if content_str:
+                ai_idx = idx
+                last_ai = content_str
+                break
+
+    if not last_ai or ai_idx is None:
         print_error("No AI response to audit.")
+        return True
+
+    # Find the user turn that immediately preceded this assistant response
+    last_user = ""
+    for idx in range(ai_idx - 1, -1, -1):
+        m = history[idx]
+        if isinstance(m, dict) and m.get("role") == "user":
+            content_str = _text(m.get("content", "")).strip()
+            if content_str:
+                last_user = content_str
+                break
+
+    if not last_user:
+        print_error("No preceding user prompt found for the AI response.")
         return True
 
     try:

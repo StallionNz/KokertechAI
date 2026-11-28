@@ -58,13 +58,26 @@ class KokerNotificationManager(QObject):
     toast_signal = pyqtSignal(str, str, str)
 
     def __init__(self, parent=None):
-        super().__init__(parent)
+        safe_parent = parent if threading.current_thread() is threading.main_thread() else None
+        super().__init__(safe_parent)
+        self._parent_widget = parent
         self._initialized = False
         self._tray: Optional[QSystemTrayIcon] = None
+        self._menu: Optional[QMenu] = None
         self._max_concurrent_toasts = 3
         self._active_toasts = 0
         self._message_queue: queue.Queue = queue.Queue()
         self._toast_timer: Optional[QTimer] = None
+
+    def _show_parent_window(self) -> None:
+        win = self._parent_widget or self.parent()
+        if win is not None:
+            try:
+                win.show()
+                win.raise_()
+                win.activateWindow()
+            except (RuntimeError, AttributeError) as exc:
+                logger.debug(f"Notification show window skipped: {exc}")
 
     # -------------------------------------------------------------------
     # Initialize / shutdown
@@ -82,16 +95,20 @@ class KokerNotificationManager(QObject):
         if app is None:
             return
 
+        # Avoid Qt cross-thread parenting if get_notification_manager() first ran on a worker thread.
+        child_parent = self if self.thread() == app.thread() else None
+
         # --- Tray icon ---
         icon = QIcon()
-        self._tray = QSystemTrayIcon(icon, self)
+        self._tray = QSystemTrayIcon(icon, child_parent)
 
-        # Context menu
+        # Context menu (retaining self._menu prevents Python GC from destroying QMenu)
         menu = QMenu()
-        show_action = QAction("Show", self)
-        show_action.triggered.connect(lambda: None)  # placeholder
+        self._menu = menu
+        show_action = QAction("Show", child_parent or menu)
+        show_action.triggered.connect(self._show_parent_window)
         menu.addAction(show_action)
-        quit_action = QAction("Quit", self)
+        quit_action = QAction("Quit", child_parent or menu)
         quit_action.triggered.connect(app.quit)
         menu.addAction(quit_action)
         self._tray.setContextMenu(menu)
@@ -102,7 +119,7 @@ class KokerNotificationManager(QObject):
         self.toast_signal.connect(self._show_toast)
 
         # --- Queue-drain timer ---
-        self._toast_timer = QTimer(self)
+        self._toast_timer = QTimer(child_parent)
         self._toast_timer.timeout.connect(self._process_queue)
         self._toast_timer.start(2000)  # poll every 2 seconds
 
@@ -191,6 +208,8 @@ def get_notification_manager(parent=None) -> KokerNotificationManager:
     with _manager_lock:
         if _notification_manager is None:
             _notification_manager = KokerNotificationManager(parent)
+        elif parent is not None and getattr(_notification_manager, "_parent_widget", None) is None:
+            _notification_manager._parent_widget = parent
         return _notification_manager
 
 
@@ -198,6 +217,11 @@ def _reset_notification_manager_for_tests() -> None:
     """Reset the notification manager singleton for test isolation (Gate 8)."""
     global _notification_manager
     with _manager_lock:
+        if _notification_manager is not None:
+            try:
+                _notification_manager.shutdown()
+            except (RuntimeError, AttributeError) as exc:
+                logger.debug(f"Notification manager shutdown on reset failed: {exc}")
         _notification_manager = None
 
 

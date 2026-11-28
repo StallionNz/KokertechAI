@@ -99,19 +99,31 @@ class WorkflowTabMixin:
         self.workflow_tree.clear()
         self.workflow_progress.setValue(0)
         self.workflow_status.setText(f"Running: {wf.name}")
-        self._wf_stop.clear()
+        self._wf_stop = threading.Event()
 
         def on_progress(done, total, step_name):
             # Also update the progress tab if available
             if hasattr(self, "on_workflow_progress"):
-                self.on_workflow_progress(done, total, step_name)
+                try:
+                    self.on_workflow_progress(done, total, step_name)
+                except (RuntimeError, AttributeError):
+                    # intentional: progress receiver torn down
+                    pass
             pct = int(done / max(total, 1) * 100) if total else 0
             from utils.qt_dispatch import run_on_main_thread
-            run_on_main_thread(lambda: self.workflow_progress.setValue(pct))
+            try:
+                run_on_main_thread(lambda: self.workflow_progress.setValue(pct))
+            except RuntimeError:
+                # intentional: progress bar destroyed
+                pass
 
         def on_done(result):
             from utils.qt_dispatch import run_on_main_thread
-            run_on_main_thread(lambda: self._workflow_done(result))
+            try:
+                run_on_main_thread(lambda: self._workflow_done(result))
+            except RuntimeError:
+                # intentional: workflow tab destroyed before completion
+                pass
 
         self._wf_thread = execute_workflow_async(
             wf, progress_callback=on_progress, done_callback=on_done,
@@ -122,15 +134,27 @@ class WorkflowTabMixin:
         self.workflow_status.setText("Stopping...")
 
     def _workflow_done(self, result):
-        self.workflow_progress.setValue(100)
-        self.workflow_status.setText(
-            f"Workflow '{result.workflow_name}' — {result.overall}")
-        self.workflow_tree.clear()
-        for step in result.steps:
-            detail = str(step.output or step.error or "")[:120]
-            item = QTreeWidgetItem([
-                step.step_name,
-                "✅" if step.status == "success" else ("❌" if step.status == "failed" else "⏭"),
-                detail
-            ])
-            self.workflow_tree.addTopLevelItem(item)
+        try:
+            self.workflow_progress.setValue(100)
+            self.workflow_status.setText(
+                f"Workflow '{result.workflow_name}' — {result.overall}")
+            self.workflow_tree.clear()
+            for step in result.steps:
+                detail = str(step.output or step.error or "")[:120]
+                item = QTreeWidgetItem([
+                    step.step_name,
+                    "✅" if step.status == "success" else ("❌" if step.status == "failed" else "⏭"),
+                    detail
+                ])
+                self.workflow_tree.addTopLevelItem(item)
+        except RuntimeError:
+            # intentional: workflow tree destroyed
+            pass
+
+    def teardown_workflow_tab(self):
+        """Signal stop event during tab teardown."""
+        if hasattr(self, "_wf_stop"):
+            self._wf_stop.set()
+
+    def teardown(self):
+        self.teardown_workflow_tab()

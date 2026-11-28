@@ -2,6 +2,7 @@
 Git Tracker tab mixin — file change monitoring, diff viewer, commit suggestions.
 Sprint 6.2: Git change tracking UI.
 """
+import os
 import threading
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (
@@ -221,6 +222,9 @@ class GitTrackerTabMixin:
             self.git_status_indicator.setStyleSheet(
                 "font-size: 12pt; color: #6B7280;"
             )
+            self.git_commit_btn.setEnabled(True)
+            self.git_suggest_btn.setEnabled(True)
+            self.git_auto_refresh.setEnabled(True)
 
     def _git_refresh(self):
         """Refresh the git status display."""
@@ -289,7 +293,20 @@ class GitTrackerTabMixin:
         if diff:
             self.git_diff_view.setPlainText(diff)
         else:
-            self.git_diff_view.setPlainText(f"No changes to show for {fpath}")
+            ws = getattr(self.git_tracker, "workspace_dir", None)
+            shown = False
+            if ws:
+                full = os.path.join(ws, fpath)
+                if os.path.isfile(full):
+                    try:
+                        with open(full, "r", encoding="utf-8", errors="replace") as f:
+                            self.git_diff_view.setPlainText(f"[Untracked File Content]\n{f.read(8000)}")
+                            shown = True
+                    except OSError:
+                        # graceful fallback: unable to read untracked file
+                        pass
+            if not shown:
+                self.git_diff_view.setPlainText(f"No changes to show for {fpath}")
 
     def _git_on_status(self, status: GitStatus):
         """Handle status_changed signal from GitTracker."""

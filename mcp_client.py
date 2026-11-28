@@ -339,8 +339,9 @@ class MCPServerConnection:
             return {"ok": False, "error": "Server is disabled", "tool_count": 0}
         try:
             result = self._send_request("tools/list", timeout=DISCOVERY_TIMEOUT)
-            tools = result.get("tools", [])
-            return {"ok": True, "error": None, "tool_count": len(tools)}
+            tools = result.get("tools") if isinstance(result, dict) else []
+            tool_count = len(tools) if isinstance(tools, list) else 0
+            return {"ok": True, "error": None, "tool_count": tool_count}
         except (OSError, ValueError, RuntimeError, TypeError, KeyError, requests.RequestException) as e:
             return {"ok": False, "error": _sanitize_error(e), "tool_count": 0}
 
@@ -432,11 +433,14 @@ class MCPClientManager:
         with self._lock:
             conns = list(self.servers.values())
             self.servers.clear()
+            had_synced = bool(self._synced_commands)
         for conn in conns:
             try:
                 conn.close()
             except (OSError, RuntimeError, AttributeError) as exc:
                 logger.debug(f"Failed to close MCP connection during close_all: {exc}")
+        if had_synced:
+            self.sync_to_registry()
 
     def call_tool(self, server_name: str, tool_name: str, arguments: Optional[dict] = None) -> dict:
         """Call a tool on a named MCP server."""

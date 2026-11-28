@@ -1130,7 +1130,7 @@ def create_app() -> FastAPI:  # noqa: C901 — legacy god-function; decompositio
             if k in req.settings:
                 val = req.settings[k]
                 # Enforce type guards per Zero-Trust Invariant 4
-                if k in CONFIG and type(val) is not type(CONFIG[k]):
+                if k in CONFIG and CONFIG[k] is not None and type(val) is not type(CONFIG[k]):
                     continue
                 if k not in CONFIG and not isinstance(val, (str, int, float, bool)):
                     continue
@@ -1469,12 +1469,12 @@ def create_app() -> FastAPI:  # noqa: C901 — legacy god-function; decompositio
         async def log_generator() -> AsyncGenerator[str, None]:
             last_count = 0
             for _ in range(30):
-                if await request.is_disconnected():
+                if request is not None and await request.is_disconnected():
                     break
                 events = []
                 try:
                     events = auto_logger.get_session_events(limit=10)
-                except (OSError, ValueError, TypeError) as e:
+                except (OSError, ValueError, TypeError, AttributeError, ImportError, sqlite3.Error) as e:
                     logger.debug(f"Log stream poll failed; emitting heartbeat: {e}")
                 if len(events) != last_count:
                     last_count = len(events)

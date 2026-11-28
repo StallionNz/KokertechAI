@@ -433,21 +433,25 @@ class AgenticRAGEngine:
                         edge_rel_map.setdefault((s_id, t_id), r_label)
                         edge_rel_map.setdefault((t_id, s_id), r_label)
 
-                for node in subgraph.get("nodes", []):
+                for node in subgraph.get("nodes") or []:
+                    if not isinstance(node, dict):
+                        continue
                     nid = node.get("id")
                     if nid == cid or nid in seen_ids:
                         continue
-                    content = node.get("content", "")
+                    content = str(node.get("content") or "")
                     if not content or content[:100] in seen_keys:
                         continue
 
                     hop = node.get("hop", 1)
-                    pw = float(node.get("path_weight", 1.0))
+                    raw_pw = node.get("path_weight")
+                    pw = float(raw_pw) if raw_pw is not None else 1.0
                     score = round(base_score * pw, 4)
 
                     # Determine relation type from pre-indexed traversed links
-                    node_path = subgraph.get("paths", {}).get(nid, [])
-                    pred_id = node_path[-2] if len(node_path) >= 2 else cid
+                    paths_dict = subgraph.get("paths") or {}
+                    node_path = paths_dict.get(nid) if isinstance(paths_dict, dict) else []
+                    pred_id = node_path[-2] if isinstance(node_path, (list, tuple)) and len(node_path) >= 2 else cid
                     rel_type = edge_rel_map.get((pred_id, nid), "RELATES_TO")
 
                     seen_ids.add(nid)
@@ -475,7 +479,17 @@ class AgenticRAGEngine:
             return "unable to find relevant information"
         try:
             provider = get_provider()
-            ctx_text = "\n".join([c.get("content", "")[:500] for c in contexts[:5]])
+            formatted_contexts = []
+            for c in contexts[:5]:
+                if isinstance(c, dict):
+                    txt = str(c.get("content") or "")[:500]
+                elif isinstance(c, (list, tuple)) and len(c) >= 3:
+                    txt = str(c[2] or "")[:500]
+                else:
+                    txt = str(c or "")[:500]
+                if txt:
+                    formatted_contexts.append(txt)
+            ctx_text = "\n".join(formatted_contexts)
             messages = [{
                 "role": "system",
                 "content": "Synthesize a concise answer from the provided contexts."

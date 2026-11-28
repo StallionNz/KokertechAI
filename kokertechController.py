@@ -599,7 +599,7 @@ class KokertechController:
         from services.prompt_pipeline import PersonaFilter, PromptContext
         if max_chars is None:
             try:
-                budget_chars = self._model_input_budget(self.model_name)
+                budget_chars = self._model_input_budget(self._load_target_model())
             except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError):
                 budget_chars = 16384
         else:
@@ -1225,12 +1225,12 @@ class KokertechController:
             log("STEP 5/5: Returning mock response...")
             return self.parse_ai(ai_text, freeform=True)
 
-        total_input_chars = sum(len(m.get("content", "")) for m in messages)
+        total_input_chars = sum(len(m.get("content") or "") for m in messages)
         while len(messages) > 2 and total_input_chars > budget_chars:
             messages.pop(1)
             if len(messages) > 2 and messages[1].get("role") == "assistant":
                 messages.pop(1)
-            total_input_chars = sum(len(m.get("content", "")) for m in messages)
+            total_input_chars = sum(len(m.get("content") or "") for m in messages)
         if total_input_chars > budget_chars:
             err = f"Context overflow: {total_input_chars} chars exceeds safe budget {budget_chars} chars for model {target_model}."
             log("STEP 5/5: Pipeline aborted (context overflow)")
@@ -1280,7 +1280,7 @@ class KokertechController:
                             self.history.pop()
                     log("STEP 5/5: Pipeline aborted (engine sync error)")
                     return {"error": f"Engine Sync Error: {result['error']}"}
-                ai_text = result["content"]
+                ai_text = result.get("content") or ""
                 fallback_name = fallback_name
             else:
                 fallback_name = "local_llm"
@@ -1299,7 +1299,7 @@ class KokertechController:
                         self.history.pop()
                 log("STEP 5/5: Pipeline aborted (engine sync error)")
                 return {"error": f"Engine Sync Error: {result['error']}"}
-            ai_text = result["content"]
+            ai_text = result.get("content") or ""
 
         log("STEP 4/5: Extracting neural output...")
 

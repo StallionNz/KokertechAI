@@ -363,6 +363,8 @@ class HealthTabMixin:
         self._last_health_provider_check = now
 
         ctrl = getattr(self, 'controller', None)
+        if ctrl is None and hasattr(self, 'context') and self.context is not None:
+            ctrl = getattr(self.context, 'controller', None)
         if ctrl is None or not hasattr(ctrl, 'provider_health_check'):
             # No controller — synchronous path (tests and fallback)
             self._set_health_provider_status("\U0001f534", "Offline (No controller)", "#EF4444")
@@ -373,7 +375,7 @@ class HealthTabMixin:
             from utils.qt_dispatch import run_on_main_thread
             try:
                 health = ctrl.provider_health_check(run_benchmark=False)
-                if health.get("ok"):
+                if isinstance(health, dict) and health.get("ok"):
                     model = health.get("model_name", "unknown")
                     vram = health.get("vram_used_mb", 0)
                     latency = health.get("latency_ms", 0)
@@ -381,11 +383,12 @@ class HealthTabMixin:
                     label = f"{model[:25]} | {vram}MB | {latency}ms | ctx={n_ctx}"
                     icon, color = "\U0001f7e2", "#10B981"
                 else:
-                    label = health.get("error", "Offline")
+                    err_msg = health.get("error", "Offline") if isinstance(health, dict) else "Offline"
+                    label = str(err_msg)
                     icon, color = "\U0001f534", "#EF4444"
                 run_on_main_thread(lambda i=icon, l=label, c=color: (
                     self._set_health_provider_status(i, l, c)))
-            except (RuntimeError, OSError, ValueError, TypeError, KeyError) as e:
+            except (RuntimeError, OSError, ValueError, TypeError, KeyError, AttributeError) as e:
                 err_str = str(e)
                 run_on_main_thread(lambda err=err_str: self._set_health_provider_status(
                     "\U0001f534", f"Offline ({err[:20]})" if err else "Offline", "#EF4444"))
@@ -704,19 +707,29 @@ class HealthTabMixin:
         }
         import psutil
 
+        if not hasattr(self, "_proc_cache"):
+            self._proc_cache = {}
+
         rows = []
+        current_pids = set()
         for proc in psutil.process_iter(["name", "pid"]):
             try:
                 name = proc.info["name"]
                 if name in targets:
                     display = targets[name]
                     pid = proc.info["pid"]
-                    p = psutil.Process(pid)
+                    current_pids.add(pid)
+                    p = self._proc_cache.get(pid)
+                    if p is None:
+                        p = psutil.Process(pid)
+                        self._proc_cache[pid] = p
                     cpu = p.cpu_percent(interval=0)
                     mem = p.memory_info().rss / (1024 * 1024)
                     rows.append((display, pid, cpu, mem))
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                # intentional: process exited or access denied during iteration
                 pass
+        self._proc_cache = {pid: p for pid, p in self._proc_cache.items() if pid in current_pids}
 
         self.health_process_table.setRowCount(len(rows))
         for i, (display, pid, cpu, mem) in enumerate(rows):

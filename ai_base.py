@@ -1866,7 +1866,7 @@ class LocalLLMProvider(AIProvider):
             if response and "choices" in response and len(response["choices"]) > 0:
                 choice = response["choices"][0]
                 message = choice.get("message", {})
-                content = message.get("content", "")
+                content = message.get("content") or ""
                 raw_tool_calls = message.get("tool_calls") or []
                 # Parse tool calls: convert JSON string arguments to dicts
                 tool_calls = []

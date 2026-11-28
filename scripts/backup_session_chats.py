@@ -247,14 +247,24 @@ def apply_copy(snapshot_dir, source_root, files, verbose):
             if p.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
                 import sqlite3
 
-                src_conn = sqlite3.connect(str(p), timeout=15.0)
-                dst_conn = sqlite3.connect(str(tgt), timeout=15.0)
+                src_conn = None
+                dst_conn = None
                 try:
+                    src_conn = sqlite3.connect(str(p), timeout=15.0)
+                    dst_conn = sqlite3.connect(str(tgt), timeout=15.0)
                     with dst_conn:
                         src_conn.backup(dst_conn)
                 finally:
-                    dst_conn.close()
-                    src_conn.close()
+                    if dst_conn is not None:
+                        try:
+                            dst_conn.close()
+                        except sqlite3.Error:
+                            pass
+                    if src_conn is not None:
+                        try:
+                            src_conn.close()
+                        except sqlite3.Error:
+                            pass
             else:
                 shutil.copy2(str(p), str(tgt))
             if verbose:
