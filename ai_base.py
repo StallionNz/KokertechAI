@@ -118,6 +118,28 @@ _PROVIDER_CACHE_LOCK = threading.Lock()
 # Persistent reference for llama.cpp C-level log callback (prevents GC access violations)
 _SAFE_LLAMA_LOG_CALLBACK = None
 
+# torch is imported lazily (optional accelerator). The first import must be
+# serialised: two threads importing the extension module concurrently crash
+# CPython 3.11 inside create_module (access violation) and deadlock on the
+# import lock, which hung the whole test chunk until its 900 s timeout.
+_TORCH_IMPORT_LOCK = threading.Lock()
+_TORCH_MODULE = None
+
+
+def _get_torch():
+    """Return the cached torch module, importing it at most once."""
+    global _TORCH_MODULE
+    if _TORCH_MODULE is not None:
+        return _TORCH_MODULE
+    with _TORCH_IMPORT_LOCK:
+        if _TORCH_MODULE is None:
+            try:
+                import torch
+            except ImportError:
+                return None
+            _TORCH_MODULE = torch
+    return _TORCH_MODULE
+
 
 def _init_llama_log_callback():
     """Register a persistent C-level logging callback for llama.cpp.
@@ -1358,14 +1380,15 @@ class LocalLLMProvider(AIProvider):
             self._vision_model_path = None
         import gc
         gc.collect()
-        try:
-            import torch
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except ImportError as e:
-            # Intentional no-op (silent-catch audit): torch is an optional
-            # accelerator dependency; nothing to release when absent.
-            logger.debug(f"torch unavailable -- skipping CUDA cache release: {e}")
+        torch = _get_torch()
+        if torch is not None:
+            try:
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except (RuntimeError, OSError, AttributeError) as e:
+                # Best-effort cache release; a broken CUDA runtime must not
+                # fail the unload that already succeeded.
+                logger.debug(f"CUDA cache release skipped: {e}")
 
     def swap_model(self, model_file: str, n_ctx: int = 0, progress=None) -> dict:
         """Swap to a different model file.

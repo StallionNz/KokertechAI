@@ -548,27 +548,22 @@ class TestAppHotkeysMixin(unittest.TestCase):
 
     def test_hotkey_read_with_text(self):
         """Test _do_hotkey_read with non-empty clipboard.
-        We inject pyperclip directly since it's imported inside the method."""
+        pyperclip is an optional dependency imported inside the method, so the
+        module is stubbed instead of requiring the real package."""
         self.hk.log_to_audit = MagicMock()
-        import pyperclip
-        original = pyperclip.paste
-        pyperclip.paste = lambda: "clipboard content"
-        try:
+        stub = MagicMock()
+        stub.paste.return_value = "clipboard content"
+        with patch.dict("sys.modules", {"pyperclip": stub}):
             self.hk._do_hotkey_read()
-            self.hk.voice_output.speak.assert_called_once_with("clipboard content")
-        finally:
-            pyperclip.paste = original
+        self.hk.voice_output.speak.assert_called_once_with("clipboard content")
 
     def test_hotkey_read_empty_clipboard(self):
         self.hk.log_to_audit = MagicMock()
-        import pyperclip
-        original = pyperclip.paste
-        pyperclip.paste = lambda: "   "
-        try:
+        stub = MagicMock()
+        stub.paste.return_value = "   "
+        with patch.dict("sys.modules", {"pyperclip": stub}):
             self.hk._do_hotkey_read()
-            self.hk.voice_output.speak.assert_not_called()
-        finally:
-            pyperclip.paste = original
+        self.hk.voice_output.speak.assert_not_called()
 
     # -- _do_hotkey_voice -----------------------------------------------------
 

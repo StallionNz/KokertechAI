@@ -141,7 +141,9 @@ def _create_dashboard():
     # Mock module-level imports that closeEvent triggers
     _p_mcp = patch("mcp_server.stop_http_server")
     _p_mcp.start()
-    _p_kb = patch("keyboard.unhook_all")
+    # 'keyboard' is an optional dependency: stub the module so closeEvent's
+    # lazy ``import keyboard`` resolves on CI where it is not installed.
+    _p_kb = patch.dict("sys.modules", {"keyboard": MagicMock()})
     _p_kb.start()
 
     w = app_core.KokertechDashboard()
@@ -361,12 +363,13 @@ class TestCloseEventBasicCleanup(unittest.TestCase):
             mock_stop.assert_called_once()
 
     def test_closeEvent_unhooks_keyboard(self):
-        # keyboard imported inside closeEvent
-        with patch("keyboard.unhook_all") as mock_unhook:
+        # keyboard imported inside closeEvent (optional dependency: stub it)
+        kb_stub = MagicMock()
+        with patch.dict("sys.modules", {"keyboard": kb_stub}):
             from PyQt6.QtGui import QCloseEvent
             ev = QCloseEvent()
             self.window.closeEvent(ev)
-            mock_unhook.assert_called_once()
+            kb_stub.unhook_all.assert_called_once()
 
     def test_closeEvent_git_tracker_stopped(self):
         self.window.git_tracker = MagicMock()

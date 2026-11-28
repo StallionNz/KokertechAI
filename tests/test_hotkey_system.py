@@ -240,7 +240,10 @@ class TestHotkeyDashboardMethods:
         # patch only shadows the class attribute; the mixin's version is intact.
         self.window._suppress_quit = True
         try:
-            with patch("keyboard.unhook_all") as mock_unhook, \
+            # 'keyboard' is optional: stub the module so the close path's
+            # ``import keyboard`` resolves even on CI where it is absent.
+            kb_stub = MagicMock()
+            with patch.dict("sys.modules", {"keyboard": kb_stub}), \
                  patch("app_lifecycle._call_with_timeout"), \
                  patch.object(self.window, "_flush_chat_history_save", create=True), \
                  patch.object(self.window, "_hide_save_badge", create=True):
@@ -256,7 +259,7 @@ class TestHotkeyDashboardMethods:
                 if hasattr(self.window, "timer_cleanup_list"):
                     self.window.timer_cleanup_list = []
                 AppLifecycleMixin.closeEvent(self.window, event)
-                mock_unhook.assert_called_once()
+                kb_stub.unhook_all.assert_called_once()
         finally:
             # Restore state mutated by the real closeEvent
             self.window._shutting_down = False

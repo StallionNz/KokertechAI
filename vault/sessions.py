@@ -8,6 +8,7 @@ Provides:
     - AI-powered daily summary generation (generate_daily_summary)
 """
 
+import os
 import sys
 import sqlite3
 import json
@@ -75,9 +76,16 @@ def _set_current_session_id_var(sid):
 # ═══════════════════════════════════════════════════════════════════════
 
 def _generate_session_id() -> str:
-    """Generate a unique session ID string."""
+    """Generate a unique session ID string.
+
+    The ``os.urandom`` suffix keeps IDs distinct when the platform clock only
+    advances in coarse ticks, so two IDs minted in the same tick differ.
+    """
     now = datetime.now(timezone.utc)
-    return f"session_{now.strftime('%Y%m%d_%H%M%S')}_{now.microsecond:06d}"
+    return (
+        f"session_{now.strftime('%Y%m%d_%H%M%S')}_{now.microsecond:06d}"
+        f"_{os.urandom(4).hex()}"
+    )
 
 
 def get_current_session_id() -> str:

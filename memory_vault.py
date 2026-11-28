@@ -3274,9 +3274,18 @@ def _cross_encoder_rerank(query: str, results: list, max_candidates: int = 20) -
 # ═══════════════════════════════════════════════════════════════════════
 
 def _generate_session_id() -> str:
-    """Generate a unique session ID string."""
+    """Generate a unique session ID string.
+
+    The ``os.urandom`` suffix keeps IDs distinct when the platform clock only
+    advances in coarse ticks: consecutive ``local_stamp()`` calls can return the
+    same microsecond, which collided on the ``session_metadata`` primary key
+    (reproduced on the Python 3.11 CI interpreter, 2026-11-29).
+    """
     now = local_stamp()
-    return f"session_{now.strftime('%Y%m%d_%H%M%S')}_{now.microsecond:06d}"
+    return (
+        f"session_{now.strftime('%Y%m%d_%H%M%S')}_{now.microsecond:06d}"
+        f"_{os.urandom(4).hex()}"
+    )
 
 
 def get_current_session_id() -> str:

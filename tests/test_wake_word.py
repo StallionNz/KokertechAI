@@ -292,7 +292,7 @@ class TestWakeWordCloseEvent(unittest.TestCase):
         d._wake_stop = _event()
         d._wake_thread = _thread(alive=False)
         event = MagicMock()
-        with patch("keyboard.unhook_all"), \
+        with patch.dict("sys.modules", {"keyboard": MagicMock()}), \
              patch("app_lifecycle._call_with_timeout", return_value=None), \
              patch("mcp_server.stop_http_server"), \
              patch("app_lifecycle.CONFIG",
@@ -308,7 +308,7 @@ class TestWakeWordCloseEvent(unittest.TestCase):
     def test_close_handles_no_wake_attrs(self):
         d = self._make_bare()
         event = MagicMock()
-        with patch("keyboard.unhook_all"), \
+        with patch.dict("sys.modules", {"keyboard": MagicMock()}), \
              patch("app_lifecycle._call_with_timeout", return_value=None), \
              patch("mcp_server.stop_http_server"), \
              patch("app_lifecycle.CONFIG",
@@ -326,7 +326,7 @@ class TestWakeWordCloseEvent(unittest.TestCase):
         stop_ref = d._wake_stop  # capture before nullify
         thread_ref = d._wake_thread  # capture before nullify
         event = MagicMock()
-        with patch("keyboard.unhook_all"), \
+        with patch.dict("sys.modules", {"keyboard": MagicMock()}), \
              patch("app_lifecycle._call_with_timeout", return_value=None), \
              patch("mcp_server.stop_http_server"), \
              patch("app_lifecycle.CONFIG",

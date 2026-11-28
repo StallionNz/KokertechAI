@@ -1853,7 +1853,12 @@ class TestTimeoutAndCancelContract(unittest.TestCase):
         self._release(release, t)
         self.assertFalse(consumer.is_alive(), "stream consumer hung on the lock")
         self.assertTrue(any("cancel" in (o.get("error") or "").lower() for o in out))
-        self.assertFalse(provider._inference_lock.locked(), "lock leaked on cancel")
+        # RLock.locked() only exists from Python 3.14; a non-blocking acquire
+        # is the portable equivalent (and releases immediately when it wins).
+        self.assertTrue(
+            provider._inference_lock.acquire(blocking=False), "lock leaked on cancel"
+        )
+        provider._inference_lock.release()
 
     def test_stream_idle_gap_reports_timeout_and_closes(self):
         """A gap longer than timeout yields the buffered tokens, then an error."""
@@ -1889,7 +1894,10 @@ class TestTimeoutAndCancelContract(unittest.TestCase):
         self.assertEqual(tokens, ["a", "b"])
         self.assertTrue(any("timed out" in (o.get("error") or "").lower() for o in out))
         self.assertTrue(stream.closed, "timed-out stream must be closed")
-        self.assertFalse(provider._inference_lock.locked(), "lock leaked on timeout")
+        self.assertTrue(
+            provider._inference_lock.acquire(blocking=False), "lock leaked on timeout"
+        )
+        provider._inference_lock.release()
 
 
 class TestBatch2BSchemaAndLockOrdering(unittest.TestCase):

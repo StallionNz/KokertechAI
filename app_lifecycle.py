@@ -2436,7 +2436,9 @@ class AppLifecycleMixin:
         try:
             import keyboard
             keyboard.unhook_all()
-        except (RuntimeError, AttributeError):
+        except (ImportError, OSError, RuntimeError, AttributeError):
+            # 'keyboard' is an optional dependency: a clean install without it
+            # must still shut down cleanly.
             pass
         # Consolidate episodic journal before shutdown.
         # Wrapped in _call_with_timeout (5s) to prevent indefinite blocking
