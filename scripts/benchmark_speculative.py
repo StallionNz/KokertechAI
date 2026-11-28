@@ -101,6 +101,7 @@ def run_benchmark(
     baseline_latencies: List[float] = []
     speculative_latencies: List[float] = []
     acceptance_ratios: List[float] = []
+    bypassed: bool = False
 
     def mock_get_provider(name: str):
         if name == "mock_draft" or "draft" in name or "0.5b" in draft_model:
@@ -188,7 +189,7 @@ def run_benchmark(
         "avg_speculative_ms": round(avg_speculative, 1),
         "speedup_ratio": round(speedup, 2),
         "avg_acceptance_ratio": round(avg_acceptance, 1),
-        "ram_guard_bypassed": True,
+        "ram_guard_bypassed": bool(bypassed),
     }
 
     print("\n" + "=" * 65)
@@ -198,7 +199,12 @@ def run_benchmark(
     print(f"Speculative Average Latency: {avg_speculative:.1f} ms")
     print(f"Effective Speedup Multiplier:{speedup:.2f}x")
     print(f"Draft Token Acceptance:      {avg_acceptance:.1f}%")
-    print("Safety RAM Guard Bypassed:   Confirmed (>90% RAM triggers single-pass)")
+    ram_status = (
+        "Confirmed (>90% RAM triggers single-pass)"
+        if bypassed
+        else "FAILED (RAM guard did not bypass draft)"
+    )
+    print(f"Safety RAM Guard Bypassed:   {ram_status}")
     print("=" * 65)
 
     return summary

@@ -414,5 +414,93 @@ class TestAppUIRound3(unittest.TestCase):
         self.assertNotIn('mermaid_{block_id}.mmd', src)
 
 
+class TestOperationalScriptsRound3(unittest.TestCase):
+    """REGRESSION GUARD: `scripts.benchmark_speculative.run_benchmark`, `scripts.generate_repo_graph.generate_html`, and `scripts.safe_subprocess.run_with_limits`."""
+
+    def test_benchmark_speculative_reports_actual_ram_guard_status(self):
+        from services.speculative_service import SpeculativeDraftEngine
+        from scripts.benchmark_speculative import run_benchmark
+
+        with patch.object(
+            SpeculativeDraftEngine,
+            "draft_and_verify",
+            return_value={"draft": "non-empty-draft", "final": "out", "verified": True},
+        ):
+            summary = run_benchmark(iterations=0, mock=True)
+        self.assertFalse(summary["ram_guard_bypassed"])
+
+    def test_generate_repo_graph_escapes_closing_script_tags(self):
+        from scripts.generate_repo_graph import generate_html
+
+        html_out = generate_html(
+            {"m": {"id": "m", "subsystem": "infrastructure", "doc": "bad </script><script>alert(1)</script>"}},
+            [],
+            {"subsystems": {}, "macro_links": []},
+        )
+        self.assertNotIn("</script><script>", html_out)
+        self.assertIn("<\\/script>", html_out)
+
+    def test_safe_subprocess_propagates_observed_rss_mb(self):
+        import threading
+        from scripts.safe_subprocess import (
+            MemoryLimitExceeded,
+            _monitor_memory_worker,
+            run_with_limits,
+        )
+
+        with self.assertRaises(ValueError):
+            run_with_limits(["cmd.exe", "/c", "echo", "hi"], shell=True)  # noqa: S604
+
+        fake_proc = MagicMock()
+        fake_proc.memory_info.return_value = SimpleNamespace(rss=600 * 1024 * 1024)
+        stop_event = threading.Event()
+        kill_event = threading.Event()
+        observed_rss = [-1.0]
+        with patch("scripts.safe_subprocess.psutil.Process", return_value=fake_proc), \
+             patch("scripts.safe_subprocess.kill_process_tree"):
+            _monitor_memory_worker(12345, 256.0, stop_event, kill_event, observed_rss=observed_rss)
+        self.assertTrue(kill_event.is_set())
+        self.assertEqual(observed_rss[0], 600.0)
+
+        fake_popen = MagicMock(
+            pid=12345,
+            returncode=-9,
+            communicate=MagicMock(return_value=("", "")),
+            poll=MagicMock(return_value=-9),
+        )
+
+        def _fake_worker(pid, memory_mb, stop_evt, kill_evt, observed=None):
+            if observed is not None and observed:
+                observed[0] = 600.0
+            kill_evt.set()
+
+        with patch("scripts.safe_subprocess.subprocess.Popen", return_value=fake_popen), \
+             patch("scripts.safe_subprocess._PSUTIL_AVAILABLE", True), \
+             patch("scripts.safe_subprocess._monitor_memory_worker", side_effect=_fake_worker):
+            with self.assertRaises(MemoryLimitExceeded) as ctx:
+                run_with_limits(["python", "-c", "pass"], timeout=5, memory_mb=256.0)
+        self.assertEqual(ctx.exception.rss_mb, 600.0)
+
+    def test_vault_maintenance_health_report_without_journal_table(self):
+        from scripts.vault_maintenance import health_report
+
+        conn = sqlite3.connect(":memory:", timeout=15.0)
+        try:
+            self.assertEqual(health_report(conn), 0)
+        finally:
+            conn.close()
+
+    def test_alignment_trainer_db_path_uses_workspace_env(self):
+        import importlib
+        import scripts.alignment_trainer as at
+
+        with tempfile.TemporaryDirectory() as td:
+            with patch.dict(os.environ, {"KOKERTECH_WORKSPACE_DIR": td}, clear=False):
+                os.environ.pop("KOKERTECH_VAULT_DB", None)
+                reloaded = importlib.reload(at)
+                self.assertEqual(reloaded.DB_PATH, os.path.join(td, "kokertech_vault.db"))
+        importlib.reload(at)
+
+
 if __name__ == "__main__":
     unittest.main()

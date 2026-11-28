@@ -145,7 +145,8 @@ def kill_process_tree(pid: int, timeout: float = _PROCESS_TREE_KILL_TIMEOUT_S) -
 # ---------------------------------------------------------------------------
 
 def _monitor_memory_worker(pid: int, memory_mb: float, stop_event: threading.Event,
-                           kill_event: threading.Event):
+                           kill_event: threading.Event,
+                           observed_rss: Optional[List[float]] = None):
     """Background daemon thread: poll RSS, set kill_event and kill tree if ceiling breached."""
     try:
         proc = psutil.Process(pid)
@@ -166,6 +167,8 @@ def _monitor_memory_worker(pid: int, memory_mb: float, stop_event: threading.Eve
                 return
 
         if rss_mb > memory_mb:
+            if observed_rss is not None and observed_rss:
+                observed_rss[0] = rss_mb
             kill_event.set()
             kill_process_tree(pid)
             return
@@ -313,6 +316,7 @@ def run_with_limits(
     # Set up memory monitoring if requested AND psutil is available
     stop_event = threading.Event()
     kill_event = threading.Event()
+    observed_rss: List[float] = [-1.0]
     monitor_thread = None
 
     use_memory_monitor = (
@@ -325,7 +329,7 @@ def run_with_limits(
     if use_memory_monitor:
         monitor_thread = threading.Thread(
             target=_monitor_memory_worker,
-            args=(proc.pid, memory_mb, stop_event, kill_event),
+            args=(proc.pid, memory_mb, stop_event, kill_event, observed_rss),
             daemon=True,
         )
         monitor_thread.start()
@@ -338,10 +342,11 @@ def run_with_limits(
             # Drain OS pipes before process-tree kill and collect zombie
             if proc.pid is not None:
                 kill_process_tree(proc.pid)
-            try:
-                proc.communicate(timeout=2.0)
-            except (subprocess.SubprocessError, OSError):
-                pass
+            if proc.poll() is None:
+                try:
+                    proc.communicate(timeout=2.0)
+                except (subprocess.SubprocessError, OSError):
+                    pass
             if proc.poll() is None:
                 try:
                     proc.wait(timeout=2.0)
@@ -352,16 +357,17 @@ def run_with_limits(
         # Check memory kill event (monitor thread may have killed the process)
         if kill_event.is_set():
             # Process was killed by memory monitor; collect exit status and drain
-            try:
-                proc.communicate(timeout=2.0)
-            except (subprocess.SubprocessError, OSError):
-                pass
+            if proc.poll() is None:
+                try:
+                    proc.communicate(timeout=2.0)
+                except (subprocess.SubprocessError, OSError):
+                    pass
             if proc.poll() is None:
                 try:
                     proc.wait(timeout=2.0)
                 except (subprocess.TimeoutExpired, subprocess.SubprocessError, OSError):
                     pass
-            raise MemoryLimitExceeded(cmd, memory_mb)
+            raise MemoryLimitExceeded(cmd, memory_mb, rss_mb=observed_rss[0])
 
     finally:
         # Always stop the memory monitor

@@ -265,9 +265,10 @@ def analyze_repo() -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:  # 
 
 
 def generate_html(nodes: Dict[str, Any], edges: List[Dict[str, Any]], macro_data: Dict[str, Any]) -> str:
-    nodes_json = json.dumps(list(nodes.values()))
-    edges_json = json.dumps(edges)
-    macro_json = json.dumps(macro_data)
+    # Escape </ inside embedded JSON blobs so docstrings containing </script> cannot break out of <script>.
+    nodes_json = json.dumps(list(nodes.values())).replace("</", "<\\/")
+    edges_json = json.dumps(edges).replace("</", "<\\/")
+    macro_json = json.dumps(macro_data).replace("</", "<\\/")
 
     return f"""<!DOCTYPE html>
 <html lang="en" class="dark">
