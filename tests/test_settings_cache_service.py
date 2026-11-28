@@ -55,7 +55,10 @@ class SettingsCacheServiceTmpFileMixin:
     def _touch(self, path, new_payload):
         with open(path, "w", encoding="utf-8") as f:
             json.dump(new_payload, f)
-        time.sleep(0.05)
+        # Force a distinct mtime: some CI filesystems only advance the
+        # timestamp in coarse steps, which defeats the mtime-keyed cache.
+        current = os.path.getmtime(path)
+        os.utime(path, (current + 1.0, current + 1.0))
         return os.path.getmtime(path)
 
 

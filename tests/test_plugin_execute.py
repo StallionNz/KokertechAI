@@ -1137,7 +1137,11 @@ class TestExecuteScriptPlugin(unittest.TestCase):
         mock_result = MagicMock()
         mock_result.stdout = 'hello world'
         mock_result.stderr = ''
-        with patch('scripts.safe_subprocess.run_with_limits', return_value=mock_result):
+        # Force the local backend: on a Docker-enabled runner the plugin would
+        # take the sandbox path and try to pull an image instead.
+        with patch('scripts.safe_subprocess.run_with_limits', return_value=mock_result), \
+                patch('services.registry.get_services') as mock_services:
+            mock_services.return_value.get.return_value = None
             from plugins.execute_script import execute
             result = execute({'content': 'print("hello")', 'filename': 'test_script.py'})
             self.assertIn('hello world', result)
@@ -1146,7 +1150,9 @@ class TestExecuteScriptPlugin(unittest.TestCase):
         mock_result = MagicMock()
         mock_result.stdout = 'script alias ok'
         mock_result.stderr = ''
-        with patch('scripts.safe_subprocess.run_with_limits', return_value=mock_result):
+        with patch('scripts.safe_subprocess.run_with_limits', return_value=mock_result), \
+                patch('services.registry.get_services') as mock_services:
+            mock_services.return_value.get.return_value = None
             from plugins.execute_script import execute
             result = execute({'script': 'print("script alias")', 'filename': 'test_script.py'})
             self.assertIn('script alias ok', result)
@@ -1155,7 +1161,9 @@ class TestExecuteScriptPlugin(unittest.TestCase):
         mock_result = MagicMock()
         mock_result.stdout = 'code alias ok'
         mock_result.stderr = ''
-        with patch('scripts.safe_subprocess.run_with_limits', return_value=mock_result):
+        with patch('scripts.safe_subprocess.run_with_limits', return_value=mock_result), \
+                patch('services.registry.get_services') as mock_services:
+            mock_services.return_value.get.return_value = None
             from plugins.execute_script import execute
             result = execute({'code': 'print("code alias")', 'filename': 'test_script.py'})
             self.assertIn('code alias ok', result)
@@ -1164,7 +1172,9 @@ class TestExecuteScriptPlugin(unittest.TestCase):
         mock_result = MagicMock()
         mock_result.stdout = 'fence stripped'
         mock_result.stderr = ''
-        with patch('scripts.safe_subprocess.run_with_limits', return_value=mock_result):
+        with patch('scripts.safe_subprocess.run_with_limits', return_value=mock_result), \
+                patch('services.registry.get_services') as mock_services:
+            mock_services.return_value.get.return_value = None
             from plugins.execute_script import execute
             result = execute({'script': '```python\nprint("hi")\n```', 'filename': 'test_script.py'})
             self.assertIn('fence stripped', result)
@@ -1182,7 +1192,9 @@ class TestExecuteScriptPlugin(unittest.TestCase):
         mock_result = MagicMock()
         mock_result.stdout = 'existing file ok'
         mock_result.stderr = ''
-        with patch('scripts.safe_subprocess.run_with_limits', return_value=mock_result):
+        with patch('scripts.safe_subprocess.run_with_limits', return_value=mock_result), \
+                patch('services.registry.get_services') as mock_services:
+            mock_services.return_value.get.return_value = None
             result = plugins.execute_script.execute({'filename': 'sample_task.py'})
             self.assertIn('existing file ok', result)
 
