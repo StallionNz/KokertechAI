@@ -17,7 +17,7 @@ import tempfile
 from datetime import datetime, timezone
 from typing import Any
 
-__version__ = "0.43.0"
+__version__ = "0.43.1"
 
 WEB_SAFE_CONFIG_KEYS: tuple[str, ...] = (
     "active_provider",

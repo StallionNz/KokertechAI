@@ -10,6 +10,13 @@ Historical pre-git release notes live in the local-only `docs/` archive (not dis
 
 ---
 
+## [0.43.1] - 2026-11-29
+
+- **Python 3.11 CI restored**: two session-journal f-strings embedded backslashes in their expressions (PEP 701 only allows that from 3.12), so the CI interpreter rejected the module, importing `app_core` failed, and all 5,233 tests errored at setup. `unload_model` now serialises its lazy `torch` import — two concurrent unloads crashed inside `create_module` and hung a test chunk until its 900 s timeout. Session IDs gained an `os.urandom` suffix so two IDs minted in the same clock tick no longer collide on `session_metadata`'s primary key, and `closeEvent` tolerates a missing optional `keyboard` module instead of raising `ImportError` at shutdown.
+- **CI diagnostics and test determinism**: `run_parallel_chunked.py` echoes the tail of a failing chunk's log (CI previously reported counts and names with no traceback) and survives characters the cp1252 console cannot encode. Tests no longer assume optional packages (`keyboard`, `pyperclip`) or a machine-specific `lms` binary, pin the local `execute_script` backend instead of depending on Docker being absent, force mtimes instead of trusting filesystem timestamp granularity, use the deterministic `RLock` probe available before 3.14, and map embedding-cache stub queries to fixed values instead of `hash()` modulo.
+
+---
+
 ## [0.43.0] - 2026-11-29
 
 - **Repository-wide bug-audit sweep (rounds 4–5)**: Closed verified defects across the vault (`db`, `search`, `core` connection-pool epochs, non-finite vector guards), tool-execution policy screening, secret-workspace path protection, loopback network boundaries, HTML sanitizer tag boundaries, provider message normalization, Docker sandbox memory limits, git-tracker caching, workflow error propagation, notification/MCP lifecycle, sensory framebuffer affinity, session export normalization, plugin edge cases (empty `write_file`, webhook failure propagation, `tool_use` timeout, `read_file`/`read_excel`/`generate_docx` arguments), CLI session/audit pairing, fourteen dashboard tabs, and six maintenance scripts. Regression coverage lives in `tests/test_repo_audit_round4.py` and `tests/test_repo_audit_round5.py`.
