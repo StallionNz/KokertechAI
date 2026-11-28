@@ -100,7 +100,7 @@ jobs:
           sha256sum -c KokertechAI-Windows-x64.zip.sha256
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@c95fe1489396fe8a9ec8745696a22e3d338e3742 # v2.2.1
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ needs.build.outputs.tag_name }}
           files: |
