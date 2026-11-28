@@ -176,8 +176,15 @@ class TestCheckLastSaveIntegrity(unittest.TestCase):
         self.assertFalse(result["identity_valid"])
 
     def test_marker_exists_when_file_present(self):
-        # Manually patch SAVE_MARKER_PATH to a tmp path and verify marker detection
-        with patch("config.SAVE_MARKER_PATH", self.marker_path):
+        # Manually patch SAVE_MARKER_PATH to a tmp path and verify marker detection.
+        # Settings and identity must exist too: with neither file present the
+        # integrity check short-circuits as a fresh install and reports
+        # marker_exists=False without ever looking at the marker.
+        with open(self.settings_path, "w", encoding="utf-8") as f:
+            json.dump({"probe": True}, f)
+        with open(self.identity_path, "w", encoding="utf-8") as f:
+            json.dump({"probe": True}, f)
+        with self._patch_paths():
             with open(self.marker_path, "w") as f:
                 f.write("2026-01-01T00:00:00")
             result = check_last_save_integrity()
