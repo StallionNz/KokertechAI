@@ -52,6 +52,12 @@ class TestProductionVaultSize:
 
         conn = sqlite3.connect(f"file:{PROD_DB}?mode=ro", uri=True)
         try:
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_memories'"
+            ).fetchone() is None:
+                # A >1 KB placeholder can exist without the schema: the app
+                # creates the table on first use. Nothing to guard yet.
+                pytest.skip("production vault has no core_memories table yet")
             n_rows = conn.execute(
                 "SELECT COUNT(*) FROM core_memories"
             ).fetchone()[0]

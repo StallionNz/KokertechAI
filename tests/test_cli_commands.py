@@ -1,5 +1,6 @@
 """tests/test_cli_commands.py — Comprehensive unit tests for CLI slash commands."""
 
+import json
 import os
 import shutil
 import tempfile
@@ -191,16 +192,29 @@ class TestCoreCLICommands(unittest.TestCase):
             self.assertEqual(CONFIG.get("test_sample_limit"), 200)
 
     def test_cmd_persona(self):
-        """The /persona command lists or switches persona."""
-        res = commands.dispatch("/persona", self.context)
-        self.assertTrue(res)
+        """The /persona command lists or switches persona.
 
+        personas.json is git-ignored user state, so this provisions its own file
+        next to a stand-in commands.py instead of depending on the machine's
+        local personas (a clean checkout has none).
+        """
         from config import CONFIG
-        with patch("cli.commands.print_success") as mock_success:
-            res = commands.dispatch("/persona Assistant", self.context)
-            self.assertTrue(res)
-            mock_success.assert_called()
-            self.assertEqual(CONFIG.get("active_persona"), "Assistant")
+        import cli.commands as _commands
+
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "cli"), exist_ok=True)
+            with open(os.path.join(td, "personas.json"), "w", encoding="utf-8") as f:
+                # Same shape as a real personas.json (a list of persona prompts).
+                json.dump(["helpful assistant", "writes code"], f)
+            with patch.object(_commands, "__file__", os.path.join(td, "cli", "commands.py")):
+                res = commands.dispatch("/persona", self.context)
+                self.assertTrue(res)
+
+                with patch("cli.commands.print_success") as mock_success:
+                    res = commands.dispatch("/persona Assistant", self.context)
+                    self.assertTrue(res)
+                    mock_success.assert_called()
+                    self.assertEqual(CONFIG.get("active_persona"), "Assistant")
 
     def test_cmd_stats(self):
         """The /stats command prints session analytics."""

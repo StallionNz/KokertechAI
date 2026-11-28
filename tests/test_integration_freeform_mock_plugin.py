@@ -478,6 +478,15 @@ class TestPluginErrorHandling(unittest.TestCase):
 
     def setUp(self):
         _enable_all_plugins()
+        # Parameter validation is the subject here, not network policy. A clean
+        # checkout defaults allow_network_tools to False, which would otherwise
+        # short-circuit both web plugins with [BLOCKED] before the missing-param
+        # branch runs, so authorize network tools for the duration of the test.
+        import plugin_registry
+
+        patcher = patch.dict(plugin_registry.CONFIG, {"allow_network_tools": True})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_search_web_missing_query(self):
         """SEARCH_WEB without query param returns error message."""

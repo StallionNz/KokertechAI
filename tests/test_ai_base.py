@@ -1471,6 +1471,15 @@ class TestLlamaGpuBackendDeferredLoad(unittest.TestCase):
 
     def test_ensure_vulkan_backend_loaded_idempotent(self):
         import ai_base
+
+        app_dir = os.path.realpath(
+            getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(ai_base.__file__)))
+        )
+        if not os.path.isfile(os.path.join(app_dir, "models", "lp", "llama.dll")):
+            # models/lp is git-ignored runtime state: without the wheel DLL there
+            # is no dynamic backend to register, so the idempotency property has
+            # nothing to observe on this machine.
+            self.skipTest("llama.cpp GPU runtime not installed (models/lp/llama.dll missing)")
         ai_base.ensure_vulkan_backend_loaded()
         self.assertTrue(ai_base._BACKENDS_LOADED)
         ai_base.ensure_vulkan_backend_loaded()
