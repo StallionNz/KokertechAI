@@ -484,7 +484,12 @@ class TestPluginErrorHandling(unittest.TestCase):
         # branch runs, so authorize network tools for the duration of the test.
         import plugin_registry
 
-        patcher = patch.dict(plugin_registry.CONFIG, {"allow_network_tools": True})
+        # Mode pins keep the developer's app_settings.json from leaking modes
+        # into the assertions (see scripts/assert_config_mode_pins.py).
+        patcher = patch.dict(
+            plugin_registry.CONFIG,
+            {"allow_network_tools": True, "freeform_mode": False, "mock_mode": False},
+        )
         patcher.start()
         self.addCleanup(patcher.stop)
 
